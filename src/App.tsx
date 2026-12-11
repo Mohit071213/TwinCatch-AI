@@ -5,10 +5,11 @@
 
 import { useEffect, useState } from 'react';
 import type { NavSection, WorkspaceMode, WorkspaceState } from './types';
-import { apiRequest } from './lib/api';
+import { apiRequest, getAuthMe } from './lib/api';
 import { AppShell } from './components/AppShell';
 import { LandingView } from './components/LandingView';
 import { OnboardingModal } from './components/OnboardingModal';
+import { AccountAuthModal } from './components/AccountAuthModal';
 import { OverviewView } from './components/OverviewView';
 import { DigitalTwinView } from './components/DigitalTwinView';
 import { TrendRadarView } from './components/TrendRadarView';
@@ -20,7 +21,6 @@ import { PublishingView } from './components/PublishingView';
 import { AnalyticsView } from './components/AnalyticsView';
 import {
   IntegrationsView,
-  ProfileLockModal,
   SettingsView,
 } from './components/IntegrationsAndSettingsViews';
 
@@ -30,7 +30,7 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>('overview');
   const [showLanding, setShowLanding] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
-  const [showProfileLock, setShowProfileLock] = useState(false);
+  const [showAccountAuth, setShowAccountAuth] = useState(false);
 
   const [preselectedTrendId, setPreselectedTrendId] = useState<string | undefined>(undefined);
   const [preselectedScriptId, setPreselectedScriptId] = useState<string | undefined>(undefined);
@@ -44,25 +44,7 @@ export default function App() {
 
     const loadWithRetry = async (attempt = 0) => {
       try {
-        // Verify Stripe prepaid credit top-up return if present in URL
-        const params = new URLSearchParams(window.location.search);
-        const stripeSessionId = params.get('stripe_session_id');
-        if (stripeSessionId) {
-          try {
-            await apiRequest('/api/billing/verify-stripe-session', mode, {
-              method: 'POST',
-              body: JSON.stringify({ stripeSessionId }),
-            });
-          } catch {
-            // Non-fatal if already verified or invalid
-          } finally {
-            params.delete('stripe_session_id');
-            params.delete('stripe_cancelled');
-            const qs = params.toString();
-            window.history.replaceState({}, '', `${window.location.pathname}${qs ? `?${qs}` : ''}`);
-          }
-        }
-
+        await getAuthMe(mode).catch(() => null);
         const data = await apiRequest<WorkspaceState>(`/api/workspace?mode=${mode}`, mode);
         if (active) setWorkspace(data);
       } catch (err: any) {
@@ -152,10 +134,10 @@ export default function App() {
       }}
       onOpenLanding={() => setShowLanding(true)}
       onOpenOnboarding={() => setShowOnboarding(true)}
-      onOpenProfileLock={() => setShowProfileLock(true)}
+      onOpenAccountAuth={() => setShowAccountAuth(true)}
       onCreateWithTwin={() => setActiveSection('studio')}
     >
-      <div key={`${mode}:${workspace.mode}`}>
+      <div key={`${mode}:${workspace.mode}:${workspace.capabilities.billingProtection?.authenticatedUser?.id || 'guest'}`}>
         {activeSection === 'overview' && (
           <OverviewView
             workspace={workspace}
@@ -204,6 +186,7 @@ export default function App() {
             preselectedScriptId={preselectedScriptId}
             onUpdateWorkspace={setWorkspace}
             onNavigate={setActiveSection}
+            onOpenAccountAuth={() => setShowAccountAuth(true)}
           />
         )}
 
@@ -237,7 +220,12 @@ export default function App() {
         )}
 
         {activeSection === 'integrations' && (
-          <IntegrationsView workspace={workspace} mode={mode} onUpdateWorkspace={setWorkspace} />
+          <IntegrationsView
+            workspace={workspace}
+            mode={mode}
+            onUpdateWorkspace={setWorkspace}
+            onOpenAccountAuth={() => setShowAccountAuth(true)}
+          />
         )}
 
         {activeSection === 'settings' && (
@@ -254,12 +242,14 @@ export default function App() {
         />
       )}
 
-      {showProfileLock && (
-        <ProfileLockModal
+      {showAccountAuth && (
+        <AccountAuthModal
           workspace={workspace}
           mode={mode}
+          authUser={workspace.capabilities.billingProtection?.authenticatedUser || null}
           onUpdateWorkspace={setWorkspace}
-          onClose={() => setShowProfileLock(false)}
+          onOpenVault={() => setActiveSection('integrations')}
+          onClose={() => setShowAccountAuth(false)}
         />
       )}
     </AppShell>

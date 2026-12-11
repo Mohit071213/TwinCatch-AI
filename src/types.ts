@@ -250,6 +250,7 @@ export interface VoiceAudition {
 }
 
 export type VisualProviderId =
+  | 'ffmpeg_documentary'
   | 'free_canvas_animator'
   | 'ffmpeg_local'
   | 'free_hf_space'
@@ -274,7 +275,7 @@ export interface CostEstimate {
   billingResponsibility?:
     | 'free_zero_cost'
     | 'tester_byo_provider'
-    | 'tester_prepaid_credits'
+    | 'user_byo_gemini'
     | 'owner_authorized'
     | 'blocked_developer_shield';
   blockReason?: string;
@@ -442,7 +443,7 @@ export interface VideoRenderJob {
   estimatedCostUsd: number;
   actualCostUsd: number;
   approvedPaidCharge: boolean;
-  costBilledTo?: 'free' | 'tester_byo_token' | 'tester_credits' | 'owner';
+  costBilledTo?: 'free' | 'tester_byo_token' | 'user_byo_gemini' | 'owner';
   durationSec: number;
   processingMs: number;
   status: 'queued' | 'synthesizing_voice' | 'assembling_video' | 'completed' | 'failed';
@@ -452,7 +453,150 @@ export interface VideoRenderJob {
   audioUrl?: string;
   provenanceNote: string;
   error?: string;
+  qualityValidation?: {
+    passed: boolean;
+    hasVideoStream: boolean;
+    hasAudioStream: boolean;
+    width: number;
+    height: number;
+    durationSec: number;
+    fps: number;
+    nonBlackChecked: boolean;
+    notes: string;
+  };
+  documentarySummary?: {
+    sceneCount: number;
+    realFootageSceneCount: number;
+    fallbackSceneCount: number;
+    avatarPlacement: AvatarPlacementMode;
+    musicMood: AmbientMusicMood;
+    captionStyle: DocumentaryCaptionStyle;
+    providersUsed: FootageProviderId[];
+  };
   createdAt: string;
+}
+
+export type FootageProviderId = 'pexels' | 'pixabay' | 'local_fallback';
+
+export type AvatarPlacementMode =
+  | 'no_avatar'
+  | 'intro'
+  | 'outro'
+  | 'selected_scenes'
+  | 'multiple_sections';
+
+export type AmbientMusicMood =
+  | 'off'
+  | 'warm_investigative'
+  | 'tech_pulse'
+  | 'minimal_acoustic';
+
+export type DocumentaryCaptionStyle = 'ass_word_highlight' | 'editorial_lower_third' | 'clean_minimal';
+
+export interface FootageProviderCredentialStatus {
+  provider: 'pexels' | 'pixabay';
+  configured: boolean;
+  source: 'session' | 'env' | 'none';
+  maskedKey: string;
+  lastTestedAt?: string | null;
+  lastTestOk?: boolean;
+  lastTestMessage?: string;
+}
+
+export interface FootageCredentialsSummary {
+  pexels: FootageProviderCredentialStatus;
+  pixabay: FootageProviderCredentialStatus;
+}
+
+export interface FootageClipCandidate {
+  id: string;
+  provider: FootageProviderId;
+  providerClipId: string;
+  title: string;
+  tags: string[];
+  creatorName: string;
+  creatorUrl: string;
+  sourcePageUrl: string;
+  licenseLabel: string;
+  downloadUrl: string;
+  previewUrl: string;
+  thumbnailUrl: string;
+  width: number;
+  height: number;
+  durationSec: number;
+  fps: number;
+  mimeType: string;
+  relevanceScore: number;
+  technicalScore: number;
+  combinedScore: number;
+  orientation: 'portrait' | 'landscape' | 'square';
+  cachedDiskPath?: string;
+  localStreamUrl?: string;
+}
+
+export interface DocumentaryScenePlan {
+  sceneId: string;
+  sceneIndex: number;
+  narrationText: string;
+  startSec: number;
+  endSec: number;
+  estimatedDurationSec: number;
+  mainSubject: string;
+  searchKeywords: string[];
+  alternativeKeywords: string[];
+  preferredCategory: string;
+  visualRequirement: string;
+  recommendedClipDurationSec: number;
+  transitionType: 'cut' | 'dissolve' | 'fade';
+  includeAvatar: boolean;
+  avatarRole?: 'intro' | 'outro' | 'presenter_callout' | 'none';
+  selectedClip: FootageClipCandidate | null;
+  alternativeCandidates: FootageClipCandidate[];
+  usedFallback: boolean;
+  fallbackReason?: string;
+}
+
+export interface DocumentaryPlanResponse {
+  title: string;
+  aspectRatio: '9:16' | '16:9' | '1:1';
+  estimatedTotalSec: number;
+  sceneCount: number;
+  scenes: DocumentaryScenePlan[];
+  missingFootageCount: number;
+  providerWarnings: string[];
+  plannerMode: 'gemini_director' | 'heuristic_director';
+  credentialsConfigured: {
+    pexels: boolean;
+    pixabay: boolean;
+  };
+}
+
+export type DocumentaryRenderStageId =
+  | 'planning_scenes'
+  | 'searching_footage'
+  | 'downloading_clips'
+  | 'generating_voiceover'
+  | 'generating_captions'
+  | 'assembling_video'
+  | 'mixing_audio'
+  | 'encoding_mp4'
+  | 'validating_output'
+  | 'completed'
+  | 'failed';
+
+export interface DocumentaryRenderProgress {
+  jobId: string;
+  stage: DocumentaryRenderStageId;
+  stageLabel: string;
+  stepIndex: number;
+  totalSteps: number;
+  pct: number;
+  detail: string;
+  startedAt: string;
+  updatedAt: string;
+  error?: string;
+  video?: VideoRenderJob;
+  workspace?: WorkspaceState;
 }
 
 export interface ProviderBenchmark {
@@ -626,12 +770,36 @@ export interface WorkspaceState {
   };
 }
 
+export interface PublicUserAccount {
+  id: string;
+  email: string;
+  displayName: string;
+  createdAt: string;
+}
+
+export interface PersonalGeminiCredentialStatus {
+  configured: boolean;
+  maskedKey: string;
+  lastTestedAt: string | null;
+  lastTestOk?: boolean;
+  lastTestMessage?: string;
+}
+
+export interface AccountVaultSummary {
+  signedIn: boolean;
+  account: PublicUserAccount | null;
+  gemini: PersonalGeminiCredentialStatus;
+  footage: FootageCredentialsSummary;
+}
+
 export interface BillingProtectionStatus {
   paidVeoLocked: boolean;
-  stripeEnabled: boolean;
+  zeroBillVerified: boolean;
   sessionIsolated: boolean;
   sessionIdPreview: string;
-  testerCreditBalanceUsd: number;
+  authenticatedUser?: PublicUserAccount | null;
+  hasPersonalGeminiKey?: boolean;
+  personalGeminiMaskedKey?: string;
   geminiHourlyRemaining: number;
   geminiHourlyLimit: number;
   geminiDailyRemaining: number;

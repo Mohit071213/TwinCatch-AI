@@ -1,7 +1,24 @@
-import type { WorkspaceMode, WorkspaceState } from '../types';
+import type {
+  AccountVaultSummary,
+  PersonalGeminiCredentialStatus,
+  PublicUserAccount,
+  WorkspaceMode,
+  WorkspaceState,
+} from '../types';
 
 const SESSION_STORAGE_KEY = 'twinforge_tester_session_id';
 const OWNER_TOKEN_STORAGE_KEY = 'twinforge_owner_unlock_token';
+
+// Strictly in-memory bearer fallback alongside HttpOnly auth cookie (never written to web storage)
+let inMemoryAuthBearerToken = '';
+
+export function getAuthBearerToken(): string {
+  return inMemoryAuthBearerToken;
+}
+
+export function setAuthBearerToken(token: string | null | undefined): void {
+  inMemoryAuthBearerToken = typeof token === 'string' ? token.trim() : '';
+}
 
 export function getTesterSessionId(): string {
   if (typeof window === 'undefined') return 'server_local';
@@ -52,6 +69,9 @@ export async function apiRequest<T = WorkspaceState>(
   const headers = new Headers(options.headers || {});
   headers.set('x-workspace-mode', mode);
   headers.set('x-workspace-session', getTesterSessionId());
+  if (inMemoryAuthBearerToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${inMemoryAuthBearerToken}`);
+  }
   const ownerToken = getOwnerUnlockToken();
   if (ownerToken) {
     headers.set('x-owner-unlock-token', ownerToken);
@@ -62,6 +82,7 @@ export async function apiRequest<T = WorkspaceState>(
 
   const res = await fetch(url, {
     ...options,
+    credentials: 'include',
     headers,
   });
 
@@ -82,6 +103,94 @@ export async function apiRequest<T = WorkspaceState>(
   }
 
   return data as T;
+}
+
+export async function getAuthMe(mode: WorkspaceMode): Promise<{
+  authenticated: boolean;
+  user: PublicUserAccount | null;
+  bearerToken: string | null;
+}> {
+  const data = await apiRequest<{
+    authenticated: boolean;
+    user: PublicUserAccount | null;
+    bearerToken: string | null;
+  }>('/api/auth/me', mode);
+  setAuthBearerToken(data.bearerToken || '');
+  return data;
+}
+
+export async function registerAccount(
+  mode: WorkspaceMode,
+  payload: { email: string; password: string; displayName?: string }
+): Promise<{ user: PublicUserAccount; token: string; workspace: WorkspaceState }> {
+  const data = await apiRequest<{ user: PublicUserAccount; token: string; workspace: WorkspaceState }>(
+    '/api/auth/register',
+    mode,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  setAuthBearerToken(data.token);
+  return data;
+}
+
+export async function loginAccount(
+  mode: WorkspaceMode,
+  payload: { email: string; password: string }
+): Promise<{ user: PublicUserAccount; token: string; workspace: WorkspaceState }> {
+  const data = await apiRequest<{ user: PublicUserAccount; token: string; workspace: WorkspaceState }>(
+    '/api/auth/login',
+    mode,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  setAuthBearerToken(data.token);
+  return data;
+}
+
+export async function logoutAccount(
+  mode: WorkspaceMode
+): Promise<{ ok: boolean; workspace: WorkspaceState }> {
+  const data = await apiRequest<{ ok: boolean; workspace: WorkspaceState }>('/api/auth/logout', mode, {
+    method: 'POST',
+  });
+  setAuthBearerToken('');
+  return data;
+}
+
+export async function getAccountVault(mode: WorkspaceMode): Promise<AccountVaultSummary> {
+  return apiRequest<AccountVaultSummary>('/api/account/vault', mode);
+}
+
+export async function savePersonalGeminiKey(
+  mode: WorkspaceMode,
+  apiKey: string
+): Promise<{ vault: AccountVaultSummary; workspace: WorkspaceState }> {
+  return apiRequest<{ vault: AccountVaultSummary; workspace: WorkspaceState }>(
+    '/api/account/vault/gemini',
+    mode,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ apiKey }),
+    }
+  );
+}
+
+export async function testPersonalGeminiKey(
+  mode: WorkspaceMode,
+  apiKey?: string
+): Promise<{ ok: boolean; message: string; gemini: PersonalGeminiCredentialStatus }> {
+  return apiRequest<{ ok: boolean; message: string; gemini: PersonalGeminiCredentialStatus }>(
+    '/api/account/vault/gemini/test',
+    mode,
+    {
+      method: 'POST',
+      body: JSON.stringify({ apiKey: apiKey || '' }),
+    }
+  );
 }
 
 export function formatCurrency(usd: number): string {

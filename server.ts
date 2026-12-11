@@ -6,6 +6,7 @@ import { XMLParser } from 'fast-xml-parser';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import type {
+  AccountVaultSummary,
   AnimationPresetMode,
   ColorGradePreset,
   ConnectorAuthType,
@@ -15,6 +16,7 @@ import type {
   IntegrationConnector,
   PresenterVisualMode,
   ProductionStyle,
+  PublicUserAccount,
   PublishingDraft,
   QualityTier,
   RewriteAction,
@@ -39,6 +41,7 @@ import {
   isGeminiConfigured,
   rewriteScriptVariant,
   synthesizeGeminiSpeechWav,
+  testGeminiApiKey,
   transcribeUploadedAudio,
 } from './server/gemini.ts';
 import {
@@ -64,19 +67,34 @@ import {
 } from './server/store.ts';
 import { VISUAL_PROMPT_LIBRARY } from './src/lib/promptLibrary.ts';
 import { SCENE_CACHE_DIR, planAndFetchScriptVisuals } from './server/visualDirector.ts';
+import { registerDocumentaryRoutes } from './server/documentaryRunner.ts';
+import {
+  authenticateEmailAccount,
+  clearAuthSessionCookie,
+  extractAuthTokenFromRequest,
+  issueAuthSessionToken,
+  registerEmailAccount,
+  resolveAccountOwnerKey,
+  resolveAuthenticatedAccount,
+  revokeAuthSessionToken,
+  setAuthSessionCookie,
+  verifyCookieMutationCsrf,
+} from './server/auth.ts';
+import {
+  getFootageCredentialsSummary,
+  getPersonalGeminiCredentialStatus,
+  recordPersonalGeminiTestResult,
+  resolvePersonalGeminiApiKey,
+  setPersonalGeminiApiKey,
+} from './server/providerSecrets.ts';
 import {
   consumeFreeGeminiQuota,
-  createStripeCheckoutSession,
-  deductTesterCredits,
   evaluatePaidVeoAccess,
   getBillingProtectionStatus,
   inspectFreeGeminiQuota,
   isOwnerAuthorized,
   isPaidVeoFlagEnabled,
-  isStripeConfigured,
-  refundTesterCredits,
   resolveSessionId,
-  verifyAndApplyStripeSession,
 } from './server/billing.ts';
 
 function resolveMode(req: express.Request): WorkspaceMode {
@@ -86,16 +104,60 @@ function resolveMode(req: express.Request): WorkspaceMode {
   return 'live';
 }
 
+function applyAccountStateToWorkspace(
+  state: WorkspaceState,
+  personalGemini: { apiKey: string | null; isPersonalByo: boolean; maskedKey: string }
+): WorkspaceState {
+  const effectiveGeminiOk = isGeminiConfigured(personalGemini.apiKey);
+  state.capabilities.geminiConfigured = effectiveGeminiOk;
+
+  const geminiInt = state.integrations.find((i) => i.id === 'gemini_intelligence');
+  if (geminiInt) {
+    geminiInt.configured = effectiveGeminiOk;
+    geminiInt.status = effectiveGeminiOk ? 'connected' : 'unconfigured';
+    geminiInt.notes = personalGemini.isPersonalByo
+      ? `Using your personal Gemini key (${personalGemini.maskedKey}) from Account Vault ($0.00 developer cost).`
+      : geminiInt.notes;
+  }
+
+  const veoInt = state.integrations.find((i) => i.id === 'gemini_omni_veo');
+  if (veoInt) {
+    const unlockedByHost = isPaidVeoFlagEnabled();
+    veoInt.configured = personalGemini.isPersonalByo || (effectiveGeminiOk && unlockedByHost);
+    veoInt.status = personalGemini.isPersonalByo || (effectiveGeminiOk && unlockedByHost) ? 'connected' : 'unconfigured';
+    veoInt.notes = personalGemini.isPersonalByo
+      ? `Unlocked with your personal Gemini API key (${personalGemini.maskedKey}). Veo renders bill strictly to your own Google API account ($0.00 developer bill).`
+      : unlockedByHost
+        ? 'Host-unlocked for owner key.'
+        : 'LOCKED by Developer Zero-Bill Shield ($0.00 risk). Sign in and add your own Gemini API key in Account Vault, or use Free Documentary FFmpeg / Canvas ($0.00).';
+  }
+
+  return state;
+}
+
 async function readReqWorkspace(req: express.Request): Promise<{
   mode: WorkspaceMode;
   sessionId: string | null;
+  ownerKey: string | null;
+  authUser: PublicUserAccount | null;
+  personalGemini: { apiKey: string | null; isPersonalByo: boolean; maskedKey: string };
   state: WorkspaceState;
 }> {
   const mode = resolveMode(req);
   const sessionId = resolveSessionId(req);
-  const state = await readWorkspace(mode, sessionId);
-  state.capabilities.billingProtection = await getBillingProtectionStatus({ req, sessionId });
-  return { mode, sessionId, state };
+  const authUser = await resolveAuthenticatedAccount(req);
+  const ownerKey = resolveAccountOwnerKey(authUser, sessionId);
+  const personalGemini = await resolvePersonalGeminiApiKey(ownerKey);
+  const state = await readWorkspace(mode, ownerKey);
+  state.capabilities.billingProtection = await getBillingProtectionStatus({
+    req,
+    sessionId,
+    authenticatedUser: authUser,
+    hasPersonalGeminiKey: personalGemini.isPersonalByo,
+    personalGeminiMaskedKey: personalGemini.maskedKey,
+  });
+  applyAccountStateToWorkspace(state, personalGemini);
+  return { mode, sessionId, ownerKey, authUser, personalGemini, state };
 }
 
 async function writeReqWorkspace(
@@ -104,8 +166,18 @@ async function writeReqWorkspace(
 ): Promise<WorkspaceState> {
   const mode = resolveMode(req);
   const sessionId = resolveSessionId(req);
-  const saved = await writeWorkspace(mode, state, sessionId);
-  saved.capabilities.billingProtection = await getBillingProtectionStatus({ req, sessionId });
+  const authUser = await resolveAuthenticatedAccount(req);
+  const ownerKey = resolveAccountOwnerKey(authUser, sessionId);
+  const personalGemini = await resolvePersonalGeminiApiKey(ownerKey);
+  const saved = await writeWorkspace(mode, state, ownerKey);
+  saved.capabilities.billingProtection = await getBillingProtectionStatus({
+    req,
+    sessionId,
+    authenticatedUser: authUser,
+    hasPersonalGeminiKey: personalGemini.isPersonalByo,
+    personalGeminiMaskedKey: personalGemini.maskedKey,
+  });
+  applyAccountStateToWorkspace(saved, personalGemini);
   return saved;
 }
 
@@ -137,7 +209,7 @@ function estimateJobCost(
   voiceProvider: VoiceProviderId,
   visualProvider: VisualProviderId,
   durationSec: number,
-  veoGate?: { allowed: boolean; billedTo: 'owner' | 'tester_credits' | 'blocked'; reason?: string }
+  veoGate?: { allowed: boolean; billedTo: 'owner' | 'user_byo_gemini' | 'blocked'; reason?: string }
 ): CostEstimate {
   const mins = Math.max(0.5, durationSec / 60);
 
@@ -156,6 +228,7 @@ function estimateJobCost(
   const estimatedTotalUsd = Number((estimatedVoiceUsd + estimatedVisualUsd).toFixed(4));
 
   const isFreeVisual =
+    visualProvider === 'ffmpeg_documentary' ||
     visualProvider === 'free_canvas_animator' ||
     visualProvider === 'ffmpeg_local' ||
     visualProvider === 'free_hf_space';
@@ -175,7 +248,7 @@ function estimateJobCost(
       : visualProvider === 'gemini_omni_veo'
         ? veoGate?.billedTo === 'owner'
           ? 'owner_authorized'
-          : 'tester_prepaid_credits'
+          : 'user_byo_gemini'
         : isByoPaidProvider
           ? 'tester_byo_provider'
           : 'free_zero_cost';
@@ -194,10 +267,16 @@ function estimateJobCost(
   if (paidVeoBlockedByServer) {
     qualityAdvisory =
       veoGate?.reason ||
-      'Gemini Omni / Veo is locked by Developer Zero-Bill Shield ($0.00 risk). Use Free Cinema, your own Paid Provider Token in Integrations, or Remix in AI Studio.';
+      'Zero-Bill Shield Active ($0.00 developer cost). Sign in with your Email Account and add your own Gemini API key in Account Vault, or use Free Documentary FFmpeg / Canvas ($0.00).';
+  } else if (visualProvider === 'gemini_omni_veo' && veoGate?.billedTo === 'user_byo_gemini') {
+    qualityAdvisory =
+      'Personal Gemini API Key active: Gemini Omni / Veo runs directly against YOUR Google Gemini account ($0.00 developer bill).';
   } else if (isByoPaidProvider) {
     qualityAdvisory =
       'Bring-Your-Own Paid API active: calls authenticate with YOUR token in Integrations so your own provider account gets billed directly ($0.00 developer cost).';
+  } else if (visualProvider === 'ffmpeg_documentary') {
+    qualityAdvisory =
+      'Real Documentary B-Roll Engine active: Pexels + Pixabay moving MP4 footage, dynamic multi-clip pacing, highlighted ASS captions, and ducked ambient bed at $0.00 cost.';
   } else if (qualityTier === 'local_free') {
     const freeVoiceLabel =
       voiceProvider === 'free_hindi_neural'
@@ -400,6 +479,14 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
 
+  // CSRF check for cookie-authenticated API mutations
+  app.use('/api', (req, res, next) => {
+    if (!verifyCookieMutationCsrf(req)) {
+      return res.status(403).json({ error: 'Cross-site mutation blocked by CSRF verification.' });
+    }
+    next();
+  });
+
   const upload = multer({
     storage: multer.diskStorage({
       destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
@@ -422,57 +509,241 @@ async function startServer() {
     res.json({ ok: true, status: 'ready', uptimeSec: Math.round(process.uptime()) });
   });
 
-  // Billing Protection & Stripe Prepaid Credit Endpoints (Free Local Ledger)
+  // Zero-Bill Status (Free Tier + Personal BYO Gemini status; Stripe completely removed)
   app.get('/api/billing/status', async (req, res) => {
     try {
+      const authUser = await resolveAuthenticatedAccount(req);
       const sessionId = resolveSessionId(req);
-      res.json(await getBillingProtectionStatus({ req, sessionId }));
+      const ownerKey = resolveAccountOwnerKey(authUser, sessionId);
+      const personalGemini = await resolvePersonalGeminiApiKey(ownerKey);
+      res.json(
+        await getBillingProtectionStatus({
+          req,
+          sessionId,
+          authenticatedUser: authUser,
+          hasPersonalGeminiKey: personalGemini.isPersonalByo,
+          personalGeminiMaskedKey: personalGemini.maskedKey,
+        })
+      );
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
   });
 
-  app.post('/api/billing/create-checkout-session', async (req, res) => {
+  // Built-in Email & Password Accounts (Free Server JSON Store — $0.00 DB cost)
+  app.get('/api/auth/me', async (req, res) => {
     try {
-      const sessionId = resolveSessionId(req);
-      if (!sessionId) {
-        return res.status(400).json({ error: 'Tester workspace session header is required.' });
-      }
-      if (!isPaidVeoFlagEnabled() || !isStripeConfigured()) {
-        return res.status(403).json({
-          error:
-            'Prepaid Stripe Checkout is not enabled by the developer on this preview. Paid Gemini Veo stays locked ($0.00 developer risk). Connect your own Paid API token in Integrations or Remix in AI Studio.',
-        });
-      }
-      const amountUsd = Math.max(2, Math.min(100, Number(req.body?.amountUsd) || 5));
-      const reqOrigin = `${req.headers['x-forwarded-proto'] || req.protocol}://${req.headers['x-forwarded-host'] || req.get('host')}`;
-      const session = await createStripeCheckoutSession({
-        sessionId,
-        amountUsd,
-        successUrl: `${reqOrigin}/?stripe_session_id={CHECKOUT_SESSION_ID}`,
-        cancelUrl: `${reqOrigin}/?stripe_cancelled=1`,
+      const authUser = await resolveAuthenticatedAccount(req);
+      const { token } = extractAuthTokenFromRequest(req);
+      res.json({
+        authenticated: Boolean(authUser),
+        user: authUser,
+        bearerToken: authUser ? token : null,
       });
-      res.json(session);
     } catch (err: any) {
-      res.status(500).json({ error: err.message || 'Failed to start Stripe Checkout.' });
+      res.status(500).json({ error: err.message || 'Failed to inspect auth session.' });
     }
   });
 
-  app.post('/api/billing/verify-stripe-session', async (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
     try {
+      const { email, password, displayName } = req.body || {};
+      const user = await registerEmailAccount({
+        email: String(email || ''),
+        password: String(password || ''),
+        displayName: typeof displayName === 'string' ? displayName : undefined,
+      });
+      const { token } = await issueAuthSessionToken(user.id);
+      setAuthSessionCookie(res, req, token);
+
+      const mode = resolveMode(req);
+      const liveState = await readWorkspace('live', user.id);
+      liveState.settings.creatorEmail = user.email;
+      if (!liveState.twin.personality.creatorName) {
+        liveState.twin.personality.creatorName = user.displayName;
+      }
+      appendAuditLog(liveState, {
+        actor: user.displayName,
+        category: 'security',
+        action: 'Email Account Created ($0.00 Free Store)',
+        detail: `Registered ${user.email} with isolated workspace & personal API Key Vault.`,
+      });
+      await writeWorkspace('live', liveState, user.id);
+
+      const activeState = mode === 'live' ? liveState : await readWorkspace('demo', user.id);
       const sessionId = resolveSessionId(req);
-      if (!sessionId) {
-        return res.status(400).json({ error: 'Tester workspace session header is required.' });
-      }
-      const stripeSessionId = String(req.body?.stripeSessionId || '').trim();
-      if (!stripeSessionId) {
-        return res.status(400).json({ error: 'stripeSessionId is required.' });
-      }
-      const result = await verifyAndApplyStripeSession({ stripeSessionId, sessionId });
-      const status = await getBillingProtectionStatus({ req, sessionId });
-      res.json({ ...result, billingProtection: status });
+      const personalGemini = await resolvePersonalGeminiApiKey(user.id);
+      activeState.capabilities.billingProtection = await getBillingProtectionStatus({
+        req,
+        sessionId,
+        authenticatedUser: user,
+        hasPersonalGeminiKey: personalGemini.isPersonalByo,
+        personalGeminiMaskedKey: personalGemini.maskedKey,
+      });
+      applyAccountStateToWorkspace(activeState, personalGemini);
+
+      res.status(201).json({ user, token, workspace: activeState });
     } catch (err: any) {
-      res.status(400).json({ error: err.message || 'Failed to verify Stripe payment.' });
+      res.status(err?.status || 400).json({ error: err.message || 'Registration failed.' });
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const { email, password } = req.body || {};
+      const user = await authenticateEmailAccount({
+        email: String(email || ''),
+        password: String(password || ''),
+      });
+      const { token } = await issueAuthSessionToken(user.id);
+      setAuthSessionCookie(res, req, token);
+
+      const mode = resolveMode(req);
+      const sessionId = resolveSessionId(req);
+      const personalGemini = await resolvePersonalGeminiApiKey(user.id);
+      const workspace = await readWorkspace(mode, user.id);
+      workspace.settings.creatorEmail = user.email;
+      workspace.capabilities.billingProtection = await getBillingProtectionStatus({
+        req,
+        sessionId,
+        authenticatedUser: user,
+        hasPersonalGeminiKey: personalGemini.isPersonalByo,
+        personalGeminiMaskedKey: personalGemini.maskedKey,
+      });
+      applyAccountStateToWorkspace(workspace, personalGemini);
+
+      res.json({ user, token, workspace });
+    } catch (err: any) {
+      res.status(err?.status || 401).json({ error: err.message || 'Sign in failed.' });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    try {
+      const { token } = extractAuthTokenFromRequest(req);
+      await revokeAuthSessionToken(token);
+      clearAuthSessionCookie(res, req);
+
+      const mode = resolveMode(req);
+      const sessionId = resolveSessionId(req);
+      const personalGemini = await resolvePersonalGeminiApiKey(sessionId);
+      const workspace = await readWorkspace(mode, sessionId);
+      workspace.capabilities.billingProtection = await getBillingProtectionStatus({
+        req,
+        sessionId,
+        authenticatedUser: null,
+        hasPersonalGeminiKey: personalGemini.isPersonalByo,
+        personalGeminiMaskedKey: personalGemini.maskedKey,
+      });
+      applyAccountStateToWorkspace(workspace, personalGemini);
+
+      res.json({ ok: true, workspace });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Logout failed.' });
+    }
+  });
+
+  // Personal API Key Vault (Per-Account Encrypted/Isolated Server Store — Never Echoes Raw Keys)
+  app.get('/api/account/vault', async (req, res) => {
+    try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      const ownerKey = resolveAccountOwnerKey(authUser, resolveSessionId(req));
+      const [gemini, footage] = await Promise.all([
+        getPersonalGeminiCredentialStatus(ownerKey),
+        getFootageCredentialsSummary(ownerKey),
+      ]);
+      const vault: AccountVaultSummary = {
+        signedIn: Boolean(authUser),
+        account: authUser,
+        gemini,
+        footage,
+      };
+      res.json(vault);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to read Account Vault.' });
+    }
+  });
+
+  app.put('/api/account/vault/gemini', async (req, res) => {
+    try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      if (!authUser) {
+        return res.status(401).json({
+          error: 'Sign in with an email account first to save your personal Gemini API key.',
+        });
+      }
+      const apiKey = String(req.body?.apiKey || '');
+      const geminiStatus = await setPersonalGeminiApiKey({
+        ownerKey: authUser.id,
+        apiKey,
+      });
+      const mode = resolveMode(req);
+      const sessionId = resolveSessionId(req);
+      const personalGemini = await resolvePersonalGeminiApiKey(authUser.id);
+      const state = await readWorkspace(mode, authUser.id);
+      appendAuditLog(state, {
+        actor: authUser.displayName,
+        category: 'security',
+        action: apiKey.trim()
+          ? 'Saved Personal Gemini API Key (Account Vault)'
+          : 'Cleared Personal Gemini API Key',
+        detail: apiKey.trim()
+          ? `Masked key ${geminiStatus.maskedKey} stored server-only. Veo & Gemini features bill your own key.`
+          : 'Reverted to free-tier protected preview defaults.',
+      });
+      const savedWorkspace = await writeWorkspace(mode, state, authUser.id);
+      savedWorkspace.capabilities.billingProtection = await getBillingProtectionStatus({
+        req,
+        sessionId,
+        authenticatedUser: authUser,
+        hasPersonalGeminiKey: personalGemini.isPersonalByo,
+        personalGeminiMaskedKey: personalGemini.maskedKey,
+      });
+      applyAccountStateToWorkspace(savedWorkspace, personalGemini);
+
+      const vault: AccountVaultSummary = {
+        signedIn: true,
+        account: authUser,
+        gemini: geminiStatus,
+        footage: await getFootageCredentialsSummary(authUser.id),
+      };
+      res.json({ vault, workspace: savedWorkspace });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Could not update personal Gemini API key.' });
+    }
+  });
+
+  app.post('/api/account/vault/gemini/test', async (req, res) => {
+    try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      if (!authUser) {
+        return res.status(401).json({
+          error: 'Sign in with an email account first to test and verify your personal Gemini key.',
+        });
+      }
+      const pendingRaw = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+      let keyToTest = pendingRaw;
+      if (!keyToTest) {
+        const stored = await resolvePersonalGeminiApiKey(authUser.id);
+        keyToTest = stored.apiKey || '';
+      }
+      if (!keyToTest) {
+        return res.status(400).json({ error: 'Enter or save a personal Gemini API key before testing.' });
+      }
+
+      const result = await testGeminiApiKey(keyToTest);
+      const geminiStatus = await recordPersonalGeminiTestResult({
+        ownerKey: authUser.id,
+        ok: result.ok,
+        message: result.message,
+      });
+      res.json({
+        ok: result.ok,
+        message: result.message,
+        gemini: geminiStatus,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Personal Gemini API key check failed.' });
     }
   });
 
@@ -580,21 +851,22 @@ async function startServer() {
 
   app.post('/api/twin/transcribe-voice/:id', async (req, res) => {
     try {
-      const { sessionId, state } = await readReqWorkspace(req);
+      const { ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const sample = state.twin.voiceSamples.find((v) => v.id === req.params.id);
       if (!sample) return res.status(404).json({ error: 'Voice sample not found.' });
       const localPath = resolveLocalAssetPath(sample.url);
       if (!localPath) {
         return res.status(400).json({ error: 'This sample has no audio file on disk to transcribe.' });
       }
-      if (isGeminiConfigured()) {
-        const q = await consumeFreeGeminiQuota(req, sessionId);
+      if (isGeminiConfigured(personalGemini.apiKey)) {
+        const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
         if (!q.ok) return res.status(429).json({ error: q.error });
       }
       const transcript = await transcribeUploadedAudio({
         audioFilePath: localPath,
         mimeType: sample.mimeType,
         languageHint: sample.language,
+        geminiApiKey: personalGemini.apiKey,
       });
       sample.transcript = transcript || '(No clear speech detected)';
       sample.verified = Boolean(transcript && transcript.trim().length > 2);
@@ -848,7 +1120,7 @@ async function startServer() {
   // Online Viral Ideas Search (Google Search Grounding across Comedy, Science, Knowledge, etc.)
   app.post('/api/intelligence/fetch-online', async (req, res) => {
     try {
-      const { sessionId, state } = await readReqWorkspace(req);
+      const { ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const { genre, query, language, alsoImportToRadar } = req.body as {
         genre?: ScriptGenre;
         query?: string;
@@ -860,8 +1132,8 @@ async function startServer() {
       const targetLang: TwinLanguage =
         language || state.twin.personality.primaryLanguage || 'Hindi';
 
-      if (isGeminiConfigured()) {
-        const q = await consumeFreeGeminiQuota(req, sessionId);
+      if (isGeminiConfigured(personalGemini.apiKey)) {
+        const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
         if (!q.ok) return res.status(429).json({ error: q.error });
       }
 
@@ -870,6 +1142,7 @@ async function startServer() {
         query: query ? String(query) : undefined,
         language: targetLang,
         personality: state.twin.personality,
+        geminiApiKey: personalGemini.apiKey,
       });
 
       const existing = Array.isArray(state.onlineIdeas) ? state.onlineIdeas : [];
@@ -998,7 +1271,7 @@ async function startServer() {
   // Content Intelligence Script Generation
   app.post('/api/intelligence/generate', async (req, res) => {
     try {
-      const { sessionId, state } = await readReqWorkspace(req);
+      const { ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const {
         trendId,
         trendTopic,
@@ -1020,8 +1293,8 @@ async function startServer() {
       };
       if (!trendTopic) return res.status(400).json({ error: 'A trend topic or prompt is required.' });
 
-      if (isGeminiConfigured()) {
-        const q = await consumeFreeGeminiQuota(req, sessionId);
+      if (isGeminiConfigured(personalGemini.apiKey)) {
+        const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
         if (!q.ok) return res.status(429).json({ error: q.error });
       }
 
@@ -1034,6 +1307,7 @@ async function startServer() {
         genre,
         writingStyle,
         sourceUrl,
+        geminiApiKey: personalGemini.apiKey,
       });
 
       const pack = {
@@ -1063,7 +1337,7 @@ async function startServer() {
   // AI Writing Assist / Rewrite on an active script variant
   app.post('/api/intelligence/:id/rewrite', async (req, res) => {
     try {
-      const { sessionId, state } = await readReqWorkspace(req);
+      const { ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const pack = state.scripts.find((s) => s.id === req.params.id);
       if (!pack) return res.status(404).json({ error: 'Script pack not found.' });
 
@@ -1074,8 +1348,8 @@ async function startServer() {
         pack.variants[0];
       if (!targetVar) return res.status(404).json({ error: 'Script variant not found.' });
 
-      if (isGeminiConfigured()) {
-        const q = await consumeFreeGeminiQuota(req, sessionId);
+      if (isGeminiConfigured(personalGemini.apiKey)) {
+        const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
         if (!q.ok) return res.status(429).json({ error: q.error });
       }
 
@@ -1088,6 +1362,7 @@ async function startServer() {
         writingStyle: pack.writingStyle,
         language: pack.language,
         personality: state.twin.personality,
+        geminiApiKey: personalGemini.apiKey,
       });
 
       targetVar.hook3s = rewritten.hook3s;
@@ -1144,7 +1419,7 @@ async function startServer() {
   // Voice Engine Audition
   app.post('/api/voice/audition', async (req, res) => {
     try {
-      const { sessionId, state } = await readReqWorkspace(req);
+      const { ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const {
         text,
         provider,
@@ -1205,7 +1480,7 @@ async function startServer() {
           resolvedVoiceLabel = `${edgeRes.voiceUsed} (Free Conversational Hindi Neural)`;
         } catch (edgeErr: any) {
           // Explicit documented fallback to Gemini Lite TTS if Edge TTS endpoint is temporarily unreachable
-          const q = await consumeFreeGeminiQuota(req, sessionId);
+          const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
           if (!q.ok) {
             return res.status(429).json({
               error: `Free Edge TTS stream temporarily unreachable (${edgeErr.message || 'network'}) and ${q.error}`,
@@ -1218,6 +1493,7 @@ async function startServer() {
             language: language || 'Hindi',
             emotion: emotion || 'Conversational Editorial',
             outputWavPath: outPath,
+            geminiApiKey: personalGemini.apiKey,
           });
           resolvedProvider = 'gemini_lite_tts';
           actualTtsModel = ttsResult.modelUsed;
@@ -1281,7 +1557,7 @@ async function startServer() {
         await fs.writeFile(outPath, buf);
         resolvedVoiceLabel = `${voiceIdentity || 'Authorized Cloned Voice'} (Your Token)`;
       } else {
-        const q = await consumeFreeGeminiQuota(req, sessionId);
+        const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
         if (!q.ok) {
           return res.status(429).json({ error: q.error });
         }
@@ -1292,10 +1568,11 @@ async function startServer() {
           language: language || 'English',
           emotion: emotion || 'Conversational Editorial',
           outputWavPath: outPath,
+          geminiApiKey: personalGemini.apiKey,
         });
         actualTtsModel = ttsResult.modelUsed;
-        resolvedVoiceLabel = `${voiceIdentity || 'Charon'} (Studio Preset — Non-Cloned)`;
-        fallbackNotice = `${actualTtsModel ? `Synthesized via ${actualTtsModel}. ` : ''}Using Gemini studio voice persona (not a personal voice clone). Configure ElevenLabs in Integrations for personal cloning.`;
+        resolvedVoiceLabel = `${voiceIdentity || 'Charon'} (${personalGemini.isPersonalByo ? 'Your Gemini Key' : 'Studio Preset — Non-Cloned'})`;
+        fallbackNotice = `${actualTtsModel ? `Synthesized via ${actualTtsModel}. ` : ''}${personalGemini.isPersonalByo ? 'Billed strictly to your own Gemini API key.' : 'Using Gemini studio voice persona (not a personal voice clone). Configure ElevenLabs or your own Gemini key in Integrations.'}`;
       }
 
       const durationSec = (await getMediaDurationSec(outPath)) || Math.max(3, Math.round(text.split(/\s+/).length / 2.3));
@@ -1355,19 +1632,17 @@ async function startServer() {
   // Pre-generation Cost Estimator & Quality Fallback Advisory
   app.post('/api/studio/estimate', async (req, res) => {
     try {
-      const { sessionId, state } = await readReqWorkspace(req);
+      const { personalGemini, state } = await readReqWorkspace(req);
       const { qualityTier, voiceProvider, visualProvider, durationSec } = req.body;
       const safeDur = Math.max(MIN_VIDEO_DURATION_SEC, Number(durationSec) || MIN_VIDEO_DURATION_SEC);
       const qTier = (qualityTier || 'local_free') as QualityTier;
       const vProv = (voiceProvider || 'free_hindi_neural') as VoiceProviderId;
       const visProv = (visualProvider || 'ffmpeg_local') as VisualProviderId;
-      const prelim = estimateJobCost(state, qTier, vProv, visProv, safeDur);
       const veoGate =
         visProv === 'gemini_omni_veo'
           ? await evaluatePaidVeoAccess({
               req,
-              sessionId,
-              estimatedUsd: prelim.estimatedTotalUsd,
+              hasPersonalGeminiKey: personalGemini.isPersonalByo,
             })
           : undefined;
       const estimate = estimateJobCost(state, qTier, vProv, visProv, safeDur, veoGate);
@@ -1385,7 +1660,7 @@ async function startServer() {
   // Plan script-matched backgrounds, prompt-library presets & diverse presenter visuals
   app.post('/api/studio/plan-visuals', async (req, res) => {
     try {
-      const { mode, sessionId, state } = await readReqWorkspace(req);
+      const { mode, ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const {
         title,
         scriptText,
@@ -1437,11 +1712,15 @@ async function startServer() {
         }));
 
       let allowGeminiVision = false;
-      if (isGeminiConfigured()) {
-        const q = await inspectFreeGeminiQuota(req, sessionId);
-        if (q.hourlyRemaining > 0 && q.dailyRemaining > 0) {
+      if (isGeminiConfigured(personalGemini.apiKey)) {
+        if (personalGemini.isPersonalByo) {
           allowGeminiVision = true;
-          await consumeFreeGeminiQuota(req, sessionId);
+        } else {
+          const q = await inspectFreeGeminiQuota(req, ownerKey);
+          if (q.hourlyRemaining > 0 && q.dailyRemaining > 0) {
+            allowGeminiVision = true;
+            await consumeFreeGeminiQuota(req, ownerKey, 1, false);
+          }
         }
       }
 
@@ -1462,6 +1741,7 @@ async function startServer() {
         twinFaceImageAssets: allowGeminiVision ? imageAssets : [],
         preferredPortraitId: portraitAssetId,
         beatTemplateOverrides: normalizedOverrides,
+        geminiApiKey: personalGemini.apiKey,
       });
 
       res.json({
@@ -1477,10 +1757,10 @@ async function startServer() {
     }
   });
 
-  // Video Render Pipeline (Local Free, Balanced, or Explicitly Approved Premium)
+  // Video Render Pipeline (Local Free, Balanced, or BYO Personal Key)
   app.post('/api/studio/render', async (req, res) => {
     try {
-      const { mode, sessionId, state } = await readReqWorkspace(req);
+      const { mode, ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const {
         title,
         scriptId,
@@ -1544,23 +1824,21 @@ async function startServer() {
         MIN_VIDEO_DURATION_SEC,
         Math.min(120, Math.round(Number(targetDurationSec) || Math.round(words / 2.2) || MIN_VIDEO_DURATION_SEC))
       );
-      const prelimCost = estimateJobCost(state, qualityTier, voiceProvider, visualProvider, estSec);
       const veoGate =
         visualProvider === 'gemini_omni_veo'
           ? await evaluatePaidVeoAccess({
               req,
-              sessionId,
-              estimatedUsd: prelimCost.estimatedTotalUsd,
+              hasPersonalGeminiKey: personalGemini.isPersonalByo,
             })
           : undefined;
       const costEst = estimateJobCost(state, qualityTier, voiceProvider, visualProvider, estSec, veoGate);
 
-      // CRITICAL SERVER LOCK: Block Paid Gemini Veo unconditionally unless unlocked by Owner token or verified tester Stripe credits
+      // CRITICAL SERVER LOCK: Block developer-billed Paid Gemini Veo unconditionally unless user provides their own Gemini API key or host owner unlock
       if (visualProvider === 'gemini_omni_veo' && (!veoGate || !veoGate.allowed)) {
         return res.status(403).json({
           error:
             veoGate?.reason ||
-            'Developer Zero-Bill Shield is ACTIVE: Paid Gemini Omni / Veo is locked server-side ($0.00 developer risk).',
+            'Developer Zero-Bill Shield is ACTIVE: Server-hosted Gemini Omni / Veo is locked ($0.00 developer risk).',
           code: 'PAID_VEO_LOCKED_ZERO_DEV_BILL',
           estimate: costEst,
         });
@@ -1642,6 +1920,7 @@ async function startServer() {
         twinFaceImageAssets: twinFaceImgAssets,
         preferredPortraitId: portraitAssetId,
         beatTemplateOverrides: normalizedRenderOverrides,
+        geminiApiKey: personalGemini.apiKey,
       });
 
       const chosenAsset =
@@ -1692,8 +1971,8 @@ async function startServer() {
             audioPath = wavOut;
             actualVoiceCost = 0;
           } catch {
-            // Fall back to Gemini Lite TTS if Edge TTS fails (only if free quota allows)
-            const q = await consumeFreeGeminiQuota(req, sessionId);
+            // Fall back to Gemini Lite TTS if Edge TTS fails (only if free quota or BYO key allows)
+            const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
             if (!q.ok) return res.status(429).json({ error: q.error });
             await synthesizeGeminiSpeechWav({
               text: spokenText.slice(0, 900),
@@ -1702,6 +1981,7 @@ async function startServer() {
               language: language || 'Hindi',
               emotion: emotion || 'Conversational',
               outputWavPath: wavOut,
+              geminiApiKey: personalGemini.apiKey,
             });
             audioPath = wavOut;
             actualVoiceCost = 0;
@@ -1739,7 +2019,7 @@ async function startServer() {
           audioPath = wavOut;
           actualVoiceCost = costEst.estimatedVoiceUsd;
         } else if (voiceProvider === 'gemini_flash_tts' || voiceProvider === 'gemini_lite_tts') {
-          const q = await consumeFreeGeminiQuota(req, sessionId);
+          const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
           if (!q.ok) return res.status(429).json({ error: q.error });
           const wavName = `render_tts_${Date.now()}_${crypto.randomUUID().slice(0, 4)}.wav`;
           const wavOut = path.join(AUDIO_DIR, wavName);
@@ -1750,6 +2030,7 @@ async function startServer() {
             language: language || 'English',
             emotion: emotion || 'Editorial',
             outputWavPath: wavOut,
+            geminiApiKey: personalGemini.apiKey,
           });
           audioPath = wavOut;
           actualVoiceCost = costEst.estimatedVoiceUsd;
@@ -1766,51 +2047,40 @@ async function startServer() {
       let durationSec = estSec;
       let provenanceNote = '';
       let costBilledTo: VideoRenderJob['costBilledTo'] =
-        voiceProvider === 'elevenlabs_webhook' ? 'tester_byo_token' : 'free';
+        voiceProvider === 'elevenlabs_webhook'
+          ? 'tester_byo_token'
+          : personalGemini.isPersonalByo &&
+              (voiceProvider === 'gemini_flash_tts' || voiceProvider === 'gemini_lite_tts')
+            ? 'user_byo_gemini'
+            : 'free';
 
       if (visualProvider === 'gemini_omni_veo') {
         const rawVeoPath = path.join(VIDEOS_DIR, `${jobId}_raw_veo.mp4`);
         const veoAspect = aspectRatio === '16:9' ? '16:9' : '9:16';
-        let chargedCredits = false;
-        if (veoGate?.billedTo === 'tester_credits' && sessionId) {
-          const deduct = await deductTesterCredits(sessionId, costEst.estimatedTotalUsd, jobId);
-          if (!deduct.ok) {
-            return res.status(402).json({
-              error: `Insufficient prepaid credits ($${deduct.remainingUsd.toFixed(2)}). Required: $${costEst.estimatedTotalUsd.toFixed(2)}.`,
-            });
-          }
-          chargedCredits = true;
-        }
-        try {
-          await generatePremiumVeoClip({
-            portraitImagePath: portraitPath,
-            prompt: `Photorealistic studio talking-head creator speaking calmly with natural blinking, subtle head movement, and ${emotion} expression. Framing: ${framing}. Lighting: warm architectural studio. Wardrobe: ${wardrobeNote || 'tailored blazer'}.`,
-            aspectRatio: veoAspect,
-            durationSec: Math.min(10, Math.max(4, Math.round(estSec))),
-            outputRawMp4Path: rawVeoPath,
-          });
-          // Preserve local FFmpeg mastering on top of Gemini Omni/Veo output
-          const mastered = await muxAudioAndWatermarkOnVideoFFmpeg({
-            sourceVideoPath: rawVeoPath,
-            audioPath,
-            aiDisclosureWatermark,
-            watermarkText: state.settings.watermarkText,
-            outputVideoPath: outVideoPath,
-            outputThumbPath: outThumbPath,
-          });
-          durationSec = mastered.durationSec;
-          actualVisualCost = costEst.estimatedVisualUsd;
-          costBilledTo = veoGate?.billedTo === 'owner' ? 'owner' : 'tester_credits';
-          provenanceNote =
-            veoGate?.billedTo === 'owner'
-              ? 'Gemini Omni / Veo Motion (Owner Unlocked) + Local FFmpeg Mastering'
-              : 'Gemini Omni / Veo Motion (Tester Prepaid Credits) + Local FFmpeg Mastering';
-        } catch (veoErr) {
-          if (chargedCredits && sessionId) {
-            await refundTesterCredits(sessionId, costEst.estimatedTotalUsd, jobId);
-          }
-          throw veoErr;
-        }
+        await generatePremiumVeoClip({
+          portraitImagePath: portraitPath,
+          prompt: `Photorealistic studio talking-head creator speaking calmly with natural blinking, subtle head movement, and ${emotion} expression. Framing: ${framing}. Lighting: warm architectural studio. Wardrobe: ${wardrobeNote || 'tailored blazer'}.`,
+          aspectRatio: veoAspect,
+          durationSec: Math.min(10, Math.max(4, Math.round(estSec))),
+          outputRawMp4Path: rawVeoPath,
+          geminiApiKey: veoGate?.billedTo === 'owner' ? undefined : personalGemini.apiKey,
+        });
+        // Preserve local FFmpeg mastering on top of Gemini Omni/Veo output
+        const mastered = await muxAudioAndWatermarkOnVideoFFmpeg({
+          sourceVideoPath: rawVeoPath,
+          audioPath,
+          aiDisclosureWatermark,
+          watermarkText: state.settings.watermarkText,
+          outputVideoPath: outVideoPath,
+          outputThumbPath: outThumbPath,
+        });
+        durationSec = mastered.durationSec;
+        actualVisualCost = costEst.estimatedVisualUsd;
+        costBilledTo = veoGate?.billedTo === 'owner' ? 'owner' : 'user_byo_gemini';
+        provenanceNote =
+          veoGate?.billedTo === 'owner'
+            ? 'Gemini Omni / Veo Motion (Owner Unlocked) + Local FFmpeg Mastering'
+            : 'Gemini Omni / Veo Motion (Your Personal Gemini Key) + Local FFmpeg Mastering';
       } else if (externalPaidConnector) {
         const reqOrigin = `${req.headers['x-forwarded-proto'] || req.protocol}://${req.headers['x-forwarded-host'] || req.get('host')}`;
         const rawWorkerMp4 = path.join(VIDEOS_DIR, `${jobId}_raw_worker.mp4`);
@@ -2149,7 +2419,7 @@ async function startServer() {
   // Side-by-Side Provider Benchmark Runner
   app.post('/api/benchmarks/run', async (req, res) => {
     try {
-      const { sessionId, state } = await readReqWorkspace(req);
+      const { ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const { providerId, scriptExcerpt, approvedPaidCharge } = req.body;
       const bm = state.benchmarks.find((b) => b.providerId === providerId);
       if (!bm) return res.status(404).json({ error: 'Benchmark provider not found.' });
@@ -2161,14 +2431,13 @@ async function startServer() {
       if (providerId === 'gemini_omni_veo') {
         const veoGate = await evaluatePaidVeoAccess({
           req,
-          sessionId,
-          estimatedUsd: 0.25,
+          hasPersonalGeminiKey: personalGemini.isPersonalByo,
         });
         if (!veoGate.allowed) {
           return res.status(403).json({
             error:
               veoGate.reason ||
-              'Developer Zero-Bill Shield is ACTIVE: Paid Gemini Omni / Veo benchmark is locked server-side ($0.00 developer risk).',
+              'Developer Zero-Bill Shield is ACTIVE: Server-hosted Gemini Omni / Veo benchmark is locked ($0.00 developer risk).',
             code: 'PAID_VEO_LOCKED_ZERO_DEV_BILL',
           });
         }
@@ -2204,7 +2473,7 @@ async function startServer() {
         bm.benchmarkedAt = new Date().toISOString();
         bm.notes = `Measured $0.00 Hindi neural synthesis (${edgeRes.voiceUsed}) in ${elapsed}ms. Audition for natural Hindi cadence & pronunciation.`;
       } else if (providerId === 'gemini_lite_tts' || providerId === 'gemini_flash_tts') {
-        const q = await consumeFreeGeminiQuota(req, sessionId);
+        const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
         if (!q.ok) return res.status(429).json({ error: q.error });
         const fname = `bm_${providerId}_${Date.now()}.wav`;
         const out = path.join(AUDIO_DIR, fname);
@@ -2215,6 +2484,7 @@ async function startServer() {
           language: state.twin.personality.primaryLanguage || 'English',
           emotion: 'Conversational Editorial',
           outputWavPath: out,
+          geminiApiKey: personalGemini.apiKey,
         });
         const elapsed = Date.now() - startMs;
         bm.verified = true;
@@ -2295,50 +2565,42 @@ async function startServer() {
         if (!portrait) {
           return res.status(400).json({ error: 'Upload a portrait first to benchmark Veo image-to-video.' });
         }
-        const veoGate = await evaluatePaidVeoAccess({ req, sessionId, estimatedUsd: 0.25 });
-        let chargedCredits = false;
-        const bmRef = `bm_veo_${Date.now()}`;
-        if (veoGate.billedTo === 'tester_credits' && sessionId) {
-          const deduct = await deductTesterCredits(sessionId, 0.25, bmRef);
-          if (!deduct.ok) {
-            return res.status(402).json({
-              error: `Insufficient prepaid credits ($${deduct.remainingUsd.toFixed(2)}) for $0.25 Veo benchmark.`,
-            });
-          }
-          chargedCredits = true;
-        }
-        try {
-          const rawVeo = path.join(VIDEOS_DIR, `bm_veo_raw_${Date.now()}.mp4`);
-          const vName = `bm_veo_${Date.now()}.mp4`;
-          const tName = `bm_veo_${Date.now()}.jpg`;
-          await generatePremiumVeoClip({
-            portraitImagePath: portrait,
-            prompt: `Photorealistic studio creator speaking calmly with natural facial expressions and blinking. ${sampleScript}`,
-            aspectRatio: '9:16',
-            durationSec: 5,
-            outputRawMp4Path: rawVeo,
+        const veoGate = await evaluatePaidVeoAccess({
+          req,
+          hasPersonalGeminiKey: personalGemini.isPersonalByo,
+        });
+        if (!veoGate.allowed) {
+          return res.status(403).json({
+            error: veoGate.reason || 'Zero-Bill Shield Active: Add your own Gemini API key in Account Vault.',
+            code: 'PAID_VEO_LOCKED_ZERO_DEV_BILL',
           });
-          await muxAudioAndWatermarkOnVideoFFmpeg({
-            sourceVideoPath: rawVeo,
-            aiDisclosureWatermark: true,
-            watermarkText: state.settings.watermarkText,
-            outputVideoPath: path.join(VIDEOS_DIR, vName),
-            outputThumbPath: path.join(COVERS_DIR, tName),
-          });
-          const elapsed = Date.now() - startMs;
-          bm.verified = true;
-          bm.processingMs = elapsed;
-          bm.sampleOutputUrl = `/api/media/videos/${vName}`;
-          bm.sampleType = 'video';
-          bm.scriptExcerpt = sampleScript;
-          bm.benchmarkedAt = new Date().toISOString();
-          bm.notes = `Measured Gemini Omni/Veo + FFmpeg master in ${elapsed}ms.`;
-        } catch (veoErr) {
-          if (chargedCredits && sessionId) {
-            await refundTesterCredits(sessionId, 0.25, bmRef);
-          }
-          throw veoErr;
         }
+        const rawVeo = path.join(VIDEOS_DIR, `bm_veo_raw_${Date.now()}.mp4`);
+        const vName = `bm_veo_${Date.now()}.mp4`;
+        const tName = `bm_veo_${Date.now()}.jpg`;
+        await generatePremiumVeoClip({
+          portraitImagePath: portrait,
+          prompt: `Photorealistic studio creator speaking calmly with natural facial expressions and blinking. ${sampleScript}`,
+          aspectRatio: '9:16',
+          durationSec: 5,
+          outputRawMp4Path: rawVeo,
+          geminiApiKey: veoGate.billedTo === 'owner' ? undefined : personalGemini.apiKey,
+        });
+        await muxAudioAndWatermarkOnVideoFFmpeg({
+          sourceVideoPath: rawVeo,
+          aiDisclosureWatermark: true,
+          watermarkText: state.settings.watermarkText,
+          outputVideoPath: path.join(VIDEOS_DIR, vName),
+          outputThumbPath: path.join(COVERS_DIR, tName),
+        });
+        const elapsed = Date.now() - startMs;
+        bm.verified = true;
+        bm.processingMs = elapsed;
+        bm.sampleOutputUrl = `/api/media/videos/${vName}`;
+        bm.sampleType = 'video';
+        bm.scriptExcerpt = sampleScript;
+        bm.benchmarkedAt = new Date().toISOString();
+        bm.notes = `Measured Gemini Omni/Veo (${veoGate.billedTo === 'owner' ? 'Owner' : 'Personal Key'}) + FFmpeg master in ${elapsed}ms.`;
       } else if (
         providerId === 'liveportrait_webhook' ||
         providerId === 'heygen_webhook' ||
@@ -2950,36 +3212,37 @@ async function startServer() {
 
   app.post('/api/integrations/:id/test', async (req, res) => {
     try {
-      const { state } = await readReqWorkspace(req);
+      const { personalGemini, state } = await readReqWorkspace(req);
       const item = state.integrations.find((i) => i.id === req.params.id);
       if (!item) return res.status(404).json({ error: 'Integration not found.' });
       const now = new Date().toISOString();
       item.lastCheckedAt = now;
 
       if (item.id === 'gemini_intelligence') {
-        item.status = state.capabilities.geminiConfigured ? 'connected' : 'unconfigured';
+        const usable = isGeminiConfigured(personalGemini.apiKey);
+        item.status = usable ? 'connected' : 'unconfigured';
         item.lastTestResult = {
-          ok: state.capabilities.geminiConfigured,
-          message: state.capabilities.geminiConfigured
-            ? 'Server-side GEMINI_API_KEY verified (Free-Tier quota protected).'
-            : 'GEMINI_API_KEY missing in environment.',
+          ok: usable,
+          message: personalGemini.isPersonalByo
+            ? `Personal Gemini API key verified (${personalGemini.maskedKey}). Calls bill your own Gemini account.`
+            : usable
+              ? 'Server-side Free-Tier Gemini preview active (quota protected). Add your own Gemini key in Account Vault for personal billing.'
+              : 'GEMINI_API_KEY missing. Sign in and add your own Gemini API key in Account Vault.',
           testedAt: now,
         };
       } else if (item.id === 'gemini_omni_veo') {
         const flagOn = isPaidVeoFlagEnabled();
         const ownerOk = isOwnerAuthorized(req);
-        const stripeOn = isStripeConfigured();
-        const usable = state.capabilities.geminiConfigured && flagOn && (ownerOk || stripeOn);
-        item.status = !flagOn ? 'unconfigured' : usable ? 'connected' : 'reachable';
+        const byoOk = personalGemini.isPersonalByo;
+        const usable = byoOk || (state.capabilities.geminiConfigured && flagOn && ownerOk);
+        item.status = usable ? 'connected' : 'unconfigured';
         item.lastTestResult = {
-          ok: flagOn ? usable : true,
-          message: !flagOn
-            ? 'Server-Protected ($0.00 developer risk). Use Auto-Connected Free Cinema, connect your own Fal/Replicate/Runway/HeyGen token below, or Remix in AI Studio to use your own Gemini billing.'
-            : ownerOk
+          ok: true,
+          message: byoOk
+            ? `Unlocked with your personal Gemini API key (${personalGemini.maskedKey}) — Veo bills your own Google API account ($0.00 developer cost).`
+            : ownerOk && flagOn
               ? 'Paid Veo UNLOCKED for verified Developer Owner session.'
-              : stripeOn
-                ? 'Paid Veo active via Tester Credits ($0.00 developer liability).'
-                : 'ALLOW_PAID_GEMINI_VEO=true requires server authorization before public testing.',
+              : 'Server-Protected ($0.00 developer risk). Sign in with Email and add your own Gemini API key in Account Vault, or use Auto-Connected Free Cinema ($0.00).',
           testedAt: now,
         };
       } else if (item.id === 'ffmpeg_local') {
@@ -3184,14 +3447,31 @@ async function startServer() {
 
   app.post('/api/settings/reset-live', async (req, res) => {
     try {
+      const authUser = await resolveAuthenticatedAccount(req);
       const sessionId = resolveSessionId(req);
-      const fresh = await resetLiveWorkspace(sessionId);
-      fresh.capabilities.billingProtection = await getBillingProtectionStatus({ req, sessionId });
+      const ownerKey = resolveAccountOwnerKey(authUser, sessionId);
+      const personalGemini = await resolvePersonalGeminiApiKey(ownerKey);
+      const fresh = await resetLiveWorkspace(ownerKey);
+      if (authUser) {
+        fresh.settings.creatorEmail = authUser.email;
+        fresh.twin.personality.creatorName = authUser.displayName;
+        await writeWorkspace('live', fresh, ownerKey);
+      }
+      fresh.capabilities.billingProtection = await getBillingProtectionStatus({
+        req,
+        sessionId,
+        authenticatedUser: authUser,
+        hasPersonalGeminiKey: personalGemini.isPersonalByo,
+        personalGeminiMaskedKey: personalGemini.maskedKey,
+      });
+      applyAccountStateToWorkspace(fresh, personalGemini);
       res.json(fresh);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
   });
+
+  await registerDocumentaryRoutes(app);
 
   // Vite middleware in dev / static dist in production
   let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;

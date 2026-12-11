@@ -18,10 +18,16 @@ import {
   Volume2,
 } from 'lucide-react';
 import type {
+  AmbientMusicMood,
   AnimationPresetMode,
+  AvatarPlacementMode,
   BackgroundStyleType,
   ColorGradePreset,
   CostEstimate,
+  DocumentaryCaptionStyle,
+  DocumentaryPlanResponse,
+  DocumentaryRenderProgress,
+  FootageCredentialsSummary,
   NavSection,
   PresenterVisualMode,
   ProductionStyle,
@@ -43,6 +49,7 @@ import type {
 import { apiRequest, formatCurrency } from '../lib/api';
 import { renderCanvasMotionVideo } from '../lib/canvasAnimator';
 import { FREE_HINDI_VOICES, GEMINI_STUDIO_VOICES, defaultVoiceForProvider } from '../lib/voices';
+import { DocumentaryStudioSection } from './DocumentaryStudioSection';
 import { PromptLibraryModal } from './PromptLibraryModal';
 
 interface VideoStudioViewProps {
@@ -51,6 +58,7 @@ interface VideoStudioViewProps {
   preselectedScriptId?: string;
   onUpdateWorkspace: (w: WorkspaceState) => void;
   onNavigate?: (s: NavSection) => void;
+  onOpenAccountAuth?: () => void;
 }
 
 const FORMATS: VideoFormatType[] = [
@@ -69,6 +77,7 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
   preselectedScriptId,
   onUpdateWorkspace,
   onNavigate,
+  onOpenAccountAuth,
 }) => {
   const [studioTab, setStudioTab] = useState<'produce' | 'benchmarks'>('produce');
   const [qualityTier, setQualityTier] = useState<QualityTier>(workspace.settings.defaultQualityTier || 'local_free');
@@ -132,8 +141,17 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
   );
   const [voiceIdentity, setVoiceIdentity] = useState(personaVoice);
   const [visualProvider, setVisualProvider] = useState<VisualProviderId>(
-    qualityTier === 'local_free' ? 'free_canvas_animator' : 'ffmpeg_local'
+    qualityTier === 'local_free' ? 'ffmpeg_documentary' : 'ffmpeg_local'
   );
+
+  // Documentary Video Engine state
+  const [avatarPlacement, setAvatarPlacement] = useState<AvatarPlacementMode>('no_avatar');
+  const [captionStyle, setCaptionStyle] = useState<DocumentaryCaptionStyle>('ass_word_highlight');
+  const [musicMood, setMusicMood] = useState<AmbientMusicMood>('warm_investigative');
+  const [docPlan, setDocPlan] = useState<DocumentaryPlanResponse | null>(null);
+  const [docPlanningBusy, setDocPlanningBusy] = useState(false);
+  const [docRenderProgress, setDocRenderProgress] = useState<DocumentaryRenderProgress | null>(null);
+  const [docCredsSummary, setDocCredsSummary] = useState<FootageCredentialsSummary | null>(null);
 
   const [activeAudition, setActiveAudition] = useState<VoiceAudition | null>(workspace.auditions?.[0] || null);
   const [latestVideo, setLatestVideo] = useState<VideoRenderJob | null>(workspace.videos?.[0] || null);
@@ -173,11 +191,11 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
           ? workspace.twin.personality.preferredVoiceId
           : defaultVoiceForProvider('free_hindi_neural', language);
       setVoiceIdentity(nextVoice);
-      setVisualProvider('free_canvas_animator');
+      setVisualProvider('ffmpeg_documentary');
     } else if (tier === 'balanced') {
       setVoiceProvider('gemini_flash_tts');
       setVoiceIdentity(defaultVoiceForProvider('gemini_flash_tts', language));
-      setVisualProvider('ffmpeg_local');
+      setVisualProvider('ffmpeg_documentary');
     } else {
       setVoiceProvider('gemini_flash_tts');
       setVoiceIdentity(defaultVoiceForProvider('gemini_flash_tts', language));
@@ -203,6 +221,12 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
   }, [qualityTier, voiceProvider, visualProvider, scriptText, targetDurationSec, mode]);
 
   useEffect(() => {
+    apiRequest<FootageCredentialsSummary>('/api/footage/credentials', mode)
+      .then(setDocCredsSummary)
+      .catch(() => {});
+  }, [mode]);
+
+  useEffect(() => {
     setPlannedVisuals(null);
   }, [
     title,
@@ -218,6 +242,10 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
     portraitAssetId,
     language,
   ]);
+
+  useEffect(() => {
+    setDocPlan(null);
+  }, [title, scriptText, aspectRatio, targetDurationSec, avatarPlacement, language, scriptGenre, scriptWritingStyle]);
 
   const handleLoadScript = (id: string) => {
     setSelectedScriptId(id);
@@ -311,6 +339,37 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
     await handlePlanVisuals({});
   };
 
+  const handlePlanDocumentary = async () => {
+    if (!scriptText.trim() && !title.trim()) {
+      setError('Enter a title or script before planning documentary scenes.');
+      return null;
+    }
+    setError('');
+    setDocPlanningBusy(true);
+    try {
+      const plan = await apiRequest<DocumentaryPlanResponse>('/api/studio/plan-documentary', mode, {
+        method: 'POST',
+        body: JSON.stringify({
+          title: title || 'TwinCatch Documentary',
+          scriptText: scriptText || title,
+          language,
+          targetDurationSec: Math.max(20, targetDurationSec),
+          aspectRatio,
+          avatarPlacement,
+          genre: scriptGenre,
+          writingStyle: scriptWritingStyle,
+        }),
+      });
+      setDocPlan(plan);
+      return plan;
+    } catch (err: any) {
+      setError(err.message || 'Could not plan documentary footage scenes.');
+      return null;
+    } finally {
+      setDocPlanningBusy(false);
+    }
+  };
+
   const handleAuditionVoice = async () => {
     if (!scriptText.trim()) {
       setError('Enter or load a script excerpt before auditioning voice.');
@@ -358,7 +417,100 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
     setShowApprovalModal(false);
     setRenderBusy(true);
     setCanvasProgress(null);
+    setDocRenderProgress(null);
     try {
+      if (visualProvider === 'ffmpeg_documentary') {
+        const matchingAuditionUrl =
+          activeAudition &&
+          activeAudition.provider === voiceProvider &&
+          activeAudition.voiceIdentity.includes(voiceIdentity)
+            ? activeAudition.audioUrl
+            : undefined;
+
+        const startRes = await apiRequest<{
+          jobId: string;
+          progress: DocumentaryRenderProgress;
+        }>('/api/studio/render-documentary', mode, {
+          method: 'POST',
+          body: JSON.stringify({
+            title: title || 'TwinCatch Documentary',
+            scriptId: selectedScriptId || undefined,
+            trendTopic: title,
+            scriptText: scriptText || title,
+            qualityTier,
+            voiceProvider,
+            voiceIdentity,
+            aspectRatio,
+            format,
+            genre: scriptGenre,
+            writingStyle: scriptWritingStyle,
+            language,
+            emotion,
+            colorGrade,
+            speakingSpeed,
+            targetDurationSec: Math.max(20, targetDurationSec),
+            subtitlesEnabled,
+            captionStyle,
+            musicMood,
+            avatarPlacement,
+            portraitAssetId,
+            aiDisclosureWatermark: aiWatermark,
+            auditionAudioUrl: matchingAuditionUrl,
+            plannedScenes: docPlan?.scenes,
+          }),
+        });
+
+        setDocRenderProgress(startRes.progress);
+        let finished: DocumentaryRenderProgress | null = null;
+        let transientRetries = 0;
+        let polls = 0;
+        while (polls < 150) {
+          const delayMs =
+            transientRetries > 0 ? Math.min(10000, 3500 + transientRetries * 1500) : 2400;
+          await new Promise((r) => setTimeout(r, delayMs));
+          polls++;
+          try {
+            const prog = await apiRequest<DocumentaryRenderProgress>(
+              `/api/studio/render-jobs/${startRes.jobId}`,
+              mode
+            );
+            transientRetries = 0;
+            setDocRenderProgress(prog);
+            if (prog.stage === 'completed' || prog.stage === 'failed') {
+              finished = prog;
+              break;
+            }
+          } catch (pollErr: any) {
+            const status = Number(pollErr?.status || 0);
+            const isTransient =
+              status === 429 ||
+              status === 502 ||
+              status === 503 ||
+              status === 504 ||
+              pollErr?.name === 'TypeError';
+            if (isTransient && transientRetries < 15) {
+              transientRetries++;
+              setDocRenderProgress((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      detail: `${prev.detail} (Waiting cleanly for server status check…)`,
+                    }
+                  : prev
+              );
+              continue;
+            }
+            throw pollErr;
+          }
+        }
+        if (!finished || finished.stage === 'failed') {
+          throw new Error(finished?.error || 'Documentary render timed out or failed.');
+        }
+        if (finished.workspace) onUpdateWorkspace(finished.workspace);
+        if (finished.video) setLatestVideo(finished.video);
+        return;
+      }
+
       if (visualProvider === 'free_canvas_animator') {
         setCanvasProgress({ pct: 3, phase: 'Matching Script Backgrounds & Presenter' });
         const visualPlan =
@@ -655,8 +807,10 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
   };
 
   const handleTriggerRender = () => {
-    if (!workspace.twin.consent.attested) {
-      setError('Sign biometric likeness consent in My Digital Twin before generating videos.');
+    const needsConsent =
+      visualProvider !== 'ffmpeg_documentary' || avatarPlacement !== 'no_avatar';
+    if (needsConsent && !workspace.twin.consent.attested) {
+      setError('Sign biometric likeness consent in My Digital Twin before generating digital twin videos (or set Avatar Placement to "No Avatar" for Documentary mode).');
       return;
     }
     if (estimate?.requiresExplicitPaidApproval) {
@@ -769,15 +923,15 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
               {
                 id: 'local_free' as QualityTier,
                 num: '01',
-                title: 'LOCAL FREE MODE',
-                subtitle: 'Free Hindi Neural Voices + 6-Shot Motion Animator (>=30s)',
+                title: 'DOCUMENTARY FREE MODE',
+                subtitle: 'Real Moving Pexels/Pixabay B-Roll + Free Neural Voices + ASS Captions',
                 cost: '$0.00 / render',
               },
               {
                 id: 'balanced' as QualityTier,
                 num: '02',
-                title: 'BALANCED QUALITY MODE',
-                subtitle: 'Free-Tier Gemini 3.8 Expressive TTS + Multi-Angle Cinema FFmpeg',
+                title: 'BALANCED DOCUMENTARY',
+                subtitle: 'Free-Tier Gemini 3.8 Expressive TTS + Multi-Clip FFmpeg Director',
                 cost: '$0.00 Free Tier',
               },
               {
@@ -821,10 +975,16 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
                 </span>
                 <span>·</span>
                 <span>
-                  Gemini Free-Tier Quota: {billingProt.geminiHourlyRemaining}/{billingProt.geminiHourlyLimit} hr
+                  {billingProt.hasPersonalGeminiKey
+                    ? `Personal Gemini Vault Active (${billingProt.personalGeminiMaskedKey})`
+                    : `Gemini Free-Tier Quota: ${billingProt.geminiHourlyRemaining}/${billingProt.geminiHourlyLimit} hr`}
                 </span>
                 <span>·</span>
-                <span>Paid APIs: User-Owned Keys Only</span>
+                <span>
+                  {billingProt.authenticatedUser
+                    ? `Account: ${billingProt.authenticatedUser.email}`
+                    : 'Paid APIs: User-Owned Keys Only'}
+                </span>
               </div>
               <div className="flex items-center gap-2">
                 {qualityTier !== 'local_free' && (
@@ -835,6 +995,15 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
                     className="px-2.5 py-1 bg-[#242421] text-[#F6F3EC] rounded-sm hover:bg-[#3A3934]"
                   >
                     {autoConnectBusy ? 'Connecting...' : 'Auto-Connect Free ($0)'}
+                  </button>
+                )}
+                {!billingProt.authenticatedUser && onOpenAccountAuth && (
+                  <button
+                    type="button"
+                    onClick={onOpenAccountAuth}
+                    className="px-2.5 py-1 bg-[#FAF8F4] border border-[#242421] text-[#242421] rounded-sm hover:bg-[#EFE8D8]"
+                  >
+                    Sign In for Vault
                   </button>
                 )}
                 {onNavigate && (
@@ -857,53 +1026,71 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
                 <ShieldCheck className="w-5 h-5 text-[#242421] shrink-0 mt-0.5" />
                 <div className="space-y-1 text-[12.5px] text-[#242421]">
                   <div className="font-semibold">
-                    Public Gemini Veo Is Server-Locked ($0 Developer Bill) — Auto-Connect Free or Use Your Own Token
+                    Public Gemini Veo Is Server-Locked ($0 Developer Bill) — Add Your Own Gemini Key or Auto-Connect Free
                   </div>
                   <p className="text-[#5A5953] leading-relaxed">
-                    So preview testers never rack up bills on the developer&apos;s key, public Veo is disabled here.
-                    Switch right back to our Auto-Connected $0.00 Cinema Engine or plug in your own API key:
+                    So preview testers never create charges on the developer&apos;s account, public Veo is disabled here.
+                    Sign in with your free email account to paste your own Gemini API key in Account Vault, or switch back
+                    to our Auto-Connected $0.00 engines:
                   </p>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 pl-7">
-                <button
-                  type="button"
-                  disabled={autoConnectBusy}
-                  onClick={() => void handleAutoConnectFree()}
-                  className="px-3 py-1.5 bg-[#242421] text-[#F6F3EC] text-[12px] font-semibold rounded-sm"
-                >
-                  {autoConnectBusy ? 'Connecting...' : 'Auto-Connect Free Cinema ($0.00)'}
-                </button>
+                {!billingProt?.authenticatedUser && onOpenAccountAuth && (
+                  <button
+                    type="button"
+                    onClick={onOpenAccountAuth}
+                    className="px-3 py-1.5 bg-[#242421] text-[#F6F3EC] text-[12px] font-semibold rounded-sm"
+                  >
+                    Sign In &amp; Add Your Gemini Key
+                  </button>
+                )}
                 {onNavigate && (
                   <button
                     type="button"
                     onClick={() => onNavigate('integrations')}
                     className="px-3 py-1.5 bg-[#FFFFFF] border border-[#242421] text-[#242421] text-[12px] font-semibold rounded-sm hover:bg-[#FAF8F4]"
                   >
-                    Connect Your Own Key (Fal / Replicate / Runway / HeyGen)
+                    {billingProt?.authenticatedUser
+                      ? 'Add Personal Gemini / Paid Keys'
+                      : 'Connect Fal / Replicate / Runway / HeyGen'}
                   </button>
                 )}
+                <button
+                  type="button"
+                  disabled={autoConnectBusy}
+                  onClick={() => void handleAutoConnectFree()}
+                  className="px-3 py-1.5 bg-[#FFFFFF] border border-[#E4DDD0] text-[#242421] text-[12px] font-semibold rounded-sm hover:border-[#242421]"
+                >
+                  {autoConnectBusy ? 'Connecting...' : 'Auto-Connect Free Cinema ($0.00)'}
+                </button>
                 <button
                   type="button"
                   onClick={() => setShowRemixGuideModal(true)}
                   className="px-3 py-1.5 bg-[#FFFFFF] border border-[#E4DDD0] text-[#242421] text-[12px] font-semibold rounded-sm hover:border-[#242421]"
                 >
-                  Run Veo on Your Own Account (Remix)
+                  Run Veo Locally (Guide)
                 </button>
               </div>
             </div>
           )}
 
-          {!estimate?.paidVeoBlockedByServer && estimate?.billingResponsibility === 'tester_byo_provider' && (
-            <div className="p-3.5 bg-[#E9ECE4] border border-[#777D68]/50 rounded-sm flex items-start gap-2.5 text-[12.5px] text-[#242421]">
-              <CheckCircle2 className="w-4 h-4 text-[#777D68] shrink-0 mt-0.5" />
-              <div>
-                <span className="font-semibold">Bring-Your-Own Paid API Active: </span>
-                This render uses <span className="font-semibold">YOUR</span> personal token configured in
-                Integrations so the provider bills your own account directly ($0.00 developer cost).
+          {!estimate?.paidVeoBlockedByServer &&
+            (estimate?.billingResponsibility === 'tester_byo_provider' ||
+              estimate?.billingResponsibility === 'user_byo_gemini') && (
+              <div className="p-3.5 bg-[#E9ECE4] border border-[#777D68]/50 rounded-sm flex items-start gap-2.5 text-[12.5px] text-[#242421]">
+                <CheckCircle2 className="w-4 h-4 text-[#777D68] shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold">
+                    {estimate.billingResponsibility === 'user_byo_gemini'
+                      ? 'Personal Gemini API Key Active: '
+                      : 'Bring-Your-Own Paid API Active: '}
+                  </span>
+                  This render uses <span className="font-semibold">YOUR</span> personal key stored in your Account
+                  Vault / Integrations so the provider bills your own account directly ($0.00 developer cost).
+                </div>
               </div>
-            </div>
-          )}
+            )}
 
           {/* Automatic Quality Fallback Recommendation Banner */}
           {estimate?.recommendedUpgradeReason && (
@@ -1163,7 +1350,8 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
                     onChange={(e) => setVisualProvider(e.target.value as VisualProviderId)}
                     className="w-full px-2.5 py-2 border border-[#E4DDD0] text-[12.5px] rounded-sm"
                   >
-                    <option value="free_canvas_animator">Free Live Motion Animator ($0.00 · Auto)</option>
+                    <option value="ffmpeg_documentary">Documentary Real Footage Engine ($0.00 · Pexels/Pixabay)</option>
+                    <option value="free_canvas_animator">Free Live Motion Animator ($0.00 · Presenter)</option>
                     <option value="ffmpeg_local">Free Multi-Scene FFmpeg ($0.00 · Auto)</option>
                     <option value="free_hf_space">Free HF ZeroGPU Space ($0.00)</option>
                     <option value="custom_paid_video_webhook">
@@ -1172,9 +1360,11 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
                     <option value="liveportrait_webhook">LivePortrait Worker (Your Own Token)</option>
                     <option value="heygen_webhook">HeyGen Webhook (Your Own Token)</option>
                     <option value="gemini_omni_veo">
-                      {billingProt?.paidVeoLocked && !billingProt?.ownerUnlockActive
-                        ? 'Gemini Veo (Server-Locked · Remix for Own)'
-                        : 'Gemini Omni / Veo (Paid)'}
+                      {billingProt?.hasPersonalGeminiKey
+                        ? 'Gemini Omni / Veo (Your Personal Gemini Key)'
+                        : billingProt?.paidVeoLocked && !billingProt?.ownerUnlockActive
+                          ? 'Gemini Veo (Sign In & Add Own Key)'
+                          : 'Gemini Omni / Veo (Host Key)'}
                     </option>
                   </select>
                 </div>
@@ -1445,7 +1635,27 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
                 </div>
               </div>
 
-              {/* Gemini Vision Prompt-Library Storyboard & Presenter Preview */}
+              {visualProvider === 'ffmpeg_documentary' ? (
+                <DocumentaryStudioSection
+                  mode={mode}
+                  aspectRatio={aspectRatio}
+                  avatarPlacement={avatarPlacement}
+                  onChangeAvatarPlacement={setAvatarPlacement}
+                  captionStyle={captionStyle}
+                  onChangeCaptionStyle={setCaptionStyle}
+                  musicMood={musicMood}
+                  onChangeMusicMood={setMusicMood}
+                  plan={docPlan}
+                  onChangePlan={setDocPlan}
+                  planningBusy={docPlanningBusy}
+                  onPlanDocumentary={() => void handlePlanDocumentary()}
+                  renderProgress={docRenderProgress}
+                  credentialsSummary={docCredsSummary}
+                  onCredentialsUpdated={setDocCredsSummary}
+                  consentAttested={workspace.twin.consent.attested}
+                />
+              ) : (
+              /* Gemini Vision Prompt-Library Storyboard & Presenter Preview */
               <div className="p-4 bg-[#FAF8F4] border border-[#E4DDD0] rounded-sm space-y-3">
                 <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
                   <div>
@@ -1620,6 +1830,7 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
                   </div>
                 )}
               </div>
+              )}
 
               {/* Cost Ledger & Render Action */}
               <div className="pt-4 border-t border-[#E4DDD0] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -1644,7 +1855,13 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
                   className="px-5 py-3 bg-[#242421] hover:bg-[#3A3934] text-[#F6F3EC] text-[12.5px] font-semibold uppercase tracking-[0.06em] rounded-sm inline-flex items-center justify-center gap-2 shrink-0"
                 >
                   <Play className="w-3.5 h-3.5 text-[#B69A65]" />
-                  <span>{renderBusy ? 'Rendering MP4...' : 'Render Twin Video'}</span>
+                  <span>
+                    {renderBusy
+                      ? 'Rendering MP4...'
+                      : visualProvider === 'ffmpeg_documentary'
+                        ? 'Render Documentary MP4'
+                        : 'Render Twin Video'}
+                  </span>
                 </button>
               </div>
             </div>
@@ -1714,6 +1931,13 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
                   <div>Actual Cost: {formatCurrency(latestVideo.actualCostUsd)}</div>
                   <div>Duration: {latestVideo.durationSec}s</div>
                   <div>Processed: {(latestVideo.processingMs / 1000).toFixed(2)}s</div>
+                  {latestVideo.documentarySummary && (
+                    <div className="col-span-2 text-[#D8B36A]">
+                      {latestVideo.documentarySummary.realFootageSceneCount}/
+                      {latestVideo.documentarySummary.sceneCount} Real Clips ·{' '}
+                      {latestVideo.qualityValidation?.notes || 'Verified'}
+                    </div>
+                  )}
                   <div className="col-span-2 text-[#B69A65] truncate">{latestVideo.provenanceNote}</div>
                 </div>
               )}
@@ -1752,7 +1976,11 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
             {workspace.benchmarks.map((bm) => {
               const isLockedVeo =
                 bm.providerId === 'gemini_omni_veo' &&
-                Boolean(billingProt?.paidVeoLocked && !billingProt?.ownerUnlockActive);
+                Boolean(
+                  billingProt?.paidVeoLocked &&
+                    !billingProt?.ownerUnlockActive &&
+                    !billingProt?.hasPersonalGeminiKey
+                );
               return (
                 <div key={bm.id} className="bg-[#FFFFFF] border border-[#E4DDD0] rounded-sm p-5 space-y-4">
                   <div className="flex items-start justify-between gap-3 border-b border-[#E4DDD0] pb-3">
@@ -1877,11 +2105,13 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
               <div className="flex justify-between">
                 <span className="text-[#77766F]">Billing Account</span>
                 <span className="font-semibold text-[#242421]">
-                  {estimate.billingResponsibility === 'tester_byo_provider'
-                    ? 'Your Own Provider Token'
-                    : estimate.billingResponsibility === 'owner_authorized'
-                      ? 'Your Own Host Account'
-                      : 'Blocked ($0 Dev Bill)'}
+                  {estimate.billingResponsibility === 'user_byo_gemini'
+                    ? 'Your Personal Gemini Key'
+                    : estimate.billingResponsibility === 'tester_byo_provider'
+                      ? 'Your Own Provider Token'
+                      : estimate.billingResponsibility === 'owner_authorized'
+                        ? 'Your Own Host Account'
+                        : 'Blocked ($0 Dev Bill)'}
                 </span>
               </div>
               <div className="border-t border-[#E4DDD0] pt-2 flex justify-between text-[14.5px] font-semibold text-[#242421]">
@@ -1892,10 +2122,12 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
 
             <p className="text-[12.5px] text-[#77766F] leading-relaxed">
               {estimate.paidVeoBlockedByServer
-                ? 'Public Gemini Veo is server-locked so preview testers never trigger bills on the developer account. Auto-Connect Free Cinema ($0.00) or plug in your own Fal/Replicate/Runway/HeyGen token in Integrations.'
-                : estimate.billingResponsibility === 'tester_byo_provider'
-                  ? 'This job authenticates with YOUR own API token saved in Integrations so the provider bills your account directly ($0.00 developer liability).'
-                  : 'TwinForge AI never triggers paid generation without your explicit per-job confirmation. Local FFmpeg post-mastering and disclosure watermarking remain preserved.'}
+                ? 'Public Gemini Veo is server-locked so preview testers never trigger bills on the developer account. Sign in to add your own Gemini key in Account Vault, use your Fal/Replicate/Runway/HeyGen token in Integrations, or Auto-Connect Free Cinema ($0.00).'
+                : estimate.billingResponsibility === 'user_byo_gemini'
+                  ? 'This job runs using YOUR personal Gemini API key saved in Account Vault so Google bills your own account directly ($0.00 developer liability).'
+                  : estimate.billingResponsibility === 'tester_byo_provider'
+                    ? 'This job authenticates with YOUR own API token saved in Integrations so the provider bills your account directly ($0.00 developer liability).'
+                    : 'TwinForge AI never triggers paid generation without your explicit per-job confirmation. Local FFmpeg post-mastering and disclosure watermarking remain preserved.'}
             </p>
 
             <div className="flex flex-wrap justify-end gap-2.5">
@@ -1918,6 +2150,18 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
                   >
                     Auto-Connect Free ($0.00)
                   </button>
+                  {!billingProt?.authenticatedUser && onOpenAccountAuth && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowApprovalModal(false);
+                        onOpenAccountAuth();
+                      }}
+                      className="px-4 py-2 border border-[#242421] text-[#242421] text-[13px] font-semibold rounded-sm"
+                    >
+                      Sign In &amp; Add Gemini Key
+                    </button>
+                  )}
                   {onNavigate && (
                     <button
                       type="button"

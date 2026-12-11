@@ -4,13 +4,11 @@ import {
   Download,
   Eye,
   EyeOff,
-  Lock,
   Play,
   RefreshCw,
   ShieldAlert,
   Sparkles,
   Trash2,
-  X,
 } from 'lucide-react';
 import type {
   ConnectorAuthType,
@@ -25,6 +23,8 @@ import {
   formatDateShort,
   getTesterSessionId,
 } from '../lib/api';
+import { AccountVaultCard } from './AccountVaultCard';
+import { FootageCredentialsCard } from './FootageCredentialsCard';
 
 /* ============================================================================
  * INTEGRATIONS VIEW (Direct Social Graph API + n8n-Style HTTP Node + Workers)
@@ -138,7 +138,8 @@ export const IntegrationsView: React.FC<{
   workspace: WorkspaceState;
   mode: WorkspaceMode;
   onUpdateWorkspace: (w: WorkspaceState) => void;
-}> = ({ workspace, mode, onUpdateWorkspace }) => {
+  onOpenAccountAuth: () => void;
+}> = ({ workspace, mode, onUpdateWorkspace, onOpenAccountAuth }) => {
   const [drafts, setDrafts] = useState<Record<string, ConnectorDraft>>(() =>
     Object.fromEntries(workspace.integrations.map((i) => [i.id, draftFromConnector(i)]))
   );
@@ -146,7 +147,7 @@ export const IntegrationsView: React.FC<{
   const [savingId, setSavingId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [autoConnecting, setAutoConnecting] = useState(false);
-  const [filterGroup, setFilterGroup] = useState<'all' | 'free' | 'byo' | 'social'>('all');
+  const [filterGroup, setFilterGroup] = useState<'all' | 'footage' | 'free' | 'byo' | 'social'>('all');
   const [notice, setNotice] = useState('');
 
   useEffect(() => {
@@ -281,9 +282,10 @@ export const IntegrationsView: React.FC<{
           <span className="text-[#77766F]">{connectedByoCount} User-Owned Paid Tokens Saved</span>
         </div>
 
-        <div className="inline-flex border border-[#E4DDD0] bg-[#FAF8F4] rounded-sm p-0.5 text-[12px]">
+        <div className="inline-flex border border-[#E4DDD0] bg-[#FAF8F4] rounded-sm p-0.5 text-[12px] flex-wrap">
           {[
             { id: 'all' as const, label: 'All Nodes' },
+            { id: 'footage' as const, label: 'Documentary Footage' },
             { id: 'free' as const, label: 'Free Auto-Connected ($0)' },
             { id: 'byo' as const, label: 'Use Your Own Paid Key' },
             { id: 'social' as const, label: 'Social & n8n' },
@@ -302,12 +304,26 @@ export const IntegrationsView: React.FC<{
         </div>
       </div>
 
+      {(filterGroup === 'all' || filterGroup === 'byo') && (
+        <AccountVaultCard
+          mode={mode}
+          authUser={workspace.capabilities.billingProtection?.authenticatedUser || null}
+          onOpenAuth={onOpenAccountAuth}
+          onUpdateWorkspace={onUpdateWorkspace}
+        />
+      )}
+
+      {(filterGroup === 'all' || filterGroup === 'footage') && (
+        <FootageCredentialsCard mode={mode} />
+      )}
+
       {notice && (
         <div className="p-3 bg-[#E9ECE4] border border-[#777D68]/40 text-[#242421] text-[13px] rounded-sm">
           {notice}
         </div>
       )}
 
+      {filterGroup !== 'footage' && (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         {filteredIntegrations.map((conn) => {
           const isInternal = conn.endpointUrl?.startsWith('server://') || conn.endpointUrl?.startsWith('local://');
@@ -714,7 +730,9 @@ export const IntegrationsView: React.FC<{
                 ) : (
                   <div className="text-[12px] font-mono text-[#77766F]">
                     {conn.id === 'gemini_omni_veo'
-                      ? 'Developer Veo Server-Locked ($0.00 dev risk) — Use Auto-Connected Free Engines or Your Own Key above'
+                      ? conn.configured
+                        ? 'Active via Personal Gemini API Key ($0.00 developer cost)'
+                        : 'Developer Veo Server-Locked ($0.00 dev risk) — Sign in & add your own Gemini key in Account Vault above'
                       : `Auto-Connected Runtime: ${conn.endpointUrl}`}
                   </div>
                 )}
@@ -764,6 +782,7 @@ export const IntegrationsView: React.FC<{
           );
         })}
       </div>
+      )}
     </div>
   );
 };
@@ -829,31 +848,35 @@ export const SettingsView: React.FC<{
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4DDD0] pb-3">
             <div>
               <h2 className="font-editorial text-[22px] text-[#242421]">
-                Free Auto-Connect &amp; Use-Your-Own-Key Architecture
+                Free Auto-Connect &amp; Personal Account Vault
               </h2>
               <p className="text-[13px] text-[#77766F]">
-                Free voice/video engines auto-connect automatically at $0.00. Testers pay their own external API
-                providers via Integrations, while server-paid Veo stays locked against accidental developer bills.
+                Free voice/video engines run at $0.00. Signed-in creators can attach their own Gemini, ElevenLabs,
+                HeyGen, Pexels, Pixabay, and Meta keys so developer billing stays permanently at $0.00.
               </p>
             </div>
             <span className="px-3 py-1 text-[11px] font-mono font-semibold uppercase rounded-sm bg-[#E9ECE4] text-[#242421] border border-[#777D68]/40">
-              {workspace.capabilities.billingProtection.paidVeoLocked
-                ? 'PAID VEO SERVER-LOCKED ($0 DEV RISK)'
-                : 'LOCAL HOST VEO ENABLED'}
+              {workspace.capabilities.billingProtection.hasPersonalGeminiKey
+                ? 'PERSONAL GEMINI BYO ACTIVE ($0 DEV RISK)'
+                : workspace.capabilities.billingProtection.paidVeoLocked
+                  ? 'ZERO-BILL SHIELD ACTIVE ($0 DEV RISK)'
+                  : 'LOCAL HOST VEO ENABLED'}
             </span>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-[12px] font-mono">
             <div className="p-3 bg-[#FAF8F4] border border-[#E4DDD0] rounded-sm">
-              <div className="text-[#77766F] uppercase text-[10px]">Free Built-In Engines</div>
-              <div className="text-[#242421] font-semibold mt-1">
-                Auto-Connected ($0.00 Unlimited)
+              <div className="text-[#77766F] uppercase text-[10px]">Account Identity</div>
+              <div className="text-[#242421] font-semibold mt-1 truncate">
+                {workspace.capabilities.billingProtection.authenticatedUser?.email || 'Guest Mode (Optional Sign-In)'}
               </div>
             </div>
             <div className="p-3 bg-[#FAF8F4] border border-[#E4DDD0] rounded-sm">
-              <div className="text-[#77766F] uppercase text-[10px]">Paid AI Providers</div>
-              <div className="text-[#242421] font-semibold mt-1">
-                User-Owned Token (Integrations)
+              <div className="text-[#77766F] uppercase text-[10px]">Personal Gemini Vault</div>
+              <div className="text-[#242421] font-semibold mt-1 truncate">
+                {workspace.capabilities.billingProtection.hasPersonalGeminiKey
+                  ? `Active (${workspace.capabilities.billingProtection.personalGeminiMaskedKey})`
+                  : 'Free Preview Shield Active'}
               </div>
             </div>
             <div className="p-3 bg-[#FAF8F4] border border-[#E4DDD0] rounded-sm">
@@ -863,7 +886,7 @@ export const SettingsView: React.FC<{
               </div>
             </div>
             <div className="p-3 bg-[#FAF8F4] border border-[#E4DDD0] rounded-sm">
-              <div className="text-[#77766F] uppercase text-[10px]">Tester Session Isolation</div>
+              <div className="text-[#77766F] uppercase text-[10px]">Workspace Isolation</div>
               <div className="text-[#242421] font-semibold mt-1">
                 {workspace.capabilities.billingProtection.sessionIdPreview} · Free Quota{' '}
                 {workspace.capabilities.billingProtection.geminiHourlyRemaining}/
@@ -1042,92 +1065,4 @@ export const SettingsView: React.FC<{
   );
 };
 
-/* ============================================================================
- * CREATOR PROFILE & AUTHENTICATION / SESSION LOCK MODAL
- * ============================================================================ */
 
-export const ProfileLockModal: React.FC<{
-  workspace: WorkspaceState;
-  mode: WorkspaceMode;
-  onUpdateWorkspace: (w: WorkspaceState) => void;
-  onClose: () => void;
-}> = ({ workspace, mode, onUpdateWorkspace, onClose }) => {
-  const [email, setEmail] = useState(workspace.settings.creatorEmail || 'Samymehra071213@gmail.com');
-  const [lockEnabled, setLockEnabled] = useState(workspace.settings.sessionLockEnabled);
-
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const updated = await apiRequest<WorkspaceState>('/api/settings', mode, {
-      method: 'PUT',
-      body: JSON.stringify({
-        creatorEmail: email,
-        sessionLockEnabled: lockEnabled,
-      }),
-    });
-    onUpdateWorkspace(updated);
-    onClose();
-  };
-
-  return (
-    <div className="fixed inset-0 z-50 bg-[#242421]/60 flex items-center justify-center p-4">
-      <div className="bg-[#FFFFFF] border border-[#E4DDD0] rounded-sm w-full max-w-md overflow-hidden">
-        <div className="px-6 py-4 bg-[#F6F3EC] border-b border-[#E4DDD0] flex items-center justify-between">
-          <div className="inline-flex items-center gap-2">
-            <Lock className="w-4 h-4 text-[#B69A65]" />
-            <h2 className="font-editorial text-[22px] text-[#242421]">Creator Access &amp; Profile</h2>
-          </div>
-          <button type="button" onClick={onClose} className="text-[#77766F] hover:text-[#242421]">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        <form onSubmit={handleSave} className="p-6 space-y-4">
-          <div className="p-3 bg-[#F6F3EC] border border-[#E4DDD0] rounded-sm text-[12px] text-[#77766F] space-y-1">
-            <div>
-              Isolated Browser Session: <span className="font-mono text-[#242421]">{getTesterSessionId()}</span>
-            </div>
-            <div>
-              Your saved API keys &amp; social tokens stay isolated in your own browser session on our free local DB.
-            </div>
-          </div>
-          <div>
-            <label className="block text-[11px] font-semibold uppercase text-[#77766F] mb-1">
-              Creator Account Identity
-            </label>
-            <input
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className="w-full px-3 py-2 border border-[#E4DDD0] text-[13.5px] rounded-sm"
-            />
-          </div>
-          <label className="flex items-start gap-2.5 text-[13px] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={lockEnabled}
-              onChange={(e) => setLockEnabled(e.target.checked)}
-              className="mt-0.5 accent-[#242421]"
-            />
-            <span>Require creator session confirmation before exporting twin identity archive.</span>
-          </label>
-          <div className="pt-2 flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2 border border-[#E4DDD0] text-[12.5px] rounded-sm"
-            >
-              Close
-            </button>
-            <button
-              type="submit"
-              className="px-4 py-2 bg-[#242421] text-[#F6F3EC] text-[12.5px] font-semibold rounded-sm inline-flex items-center gap-1.5"
-            >
-              <CheckCircle2 className="w-3.5 h-3.5 text-[#B69A65]" />
-              <span>Save Profile</span>
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-  );
-};

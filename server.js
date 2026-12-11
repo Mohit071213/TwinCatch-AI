@@ -1,20 +1,24 @@
 // server.ts
-import crypto3 from "node:crypto";
-import fs5 from "node:fs/promises";
-import path5 from "node:path";
-import express from "express";
+import crypto7 from "node:crypto";
+import fs11 from "node:fs/promises";
+import path11 from "node:path";
+import express2 from "express";
 import { XMLParser } from "fast-xml-parser";
 import multer from "multer";
 import { createServer as createViteServer } from "vite";
 
 // server/gemini.ts
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
-function getAiClient() {
-  const apiKey = process.env.GEMINI_API_KEY;
+import { promisify } from "node:util";
+var execFileAsync = promisify(execFile);
+function getAiClient(overrideApiKey) {
+  const cleanedOverride = typeof overrideApiKey === "string" ? overrideApiKey.trim() : "";
+  const apiKey = cleanedOverride || process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
-    throw new Error("GEMINI_API_KEY is not configured in the server environment.");
+    throw new Error("GEMINI_API_KEY is not configured. Add your own Gemini API key in Integrations -> Account Vault.");
   }
   return new GoogleGenAI({
     apiKey,
@@ -26,12 +30,43 @@ function getAiClient() {
     }
   });
 }
-function isGeminiConfigured() {
-  const apiKey = process.env.GEMINI_API_KEY;
+function isGeminiConfigured(overrideApiKey) {
+  const cleanedOverride = typeof overrideApiKey === "string" ? overrideApiKey.trim() : "";
+  const apiKey = cleanedOverride || process.env.GEMINI_API_KEY;
   return Boolean(apiKey && apiKey !== "MY_GEMINI_API_KEY");
 }
+async function testGeminiApiKey(apiKey) {
+  const trimmed = String(apiKey || "").trim();
+  if (!trimmed) {
+    return { ok: false, message: "Enter your Gemini API key first." };
+  }
+  try {
+    const ai = getAiClient(trimmed);
+    const resp = await ai.models.generateContent({
+      model: "gemini-4-hydrogen",
+      contents: "Reply strictly with: OK",
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+      }
+    });
+    const text = (resp.text || "").trim();
+    if (!text) {
+      return { ok: false, message: "Gemini API responded with an empty confirmation." };
+    }
+    return {
+      ok: true,
+      message: "Verified with Google Gemini API. Your scripts, TTS voices, and Veo renders will bill strictly to your own Gemini key."
+    };
+  } catch (err) {
+    const msg = String(err?.message || "Gemini key check failed");
+    return {
+      ok: false,
+      message: msg.slice(0, 220)
+    };
+  }
+}
 async function generateIntelligenceScripts(params) {
-  const ai = getAiClient();
+  const ai = getAiClient(params.geminiApiKey);
   const chosenGenre = params.genre || "Knowledge";
   const chosenStyle = params.writingStyle || "Viral Hook & Curiosity";
   const genreGuidance = chosenGenre === "Comedy" ? "Craft sharp comedic setups, relatable timing, unexpected punchlines, and a quick callback in the CTA." : chosenGenre === "Science" ? "Lead with awe-inspiring scientific wonder grounded in real phenomena, explain it via a crystal-clear everyday analogy, and end with a mind-expanding takeaway." : chosenGenre === "Knowledge" || chosenGenre === "History & Facts" ? 'Open with a high-curiosity knowledge gap ("Why X happens / Why most people miss Y"), unpack two concrete insights, and conclude with a memorable mental model.' : chosenGenre === "Myth Busting" ? "Challenge a widespread misconception in the first 3 seconds, show why it fails in reality, and replace it with the true mechanism." : "Deliver an authentic, high-retention narrative with clear beats and zero fluff.";
@@ -232,9 +267,9 @@ async function fetchLivePublicHeadlines(genre, query) {
 async function fetchOnlineViralIdeas(params) {
   const focusClause = params.query?.trim() ? `Focused specifically around: "${params.query.trim()}".` : `Discover fresh, currently trending or endlessly shareable viral hooks in ${params.genre}.`;
   const now = (/* @__PURE__ */ new Date()).toISOString();
-  if (isGeminiConfigured()) {
+  if (isGeminiConfigured(params.geminiApiKey)) {
     try {
-      const ai = getAiClient();
+      const ai = getAiClient(params.geminiApiKey);
       const searchPrompt = `
 Use Google Search to find 5 real, fresh, high-engagement viral short-video ideas in the "${params.genre}" category for a digital twin video creator.
 ${focusClause}
@@ -298,9 +333,9 @@ Do not include markdown prose outside the JSON array.
   }
   const liveArticles = await fetchLivePublicHeadlines(params.genre, params.query);
   const groundingSources = liveArticles.map((a) => ({ title: a.sourceTitle, url: a.sourceUrl }));
-  if (isGeminiConfigured() && liveArticles.length > 0) {
+  if (isGeminiConfigured(params.geminiApiKey) && liveArticles.length > 0) {
     try {
-      const ai = getAiClient();
+      const ai = getAiClient(params.geminiApiKey);
       const synthPrompt = `
 Turn these live online stories/headlines into 5 high-retention ${params.genre} viral video script ideas in ${params.language} for creator ${params.personality.creatorName || "Creator"} (${params.personality.niche}).
 ${focusClause}
@@ -375,7 +410,7 @@ Return JSON strictly matching the schema (include sourceIndex matching 0..${live
   return { ideas: directIdeas, groundingSources };
 }
 async function rewriteScriptVariant(params) {
-  const ai = getAiClient();
+  const ai = getAiClient(params.geminiApiKey);
   const instructionMap = {
     punch_hook: "Rewrite the 3-second opening hook to stop the scroll immediately using curiosity, surprise, or contrast, while keeping the body and CTA tight and aligned.",
     add_comedy: "Infuse witty observational humour, crisp comedic timing, and a memorable relatable punchline/callback while preserving the core message.",
@@ -432,12 +467,16 @@ Return JSON strictly with keys: hook3s, body, cta.
   };
 }
 async function synthesizeGeminiSpeechWav(params) {
-  const ai = getAiClient();
+  const ai = getAiClient(params.geminiApiKey);
   const primaryModel = params.provider === "gemini_flash_tts" ? "gemini-3.8-flash-tts" : "gemini-3.8-flash-lite-tts";
   const validVoices = ["Puck", "Charon", "Kore", "Fenrir", "Zephyr", "Aoede", "Leda", "Orus"];
-  const chosenVoice = validVoices.includes(params.voiceIdentity) ? params.voiceIdentity : "Charon";
-  const langPrompt = params.language === "Hindi" ? "Speak naturally in fluent conversational Hindi with warm Indian intonation: " : params.language === "Hinglish" ? "Speak with natural Indian Hinglish cadence: " : "";
-  const styleCue = params.language === "Hindi" ? `${params.emotion}, natural fluent Hindi Indian speaker with warm conversational cadence and clear pauses` : params.language === "Hinglish" ? `${params.emotion}, natural urban Indian Hinglish creator delivery with authentic pronunciation` : `${params.emotion}, articulate creator delivery with natural breathing and conversational pacing`;
+  const chosenVoice = validVoices.includes(params.voiceIdentity) ? params.voiceIdentity : "Kore";
+  let preparedText = params.text.trim();
+  if (primaryModel === "gemini-3.8-flash-tts" && preparedText.length > 90) {
+    preparedText = preparedText.replace(/([।?!.])\s+/g, "$1 <breath> ").replace(/\s{2,}/g, " ").trim();
+  }
+  const langPrompt = params.language === "Hindi" ? "Speak naturally in fluent, conversational Delhi-Mumbai storytelling Hindi with warm human intonation and clear breathing pauses: " : params.language === "Hinglish" ? "Speak with natural conversational urban Indian Hinglish rhythm and warm expression: " : "";
+  const styleCue = params.language === "Hindi" ? `${params.emotion}, warm conversational native Hindi narrator, smooth Indian diction, natural rhythmic pauses without robotic monotony` : params.language === "Hinglish" ? `${params.emotion}, natural urban Indian Hinglish creator delivery with warm tonal inflection` : `${params.emotion}, articulate broadcast creator delivery with natural breathing and engaging pacing`;
   const callGenerateTts = async (modelName, includeMetadata) => {
     const response = await ai.models.generateContent({
       model: modelName,
@@ -446,7 +485,7 @@ async function synthesizeGeminiSpeechWav(params) {
           role: "user",
           parts: [
             {
-              text: `${langPrompt}${params.text}`,
+              text: `${langPrompt}${modelName === "gemini-3.8-flash-tts" ? preparedText : params.text}`,
               ...includeMetadata && modelName.startsWith("gemini-3.8") ? {
                 speechMetadata: {
                   style: styleCue
@@ -516,15 +555,43 @@ async function synthesizeGeminiSpeechWav(params) {
     finalWav = Buffer.concat([header, rawBuffer]);
   }
   await fs.mkdir(path.dirname(params.outputWavPath), { recursive: true });
-  await fs.writeFile(params.outputWavPath, finalWav);
+  const rawTmpPath = `${params.outputWavPath}.raw.wav`;
+  await fs.writeFile(rawTmpPath, finalWav);
+  try {
+    await execFileAsync(
+      "ffmpeg",
+      [
+        "-y",
+        "-i",
+        rawTmpPath,
+        "-af",
+        "highpass=f=70,equalizer=f=210:t=q:w=1.1:g=2.0,equalizer=f=4800:t=q:w=1.3:g=-1.2,loudnorm=I=-16:TP=-1.5:LRA=9",
+        "-ar",
+        "24000",
+        "-ac",
+        "1",
+        "-c:a",
+        "pcm_s16le",
+        params.outputWavPath
+      ],
+      { timeout: 15e3 }
+    );
+    await fs.unlink(rawTmpPath).catch(() => {
+    });
+  } catch {
+    await fs.rename(rawTmpPath, params.outputWavPath).catch(async () => {
+      await fs.writeFile(params.outputWavPath, finalWav);
+    });
+  }
+  const stat = await fs.stat(params.outputWavPath).catch(() => ({ size: finalWav.length }));
   return {
     wavPath: params.outputWavPath,
-    byteLength: finalWav.length,
+    byteLength: stat.size,
     modelUsed
   };
 }
 async function transcribeUploadedAudio(params) {
-  const ai = getAiClient();
+  const ai = getAiClient(params.geminiApiKey);
   const raw = await fs.readFile(params.audioFilePath);
   const b64 = raw.toString("base64");
   const safeMime = params.mimeType && params.mimeType.startsWith("audio/") ? params.mimeType : "audio/wav";
@@ -560,7 +627,7 @@ async function transcribeUploadedAudio(params) {
   }
 }
 async function generatePremiumVeoClip(params) {
-  const ai = getAiClient();
+  const ai = getAiClient(params.geminiApiKey);
   const imgBuf = await fs.readFile(params.portraitImagePath);
   const ext = path.extname(params.portraitImagePath).toLowerCase();
   const mimeType = ext === ".png" ? "image/png" : "image/jpeg";
@@ -602,12 +669,12 @@ async function generatePremiumVeoClip(params) {
 }
 
 // server/media.ts
-import { execFile, spawn } from "node:child_process";
+import { execFile as execFile2, spawn } from "node:child_process";
 import fs2 from "node:fs/promises";
 import path2 from "node:path";
-import { promisify } from "node:util";
+import { promisify as promisify2 } from "node:util";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
-var execFileAsync = promisify(execFile);
+var execFileAsync2 = promisify2(execFile2);
 var MIN_VIDEO_DURATION_SEC = 30;
 var ALLOWED_FREE_HINDI_VOICES = [
   "en-US-AndrewMultilingualNeural",
@@ -624,7 +691,7 @@ var cachedFfmpegOk = null;
 async function checkFfmpegAvailable() {
   if (cachedFfmpegOk !== null) return cachedFfmpegOk;
   try {
-    await execFileAsync("ffmpeg", ["-version"], { timeout: 5e3 });
+    await execFileAsync2("ffmpeg", ["-version"], { timeout: 5e3 });
     cachedFfmpegOk = true;
   } catch {
     cachedFfmpegOk = false;
@@ -634,7 +701,7 @@ async function checkFfmpegAvailable() {
 async function hasDrawtextFilter() {
   if (cachedHasDrawtext !== null) return cachedHasDrawtext;
   try {
-    const { stdout } = await execFileAsync("ffmpeg", ["-hide_banner", "-filters"], { timeout: 5e3 });
+    const { stdout } = await execFileAsync2("ffmpeg", ["-hide_banner", "-filters"], { timeout: 5e3 });
     cachedHasDrawtext = stdout.includes("drawtext");
   } catch {
     cachedHasDrawtext = false;
@@ -643,7 +710,7 @@ async function hasDrawtextFilter() {
 }
 async function getMediaDurationSec(filePath) {
   try {
-    const { stdout } = await execFileAsync(
+    const { stdout } = await execFileAsync2(
       "ffprobe",
       [
         "-v",
@@ -665,7 +732,7 @@ async function getMediaDurationSec(filePath) {
 async function synthesizeAmbientStudioWav(params) {
   await fs2.mkdir(path2.dirname(params.outputWavPath), { recursive: true });
   const dur = Math.max(4, Math.min(45, Math.round(params.durationSec || 8)));
-  await execFileAsync(
+  await execFileAsync2(
     "ffmpeg",
     [
       "-y",
@@ -718,13 +785,27 @@ function msToSilencePcm24k(ms) {
   const byteCount = clampedMs * 48;
   return Buffer.alloc(byteCount - byteCount % 2, 0);
 }
+function smoothPcmEdges(pcm, fadeSamples = 240) {
+  const totalSamples = Math.floor(pcm.length / 2);
+  if (totalSamples < fadeSamples * 2) return pcm;
+  const out = Buffer.from(pcm);
+  for (let i = 0; i < fadeSamples; i++) {
+    const gainIn = i / fadeSamples;
+    const sIn = Math.round(out.readInt16LE(i * 2) * gainIn);
+    out.writeInt16LE(sIn, i * 2);
+    const endIdx = totalSamples - 1 - i;
+    const sOut = Math.round(out.readInt16LE(endIdx * 2) * gainIn);
+    out.writeInt16LE(sOut, endIdx * 2);
+  }
+  return out;
+}
 function segmentConversationalPhrases(rawText, preset, naturalPauses) {
   const cleaned = rawText.replace(/\r\n/g, "\n").replace(/[ \t]+/g, " ").trim();
   if (!cleaned) return [];
   if (!naturalPauses) {
     return [{ text: cleaned.replace(/\n+/g, " "), pauseAfterMs: 80 }];
   }
-  const pauseProfile = preset === "calm_mentor" ? { sentence: 360, clause: 175 } : preset === "lively_creator" ? { sentence: 215, clause: 110 } : preset === "friendly_explainer" ? { sentence: 270, clause: 135 } : { sentence: 320, clause: 155 };
+  const pauseProfile = preset === "calm_mentor" ? { sentence: 195, clause: 95 } : preset === "lively_creator" ? { sentence: 85, clause: 40 } : preset === "friendly_explainer" ? { sentence: 125, clause: 60 } : { sentence: 150, clause: 70 };
   const paragraphs = cleaned.split(/\n+/).map((p) => p.trim()).filter(Boolean);
   const phrases = [];
   for (let pIdx = 0; pIdx < paragraphs.length; pIdx++) {
@@ -732,7 +813,7 @@ function segmentConversationalPhrases(rawText, preset, naturalPauses) {
     const rawTokens = para.split(/(?<=[।?!]|(?<!\d)\.(?!\d)|\.{3}|[—–;])\s+/).map((s) => s.trim()).filter(Boolean);
     const fineSegments = [];
     for (const token of rawTokens) {
-      if (token.length > 95 && token.includes(",")) {
+      if (token.length > 135 && token.includes(",")) {
         const subParts = token.split(/(?<=,)\s+/).map((x) => x.trim()).filter(Boolean);
         subParts.forEach((sub, sIdx) => {
           const isLastSub = sIdx === subParts.length - 1;
@@ -748,10 +829,7 @@ function segmentConversationalPhrases(rawText, preset, naturalPauses) {
     }
     const merged = [];
     for (const seg of fineSegments) {
-      if (merged.length > 0 && seg.text.length < 16) {
-        merged[merged.length - 1].text = `${merged[merged.length - 1].text} ${seg.text}`;
-        merged[merged.length - 1].kind = seg.kind;
-      } else if (merged.length > 0 && merged[merged.length - 1].text.length < 18) {
+      if (merged.length > 0 && (seg.text.length < 34 || merged[merged.length - 1].text.length < 38)) {
         merged[merged.length - 1].text = `${merged[merged.length - 1].text} ${seg.text}`;
         merged[merged.length - 1].kind = seg.kind;
       } else {
@@ -761,32 +839,37 @@ function segmentConversationalPhrases(rawText, preset, naturalPauses) {
     merged.forEach((m, idx) => {
       const isLastInPara = idx === merged.length - 1;
       const isVeryLast = pIdx === paragraphs.length - 1 && isLastInPara;
-      const pauseAfterMs = isVeryLast ? 90 : isLastInPara && paragraphs.length > 1 ? pauseProfile.sentence + 85 : m.kind === "clause" ? pauseProfile.clause : pauseProfile.sentence;
+      const pauseAfterMs = isVeryLast ? 45 : isLastInPara && paragraphs.length > 1 ? pauseProfile.sentence + 40 : m.kind === "clause" ? pauseProfile.clause : pauseProfile.sentence;
       phrases.push({ text: m.text, pauseAfterMs });
     });
   }
-  return phrases.length > 0 ? phrases : [{ text: cleaned, pauseAfterMs: 90 }];
+  return phrases.length > 0 ? phrases : [{ text: cleaned, pauseAfterMs: 45 }];
 }
 async function synthesizeEdgeNeuralSpeechWav(params) {
   await fs2.mkdir(path2.dirname(params.outputWavPath), { recursive: true });
   const voiceUsed = ALLOWED_FREE_HINDI_VOICES.includes(params.voiceIdentity) ? params.voiceIdentity : params.language === "English" ? "en-US-AvaMultilingualNeural" : "en-US-AndrewMultilingualNeural";
   const preset = params.prosodyPreset || "warm_storyteller";
-  const presetDefaults = preset === "calm_mentor" ? { pace: 0.92, warmth: "warm" } : preset === "lively_creator" ? { pace: 1.04, warmth: "bright" } : preset === "friendly_explainer" ? { pace: 0.98, warmth: "natural" } : { pace: 0.95, warmth: "warm" };
+  const presetDefaults = preset === "calm_mentor" ? { pace: 1, warmth: "warm" } : preset === "lively_creator" ? { pace: 1.15, warmth: "bright" } : preset === "friendly_explainer" ? { pace: 1.1, warmth: "natural" } : { pace: 1.05, warmth: "warm" };
   const effectivePace = Math.max(
     0.85,
-    Math.min(1.15, Number(params.speakingSpeed) || presetDefaults.pace)
+    Math.min(1.32, Number(params.speakingSpeed) || presetDefaults.pace)
   );
   const warmth = params.pitchWarmth || presetDefaults.warmth;
   const naturalPauses = params.naturalPauses !== false;
   const ratePct = Math.round((effectivePace - 1) * 100);
   const rateStr = `${ratePct >= 0 ? "+" : ""}${ratePct}%`;
-  const pitchStr = warmth === "warm" ? "-4Hz" : warmth === "bright" ? "+4Hz" : "+0Hz";
+  const basePitchHz = warmth === "warm" ? -3 : warmth === "bright" ? 4 : 0;
   const phrases = segmentConversationalPhrases(params.text.slice(0, 2200), preset, naturalPauses);
   const tts = new MsEdgeTTS({ connectionTimeoutMs: 12e3, synthesisTimeoutMs: 25e3 });
-  const pcmParts = [msToSilencePcm24k(60)];
+  const pcmParts = [msToSilencePcm24k(25)];
   try {
     await tts.setMetadata(voiceUsed, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-    for (const phrase of phrases) {
+    for (let pIdx = 0; pIdx < phrases.length; pIdx++) {
+      const phrase = phrases[pIdx];
+      const isQuestion = phrase.text.includes("?") || /^क्या\b|^kya\b/i.test(phrase.text);
+      const contourHz = isQuestion ? 2 : pIdx % 2 === 1 ? -1 : 1;
+      const effectivePitchHz = basePitchHz + contourHz;
+      const pitchStr = `${effectivePitchHz >= 0 ? "+" : ""}${effectivePitchHz}Hz`;
       const { audioStream } = tts.toStream(escapeSsmlText(phrase.text), {
         rate: rateStr,
         pitch: pitchStr
@@ -805,7 +888,7 @@ async function synthesizeEdgeNeuralSpeechWav(params) {
         15e3
       );
       if (pcmChunk.length > 0) {
-        pcmParts.push(pcmChunk);
+        pcmParts.push(smoothPcmEdges(pcmChunk, 260));
         if (phrase.pauseAfterMs > 0) {
           pcmParts.push(msToSilencePcm24k(phrase.pauseAfterMs));
         }
@@ -824,7 +907,7 @@ async function synthesizeEdgeNeuralSpeechWav(params) {
   const tmpPcm = `${params.outputWavPath}.tmp.pcm`;
   await fs2.writeFile(tmpPcm, combinedPcm);
   try {
-    await execFileAsync(
+    await execFileAsync2(
       "ffmpeg",
       [
         "-y",
@@ -837,7 +920,7 @@ async function synthesizeEdgeNeuralSpeechWav(params) {
         "-i",
         tmpPcm,
         "-af",
-        "highpass=f=75,equalizer=f=210:t=q:w=1.1:g=2.0,equalizer=f=4400:t=q:w=1.3:g=-1.5,loudnorm=I=-16:TP=-1.5:LRA=9",
+        "highpass=f=75,equalizer=f=190:t=q:w=1.0:g=2.2,equalizer=f=3200:t=q:w=1.2:g=1.1,equalizer=f=6200:t=q:w=1.4:g=-1.8,acompressor=threshold=-18dB:ratio=2.2:attack=15:release=140,loudnorm=I=-16:TP=-1.5:LRA=8",
         "-ar",
         "24000",
         "-ac",
@@ -953,8 +1036,9 @@ async function renderTwinVideoFFmpeg(opts) {
     );
     audioInputIdx = 1;
   } else {
+    const style = opts.productionStyle || "creator_reel";
     const shotCount = 6;
-    const xfadeDur = 0.4;
+    const xfadeDur = style === "comedy_skit" ? 0.22 : style === "story_cinema" ? 0.52 : 0.36;
     const rawShotDur = Number(((targetDuration + xfadeDur * (shotCount - 1)) / shotCount).toFixed(2));
     const shotFrames = Math.max(60, Math.round(rawShotDur * fps));
     let shotImages;
@@ -980,23 +1064,73 @@ async function renderTwinVideoFFmpeg(opts) {
       ];
     }
     for (const imgPath of shotImages) {
-      args.push("-loop", "1", "-t", String(rawShotDur + 0.2), "-framerate", String(fps), "-i", imgPath);
+      const isGif = imgPath.toLowerCase().endsWith(".gif");
+      if (isGif) {
+        args.push("-ignore_loop", "0", "-t", String((rawShotDur + 0.2).toFixed(2)), "-i", imgPath);
+      } else {
+        args.push("-i", imgPath);
+      }
     }
     audioInputIdx = shotCount;
-    const shotMoves = [
-      `zoompan=z='if(eq(on,1),${framingStartZoom},min(zoom+0.0018,${(framingStartZoom + 0.22).toFixed(2)}))':x='iw/2-(iw/zoom/2)':y='ih/2.5-(ih/zoom/2.5)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`,
-      `zoompan=z='${(framingStartZoom + 0.14).toFixed(2)}':x='(iw-iw/zoom)*(on/${shotFrames})':y='ih/2.35-(ih/zoom/2.35)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`,
-      `zoompan=z='if(eq(on,1),${(framingStartZoom + 0.24).toFixed(2)},max(zoom-0.0018,${framingStartZoom.toFixed(2)}))':x='iw/2-(iw/zoom/2)':y='ih/2.2-(ih/zoom/2.2)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`,
-      `zoompan=z='${(framingStartZoom + 0.12).toFixed(2)}':x='(iw-iw/zoom)*(1-on/${shotFrames})':y='ih/2.4-(ih/zoom/2.4)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`,
-      `zoompan=z='if(eq(on,1),${(framingStartZoom + 0.05).toFixed(2)},min(zoom+0.0016,${(framingStartZoom + 0.2).toFixed(2)}))':x='iw/2-(iw/zoom/2)':y='ih/2.45-(ih/zoom/2.45)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`,
-      `zoompan=z='if(eq(on,1),${(framingStartZoom + 0.2).toFixed(2)},max(zoom-0.0015,${framingStartZoom.toFixed(2)}))':x='(iw-iw/zoom)*(on/${shotFrames})':y='ih/2.3-(ih/zoom/2.3)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`
-    ];
+    const zoomRate = style === "comedy_skit" ? 32e-4 : style === "visual_explainer" ? 16e-4 : 22e-4;
+    const chosenGrade = opts.colorGrade || "teal_amber_cinema";
+    const eqFilter = chosenGrade === "teal_amber_cinema" ? "colorbalance=rs=0.05:gs=-0.01:bs=-0.06:rm=0.02:gm=0.01:bm=0.04:rh=-0.03:gh=0.0:bh=0.05,eq=contrast=1.10:saturation=1.08:brightness=-0.01" : chosenGrade === "kodak_soft" ? "colorbalance=rs=0.05:gs=0.03:bs=-0.04:rh=0.04:gh=0.02:bh=-0.03,eq=contrast=1.04:saturation=0.95:brightness=0.02" : chosenGrade === "noir_contrast" ? "eq=contrast=1.20:saturation=0.52:brightness=-0.02" : chosenGrade === "vibrant_creator" ? "eq=contrast=1.09:saturation=1.22:brightness=0.02" : style === "comedy_skit" ? "eq=contrast=1.08:saturation=1.18:brightness=0.02" : style === "story_cinema" ? "colorbalance=rs=0.04:gs=-0.01:bs=-0.05:rh=-0.02:bh=0.04,eq=contrast=1.10:saturation=0.93:brightness=-0.02" : "colorbalance=rs=0.03:gs=0.01:bs=-0.03,eq=contrast=1.06:saturation=1.05";
+    const buildStaticMove = (cam, beatAngle, idx) => {
+      const resolvedAngle = opts.shootingAngle && opts.shootingAngle !== "auto_director" ? opts.shootingAngle : beatAngle || "eye_level_studio";
+      if (resolvedAngle === "close_up_intimate") {
+        return `zoompan=z='if(eq(on,1),${(framingStartZoom + 0.12).toFixed(2)},min(zoom+0.0022,${(framingStartZoom + 0.34).toFixed(2)}))':x='iw/2-(iw/zoom/2)':y='ih/2.6-(ih/zoom/2.6)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`;
+      }
+      if (resolvedAngle === "low_angle_hero") {
+        return `zoompan=z='if(eq(on,1),${(framingStartZoom + 0.08).toFixed(2)},min(zoom+0.0018,${(framingStartZoom + 0.26).toFixed(2)}))':x='iw/2-(iw/zoom/2)':y='(ih*0.56-(ih/zoom/2))-(ih*0.14*(on/${shotFrames}))':d=${shotFrames}:s=${w}x${h}:fps=${fps}`;
+      }
+      if (resolvedAngle === "wide_establishing") {
+        return `zoompan=z='if(eq(on,1),${(framingStartZoom + 0.22).toFixed(2)},max(zoom-0.0018,1.02))':x='iw/2-(iw/zoom/2)':y='ih/2.2-(ih/zoom/2.2)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`;
+      }
+      if (resolvedAngle === "over_shoulder_frame") {
+        const anchorSide = idx % 2 === 0 ? "0.62" : "0.38";
+        return `zoompan=z='${(framingStartZoom + 0.16).toFixed(2)}':x='(iw*${anchorSide}-(iw/zoom/2))+(on/${shotFrames})*24':y='ih/2.4-(ih/zoom/2.4)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`;
+      }
+      if (resolvedAngle === "dutch_dynamic") {
+        return `zoompan=z='if(eq(on,1),${(framingStartZoom + 0.05).toFixed(2)},min(zoom+0.0028,${(framingStartZoom + 0.3).toFixed(2)}))':x='(iw-iw/zoom)*(0.2+0.6*(on/${shotFrames}))':y='(ih-ih/zoom)*(0.2+0.5*(on/${shotFrames}))':d=${shotFrames}:s=${w}x${h}:fps=${fps}`;
+      }
+      if (resolvedAngle === "macro_broll_insert") {
+        return `zoompan=z='if(eq(on,1),${(framingStartZoom + 0.1).toFixed(2)},min(zoom+0.0024,${(framingStartZoom + 0.35).toFixed(2)}))':x='iw/2-(iw/zoom/2)':y='ih/2.35-(ih/zoom/2.35)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`;
+      }
+      if (cam === "punch_zoom") {
+        return `zoompan=z='if(eq(on,1),${framingStartZoom},min(zoom+${(zoomRate * 1.25).toFixed(4)},${(framingStartZoom + 0.28).toFixed(2)}))':x='iw/2-(iw/zoom/2)':y='ih/2.45-(ih/zoom/2.45)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`;
+      }
+      if (cam === "kinetic_pan") {
+        return `zoompan=z='${(framingStartZoom + 0.14).toFixed(2)}':x='(iw-iw/zoom)*(on/${shotFrames})':y='ih/2.35-(ih/zoom/2.35)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`;
+      }
+      if (cam === "split_reveal") {
+        return `zoompan=z='${(framingStartZoom + 0.12).toFixed(2)}':x='(iw-iw/zoom)*(1-on/${shotFrames})':y='ih/2.4-(ih/zoom/2.4)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`;
+      }
+      if (cam === "orbit_drift") {
+        return `zoompan=z='if(eq(on,1),${(framingStartZoom + 0.22).toFixed(2)},max(zoom-${zoomRate},${framingStartZoom.toFixed(2)}))':x='iw/2-(iw/zoom/2)':y='ih/2.25-(ih/zoom/2.25)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`;
+      }
+      if (cam === "cinema_push") {
+        return `zoompan=z='if(eq(on,1),${framingStartZoom},min(zoom+${(zoomRate * 0.8).toFixed(4)},${(framingStartZoom + 0.2).toFixed(2)}))':x='iw/2-(iw/zoom/2)':y='ih/2.4-(ih/zoom/2.4)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`;
+      }
+      return idx % 2 === 0 ? `zoompan=z='if(eq(on,1),${framingStartZoom},min(zoom+${zoomRate},${(framingStartZoom + 0.25).toFixed(2)}))':x='iw/2-(iw/zoom/2)':y='ih/2.4-(ih/zoom/2.4)':d=${shotFrames}:s=${w}x${h}:fps=${fps}` : `zoompan=z='${(framingStartZoom + 0.14).toFixed(2)}':x='(iw-iw/zoom)*(on/${shotFrames})':y='ih/2.35-(ih/zoom/2.35)':d=${shotFrames}:s=${w}x${h}:fps=${fps}`;
+    };
     for (let i = 0; i < shotCount; i++) {
-      filters.push(
-        `[${i}:v]scale=${w * 2}:${h * 2}:force_original_aspect_ratio=increase,crop=${w * 2}:${h * 2},${shotMoves[i]},settb=AVTB,setsar=1,format=yuv420p,eq=contrast=1.04:saturation=0.98[v${i}]`
-      );
+      const imgPath = shotImages[i] || "";
+      const isGif = imgPath.toLowerCase().endsWith(".gif");
+      const beatCam = opts.beatOverlays?.[i]?.cameraMotion;
+      const beatAngle = opts.beatOverlays?.[i]?.shootingAngle;
+      if (isGif) {
+        filters.push(
+          `[${i}:v]scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},fps=${fps},trim=duration=${rawShotDur},setpts=PTS-STARTPTS,settb=AVTB,setsar=1,format=yuv420p,${eqFilter}[v${i}]`
+        );
+      } else {
+        const moveFilter = buildStaticMove(beatCam, beatAngle, i);
+        filters.push(
+          `[${i}:v]scale=${w * 2}:${h * 2}:force_original_aspect_ratio=increase,crop=${w * 2}:${h * 2},${moveFilter},settb=AVTB,setsar=1,format=yuv420p,${eqFilter},vignette=PI/5.2,unsharp=5:5:0.45[v${i}]`
+        );
+      }
     }
-    const transitions = ["smoothleft", "slideup", "smoothright", "dissolve", "circleopen"];
+    const tStyle = opts.transitionStyle || "auto_choreography";
+    const transitions = tStyle === "whip_pan" ? ["slideleft", "slideright", "wipeleft", "wiperight", "smoothleft"] : tStyle === "cinematic_dissolve" ? ["dissolve", "fade", "dissolve", "smoothleft", "dissolve"] : tStyle === "film_fade" ? ["fadeblack", "dissolve", "fadeblack", "fade", "fadeblack"] : tStyle === "geometric_iris" ? ["circleopen", "radial", "circleclose", "rectcrop", "circleopen"] : style === "comedy_skit" ? ["wipeleft", "wiperight", "slidedown", "slideup", "radial"] : style === "story_cinema" ? ["dissolve", "fadeblack", "dissolve", "smoothleft", "dissolve"] : ["smoothleft", "slideup", "smoothright", "dissolve", "circleopen"];
     let prev = "v0";
     for (let i = 1; i < shotCount; i++) {
       const offset = Number((i * (rawShotDur - xfadeDur)).toFixed(2));
@@ -1056,19 +1190,46 @@ async function renderTwinVideoFFmpeg(opts) {
       );
       lastTag = "wm";
     }
-    const b1End = Number((targetDuration * 0.3).toFixed(2));
-    const b2End = Number((targetDuration * 0.72).toFixed(2));
-    const beatBadgeSize = Math.max(12, Math.round(w * 0.018));
-    filters.push(
-      `[${lastTag}]drawtext=text='01 HOOK':x=${w - 118}:y=28:fontsize=${beatBadgeSize}:fontcolor=0x1A1917:box=1:boxcolor=0xB69A65@0.94:boxborderw=7:enable='between(t,0,${b1End})'[beat1]`
-    );
-    filters.push(
-      `[beat1]drawtext=text='02 INSIGHT':x=${w - 134}:y=28:fontsize=${beatBadgeSize}:fontcolor=0x1A1917:box=1:boxcolor=0xB69A65@0.94:boxborderw=7:enable='between(t,${b1End},${b2End})'[beat2]`
-    );
-    filters.push(
-      `[beat2]drawtext=text='03 ACTION':x=${w - 130}:y=28:fontsize=${beatBadgeSize}:fontcolor=0x1A1917:box=1:boxcolor=0xB69A65@0.94:boxborderw=7:enable='between(t,${b2End},${targetDuration.toFixed(2)})'[beat3]`
-    );
-    lastTag = "beat3";
+    const callouts = (opts.beatOverlays || []).filter((b) => b.calloutText || b.headline).slice(0, 6);
+    if (callouts.length > 0) {
+      const style = opts.productionStyle || "creator_reel";
+      const boxBg = style === "comedy_skit" ? "0xE09F5A@0.95" : style === "visual_explainer" ? "0x15252E@0.92" : "0x1A1917@0.88";
+      const boxFg = style === "comedy_skit" ? "0x1A1917" : "0xF6F3EC";
+      const calloutFont = Math.max(17, Math.round(w * 0.029));
+      const yCallout = style === "comedy_skit" ? 84 : h - barHeight - 62;
+      callouts.forEach((b, bIdx) => {
+        const sTime = Number((b.startPct * targetDuration).toFixed(2));
+        const eTime = Number((b.endPct * targetDuration).toFixed(2));
+        const txt = escapeDrawtext((b.calloutText || b.headline || "").slice(0, 34));
+        const nextTag = `co_${bIdx}`;
+        filters.push(
+          `[${lastTag}]drawtext=text='${txt}':x=(w-text_w)/2:y=${yCallout}:fontsize=${calloutFont}:fontcolor=${boxFg}:box=1:boxcolor=${boxBg}:boxborderw=12:enable='between(t,${sTime},${eTime})'[${nextTag}]`
+        );
+        lastTag = nextTag;
+        if (b.subBadge) {
+          const badgeTxt = escapeDrawtext(b.subBadge.slice(0, 24).toUpperCase());
+          const badgeTag = `sb_${bIdx}`;
+          filters.push(
+            `[${lastTag}]drawtext=text='${badgeTxt}':x=${Math.max(28, w - 260)}:y=26:fontsize=${Math.max(12, Math.round(w * 0.017))}:fontcolor=0x1A1917:box=1:boxcolor=0xB69A65@0.94:boxborderw=7:enable='between(t,${sTime},${eTime})'[${badgeTag}]`
+          );
+          lastTag = badgeTag;
+        }
+      });
+    } else {
+      const b1End = Number((targetDuration * 0.3).toFixed(2));
+      const b2End = Number((targetDuration * 0.72).toFixed(2));
+      const beatBadgeSize = Math.max(12, Math.round(w * 0.018));
+      filters.push(
+        `[${lastTag}]drawtext=text='01 HOOK':x=${w - 118}:y=28:fontsize=${beatBadgeSize}:fontcolor=0x1A1917:box=1:boxcolor=0xB69A65@0.94:boxborderw=7:enable='between(t,0,${b1End})'[beat1]`
+      );
+      filters.push(
+        `[beat1]drawtext=text='02 INSIGHT':x=${w - 134}:y=28:fontsize=${beatBadgeSize}:fontcolor=0x1A1917:box=1:boxcolor=0xB69A65@0.94:boxborderw=7:enable='between(t,${b1End},${b2End})'[beat2]`
+      );
+      filters.push(
+        `[beat2]drawtext=text='03 ACTION':x=${w - 130}:y=28:fontsize=${beatBadgeSize}:fontcolor=0x1A1917:box=1:boxcolor=0xB69A65@0.94:boxborderw=7:enable='between(t,${b2End},${targetDuration.toFixed(2)})'[beat3]`
+      );
+      lastTag = "beat3";
+    }
     if (opts.subtitlesEnabled) {
       const titleTag = escapeDrawtext(opts.title.slice(0, 42));
       filters.push(
@@ -1118,8 +1279,8 @@ async function renderTwinVideoFFmpeg(opts) {
     "+faststart",
     opts.outputVideoPath
   );
-  await execFileAsync("ffmpeg", args, { timeout: 12e4 });
-  await execFileAsync(
+  await execFileAsync2("ffmpeg", args, { timeout: 12e4 });
+  await execFileAsync2(
     "ffmpeg",
     ["-y", "-ss", "0.4", "-i", opts.outputVideoPath, "-vframes", "1", "-q:v", "3", opts.outputThumbPath],
     { timeout: 15e3 }
@@ -1164,8 +1325,8 @@ async function transcodeUploadedVideoFFmpeg(opts) {
     "+faststart",
     opts.outputVideoPath
   );
-  await execFileAsync("ffmpeg", args, { timeout: 18e4 });
-  await execFileAsync(
+  await execFileAsync2("ffmpeg", args, { timeout: 18e4 });
+  await execFileAsync2(
     "ffmpeg",
     ["-y", "-ss", "0.4", "-i", opts.outputVideoPath, "-vframes", "1", "-q:v", "3", opts.outputThumbPath],
     { timeout: 15e3 }
@@ -1214,8 +1375,8 @@ async function muxAudioAndWatermarkOnVideoFFmpeg(opts) {
     "+faststart",
     opts.outputVideoPath
   );
-  await execFileAsync("ffmpeg", args, { timeout: 12e4 });
-  await execFileAsync(
+  await execFileAsync2("ffmpeg", args, { timeout: 12e4 });
+  await execFileAsync2(
     "ffmpeg",
     ["-y", "-ss", "0.4", "-i", opts.outputVideoPath, "-vframes", "1", "-q:v", "3", opts.outputThumbPath],
     { timeout: 15e3 }
@@ -1232,6 +1393,7 @@ import crypto from "node:crypto";
 import fs3 from "node:fs/promises";
 import path3 from "node:path";
 var DATA_ROOT = path3.resolve(process.cwd(), "data");
+var SESSIONS_DIR = path3.join(DATA_ROOT, "sessions");
 var UPLOADS_DIR = path3.join(DATA_ROOT, "uploads");
 var AUDIO_DIR = path3.join(DATA_ROOT, "audio");
 var VIDEOS_DIR = path3.join(DATA_ROOT, "videos");
@@ -1239,15 +1401,23 @@ var COVERS_DIR = path3.join(DATA_ROOT, "covers");
 var DEMO_ASSETS_DIR = path3.join(DATA_ROOT, "demo-assets");
 var LIVE_DB_PATH = path3.join(DATA_ROOT, "live-workspace.json");
 var DEMO_DB_PATH = path3.join(DATA_ROOT, "demo-workspace.json");
+function resolveWorkspacePath(mode, sessionId) {
+  if (sessionId && /^[a-zA-Z0-9_-]{8,64}$/.test(sessionId)) {
+    return path3.join(SESSIONS_DIR, `${mode}_${sessionId}.json`);
+  }
+  return mode === "demo" ? DEMO_DB_PATH : LIVE_DB_PATH;
+}
 function computeReadiness(twin) {
   const faceCats = new Set(twin.faceAssets.map((a) => a.category));
   const requiredFace = ["front", "left_profile", "right_profile", "expression_talking"];
   const coveredFace = requiredFace.filter((c) => faceCats.has(c)).length;
-  const extraFaceBonus = Math.min(20, Math.max(0, twin.faceAssets.length - coveredFace) * 5);
+  const extraDistinctCats = Array.from(faceCats).filter((c) => !requiredFace.includes(c)).length;
+  const extraCountBonus = Math.max(0, twin.faceAssets.length - coveredFace) * 10;
+  const extraFaceBonus = Math.min(20, Math.max(extraDistinctCats * 10, extraCountBonus));
   const faceScore = Math.min(100, Math.round(coveredFace / requiredFace.length * 80 + extraFaceBonus));
   const voiceCount = twin.voiceSamples.length;
   const verifiedVoice = twin.voiceSamples.filter((v) => v.verified).length;
-  const voiceScore = voiceCount === 0 ? 0 : Math.min(100, Math.round(Math.min(voiceCount, 3) * 25 + Math.min(verifiedVoice, 2) * 12.5));
+  const voiceScore = voiceCount === 0 ? 0 : verifiedVoice >= 2 ? 100 : verifiedVoice === 1 ? Math.min(100, 75 + Math.max(0, voiceCount - 1) * 15) : Math.min(75, voiceCount * 35);
   const p = twin.personality;
   const filledPersonality = [
     p.creatorName,
@@ -1264,6 +1434,8 @@ function computeReadiness(twin) {
   if (!faceCats.has("right_profile")) missingItems.push("Right profile portrait");
   if (!faceCats.has("expression_talking")) missingItems.push("Talking expression frame");
   if (voiceCount === 0) missingItems.push("Clean voice sample (.wav/.mp3)");
+  else if (verifiedVoice < 2) missingItems.push("Verify at least 2 voice samples (or upload a 2nd clip)");
+  if (personalityScore < 100) missingItems.push("Complete all 5 speaking persona fields");
   if (!consentVerified) missingItems.push("Signed biometric ownership consent");
   const overallScore = Math.round(
     faceScore * 0.35 + voiceScore * 0.3 + personalityScore * 0.2 + (consentVerified ? 15 : 0)
@@ -1354,10 +1526,7 @@ function defaultDemoOnlineIdeas(now = (/* @__PURE__ */ new Date()).toISOString()
 function defaultIntegrations(geminiOk, ffmpegOk) {
   const kokoroUrl = process.env.KOKORO_TTS_URL || "";
   const piperUrl = process.env.PIPER_TTS_URL || "";
-  const elevenKey = process.env.ELEVENLABS_API_KEY || "";
-  const livePortraitUrl = process.env.LIVEPORTRAIT_URL || "";
-  const heygenKey = process.env.HEYGEN_API_KEY || "";
-  const n8nUrl = process.env.N8N_WEBHOOK_URL || "";
+  const veoUnlocked = String(process.env.ALLOW_PAID_GEMINI_VEO || "").toLowerCase() === "true";
   return [
     {
       id: "free_hindi_neural",
@@ -1434,14 +1603,14 @@ function defaultIntegrations(geminiOk, ffmpegOk) {
       name: "Gemini Omni / Veo Video Generator",
       category: "Avatar & Lip-Sync",
       tier: "premium",
-      description: "Photorealistic image-to-video motion generation via Gemini Interactions API. Always gated by explicit cost approval.",
-      configured: geminiOk,
+      description: "Photorealistic image-to-video generation via Gemini Interactions API. Hard-locked server-side unless ALLOW_PAID_GEMINI_VEO=true + verified prepaid credits or owner key.",
+      configured: geminiOk && veoUnlocked,
       endpointUrl: "server://gemini-omni-1.2-flash",
-      status: geminiOk ? "connected" : "unconfigured",
-      capabilities: ["720p Portrait Animation", "Reference Image Conditioning", "FFmpeg Post-Mastering"],
+      status: geminiOk && veoUnlocked ? "connected" : "unconfigured",
+      capabilities: ["720p Portrait Animation", "Server Zero-Bill Lock", "Prepaid Credit / Remix Gate"],
       supportsVoiceCloning: false,
       lastCheckedAt: (/* @__PURE__ */ new Date()).toISOString(),
-      notes: "Requires paid-tier API key and per-job cost authorization in Video Studio."
+      notes: veoUnlocked ? "Unlocked on server; requires verified prepaid credit balance or owner token per render." : "LOCKED by Developer Zero-Bill Shield ($0.00 risk). Testers use Free Cinema, own 3P tokens below, or Remix in AI Studio."
     },
     {
       id: "kokoro_local",
@@ -1459,31 +1628,60 @@ function defaultIntegrations(geminiOk, ffmpegOk) {
     },
     {
       id: "elevenlabs_webhook",
-      name: "ElevenLabs Personal Voice Clone",
+      name: "ElevenLabs Personal Voice Clone (Tester Own Key)",
       category: "Voice Engine",
       tier: "premium",
-      description: "Authorized personal voice cloning connector for Hindi, Hinglish, and English emotional inflection.",
-      configured: Boolean(elevenKey),
-      endpointUrl: process.env.ELEVENLABS_WEBHOOK_URL || "",
-      status: elevenKey ? "connected" : "unconfigured",
-      capabilities: ["Cloned Voice Identity", "Multilingual Pronunciation", "Emotion Controls"],
+      description: "Connect your own ElevenLabs voice endpoint + xi-api-key / Bearer token. Calls bill your own ElevenLabs account directly ($0.00 to app developer).",
+      configured: false,
+      endpointUrl: "",
+      httpMethod: "POST",
+      authType: "header_key",
+      authHeaderName: "xi-api-key",
+      apiToken: "",
+      status: "unconfigured",
+      capabilities: ["Tester Pays Own Provider", "Cloned Voice Identity", "xi-api-key / Bearer Auth"],
       supportsVoiceCloning: true,
       lastCheckedAt: null,
-      notes: "Never substituted silently. Must be explicitly configured and authorized."
+      notes: "Stored per-tester session only. Enter e.g. https://api.elevenlabs.io/v1/text-to-speech/<voice_id> + your xi-api-key."
     },
     {
       id: "liveportrait_heygen",
-      name: "LivePortrait / HeyGen Lip-Sync Worker",
+      name: "LivePortrait / HeyGen Lip-Sync Worker (Tester Own Key)",
       category: "Avatar & Lip-Sync",
       tier: "premium",
-      description: "Dedicated facial expression driving and audio-driven lip-synchronization worker webhook.",
-      configured: Boolean(livePortraitUrl || heygenKey),
-      endpointUrl: livePortraitUrl || "",
-      status: livePortraitUrl || heygenKey ? "connected" : "unconfigured",
-      capabilities: ["Neural Lip Sync", "Natural Eye Blinking", "Head Motion Driving"],
+      description: "Connect your own LivePortrait GPU endpoint or HeyGen API webhook + Bearer/API token. Dispatches directly to your endpoint so your account is billed.",
+      configured: false,
+      endpointUrl: "",
+      httpMethod: "POST",
+      authType: "bearer",
+      authHeaderName: "Authorization",
+      apiToken: "",
+      status: "unconfigured",
+      capabilities: ["Tester Pays Own Provider", "Neural Lip Sync", "Token-Authenticated Webhook"],
       supportsVoiceCloning: false,
       lastCheckedAt: null,
-      notes: "Connect a remote LivePortrait GPU endpoint or HeyGen webhook URL."
+      notes: "Enter your own LivePortrait worker or HeyGen webhook URL + API token in your isolated session."
+    },
+    {
+      id: "custom_paid_video_webhook",
+      name: "Custom Paid AI Video API (Fal / Replicate / Runway \u2014 Tester Token)",
+      category: "Avatar & Lip-Sync",
+      tier: "premium",
+      nodeKind: "http_node",
+      description: "Bring Your Own Paid Video API (Fal.ai, Replicate, Runway, Kling, or custom GPU webhook). Uses your own API token so the provider bills YOU directly \u2014 $0.00 to developer.",
+      configured: false,
+      endpointUrl: "",
+      httpMethod: "POST",
+      authType: "bearer",
+      authHeaderName: "Authorization",
+      apiToken: "",
+      customHeadersJson: '{\n  "Content-Type": "application/json"\n}',
+      payloadTemplateJson: '{\n  "prompt": "{{title}} \u2014 {{emotion}} studio presenter",\n  "script_text": "{{scriptText}}",\n  "image_url": "{{portraitUrl}}",\n  "audio_url": "{{audioUrl}}",\n  "aspect_ratio": "{{aspectRatio}}",\n  "duration_sec": "{{durationSec}}"\n}',
+      status: "unconfigured",
+      capabilities: ["BYO Paid Video Token", "Bearer / X-API-Key Auth", "FFmpeg Mastering Included"],
+      supportsVoiceCloning: false,
+      lastCheckedAt: null,
+      notes: "Paste any video generation endpoint returning MP4 bytes or JSON { videoUrl / video_url / output }."
     },
     {
       id: "n8n_webhook",
@@ -1491,27 +1689,94 @@ function defaultIntegrations(geminiOk, ffmpegOk) {
       category: "Automation",
       tier: "balanced",
       description: "HMAC-SHA256 signed webhook dispatch and callback receiver for automated multi-step publishing.",
-      configured: Boolean(n8nUrl),
-      endpointUrl: n8nUrl,
-      status: n8nUrl ? "connected" : "unconfigured",
+      configured: false,
+      endpointUrl: "",
+      status: "unconfigured",
       capabilities: ["Idempotent Job Dispatch", "Retry Backoff", "Execution Audit Logs"],
       supportsVoiceCloning: false,
       lastCheckedAt: null,
       notes: "Configure any webhook URL (e.g., your n8n production trigger) to dispatch live workflow events."
     },
     {
-      id: "social_graph_connector",
-      name: "Instagram / TikTok / Facebook Publisher",
+      id: "instagram_direct",
+      name: "Instagram Graph API Direct Post",
       category: "Social Publishing",
       tier: "balanced",
-      description: "External publishing webhook bridge. Items remain Draft/Scheduled until a delivery receipt is confirmed.",
+      nodeKind: "instagram_graph",
+      description: "Connect your Instagram Professional/Creator Account ID & Meta Access Token to create Reels containers and publish directly via Graph API v21.0.",
+      configured: false,
+      endpointUrl: "https://graph.facebook.com/v21.0",
+      httpMethod: "POST",
+      authType: "bearer",
+      authHeaderName: "Authorization",
+      apiToken: "",
+      accountId: "",
+      publicMediaBaseUrl: "",
+      status: "unconfigured",
+      capabilities: ["Reels Media Container", "Auto Caption & Hashtags", "Graph API v21.0 Publish", "Token & ID Verification"],
+      supportsVoiceCloning: false,
+      lastCheckedAt: null,
+      notes: "Requires IG User ID, Meta Graph Access Token (instagram_content_publish), and an HTTPS public media URL so Meta servers can fetch the MP4."
+    },
+    {
+      id: "facebook_direct",
+      name: "Facebook Page Graph API Direct Post",
+      category: "Social Publishing",
+      tier: "balanced",
+      nodeKind: "facebook_graph",
+      description: "Connect your Facebook Page ID & Page Access Token to upload and publish Reels/Videos directly to your Page via Meta Graph API v21.0.",
+      configured: false,
+      endpointUrl: "https://graph.facebook.com/v21.0",
+      httpMethod: "POST",
+      authType: "bearer",
+      authHeaderName: "Authorization",
+      apiToken: "",
+      accountId: "",
+      publicMediaBaseUrl: "",
+      status: "unconfigured",
+      capabilities: ["Direct Page Video Post", "Reels Ready MP4", "Page Token Auth", "Live Response Receipt"],
+      supportsVoiceCloning: false,
+      lastCheckedAt: null,
+      notes: "Enter your Facebook Page ID and long-lived Page Access Token with pages_manage_posts & publish_video permissions."
+    },
+    {
+      id: "n8n_http_node",
+      name: "n8n HTTP Request / Instagram API Node",
+      category: "Automation",
+      tier: "balanced",
+      nodeKind: "http_node",
+      description: "Configurable n8n-style HTTP Request Node supporting GET/POST/PUT/PATCH, Bearer/Header/Query auth tokens, custom headers JSON, and template variables ({{videoUrl}}, {{caption}}, {{hashtags}}).",
       configured: false,
       endpointUrl: "",
+      httpMethod: "POST",
+      authType: "bearer",
+      authHeaderName: "Authorization",
+      apiToken: "",
+      customHeadersJson: '{\n  "Content-Type": "application/json",\n  "X-Source": "TwinForge-Studio"\n}',
+      payloadTemplateJson: '{\n  "title": "{{title}}",\n  "platform": "{{platform}}",\n  "videoUrl": "{{videoUrl}}",\n  "thumbnailUrl": "{{thumbnailUrl}}",\n  "caption": "{{caption}}",\n  "hashtags": "{{hashtags}}",\n  "aspectRatio": "{{aspectRatio}}",\n  "scheduledFor": "{{scheduledFor}}"\n}',
+      status: "unconfigured",
+      capabilities: ["Method GET/POST/PUT/PATCH", "Bearer / API Key / Query Auth", "Custom Headers JSON", "Live Test Execution"],
+      supportsVoiceCloning: false,
+      lastCheckedAt: null,
+      notes: "Works like an n8n HTTP Request node or Meta webhook bridge. Use Test Node to inspect live HTTP response codes and JSON body."
+    },
+    {
+      id: "social_graph_connector",
+      name: "Custom Social Publisher Webhook Bridge",
+      category: "Social Publishing",
+      tier: "balanced",
+      nodeKind: "standard",
+      description: "External publishing webhook bridge for TikTok, Make, Zapier, or custom schedulers. Items remain Draft/Scheduled until receipt is confirmed.",
+      configured: false,
+      endpointUrl: "",
+      httpMethod: "POST",
+      authType: "bearer",
+      authHeaderName: "Authorization",
       status: "unconfigured",
       capabilities: ["Reels / TikTok Prep", "Cover Frame Export", "Confirmed Receipt Tracking"],
       supportsVoiceCloning: false,
       lastCheckedAt: null,
-      notes: "Connect an authorized social publishing webhook to execute live post deliveries."
+      notes: "Connect any custom social publishing webhook URL."
     }
   ];
 }
@@ -1528,7 +1793,7 @@ function defaultBenchmarks() {
       scriptExcerpt: "\u0928\u092E\u0938\u094D\u0924\u0947, \u092E\u0948\u0902 \u0906\u092A\u0915\u093E \u0921\u093F\u091C\u093F\u091F\u0932 \u091F\u094D\u0935\u093F\u0928 \u0939\u0942\u0901\u0964 \u0906\u091C \u0939\u092E \u0924\u0940\u0938 \u0938\u0947\u0915\u0902\u0921 \u0915\u0940 \u090F\u0915 \u0938\u093E\u092B \u0930\u0940\u0932 \u0924\u0948\u092F\u093E\u0930 \u0915\u0930\u0947\u0902\u0917\u0947\u0964",
       verified: false,
       processingMs: null,
-      resolutionOrSampleRate: "24kHz Mono WAV",
+      resolutionOrSampleRate: "24kHz Warm EQ WAV",
       estimatedCostPerMinUsd: 0,
       metrics: {
         faceSimilarity: null,
@@ -1537,16 +1802,16 @@ function defaultBenchmarks() {
         naturalExpressions: null,
         renderingQuality: null
       },
-      notes: "Zero-cost Hindi & Hinglish neural voice engine (hi-IN-MadhurNeural / hi-IN-SwaraNeural). Run benchmark to audition real synthesis latency.",
+      notes: "Zero-cost Hindi & Hinglish neural voice engine (Swara/Madhur/Andrew Multilingual) with natural clause pauses and warm EQ mastering.",
       benchmarkedAt: null
     },
     {
       id: "bm_ffmpeg_local",
       providerId: "ffmpeg_local",
-      providerName: "Local FFmpeg Portrait Assembly",
+      providerName: "Local FFmpeg Cinema Motion Director",
       category: "video",
       tier: "local_free",
-      referenceImageLabel: "Creator Front Studio Portrait",
+      referenceImageLabel: "Creator Multi-Angle Studio Portraits",
       voiceSampleLabel: "Studio Speech Sample",
       scriptExcerpt: "Short-form 9:16 editorial hook with burned-in captions.",
       verified: false,
@@ -1560,21 +1825,44 @@ function defaultBenchmarks() {
         naturalExpressions: null,
         renderingQuality: null
       },
-      notes: "Run benchmark to measure actual local FFmpeg processing latency and inspect playable MP4 output.",
+      notes: "Run benchmark to measure actual local FFmpeg processing latency, color grade LUTs, shooting angles, and MP4 output.",
       benchmarkedAt: null
     },
     {
       id: "bm_gemini_lite_tts",
       providerId: "gemini_lite_tts",
-      providerName: "Gemini 3.8 Flash Lite TTS",
+      providerName: "Gemini 3.8 Flash Lite TTS (Free Tier Eligible)",
       category: "voice",
-      tier: "balanced",
+      tier: "local_free",
       referenceImageLabel: "N/A (Audio Only)",
       voiceSampleLabel: "Creator Reference Voice",
       scriptExcerpt: "Three-second creator hook audition.",
       verified: false,
       processingMs: null,
-      resolutionOrSampleRate: "24kHz Mono WAV",
+      resolutionOrSampleRate: "24kHz Warm EQ WAV",
+      estimatedCostPerMinUsd: 0,
+      metrics: {
+        faceSimilarity: null,
+        voiceSimilarity: null,
+        lipSync: null,
+        naturalExpressions: null,
+        renderingQuality: null
+      },
+      notes: "Standard Gemini 3.8 Flash Lite TTS voice (Free Tier Eligible on standard GEMINI_API_KEY). Great crisp English & natural Hindi delivery.",
+      benchmarkedAt: null
+    },
+    {
+      id: "bm_gemini_flash_tts",
+      providerId: "gemini_flash_tts",
+      providerName: "Gemini 3.8 Flash TTS (Expressive + Breath Cues)",
+      category: "voice",
+      tier: "balanced",
+      referenceImageLabel: "N/A (Audio Only)",
+      voiceSampleLabel: "Creator Reference Voice",
+      scriptExcerpt: "Conversational bilingual Hinglish/English hook.",
+      verified: false,
+      processingMs: null,
+      resolutionOrSampleRate: "24kHz Warm EQ WAV",
       estimatedCostPerMinUsd: 0.015,
       metrics: {
         faceSimilarity: null,
@@ -1583,30 +1871,7 @@ function defaultBenchmarks() {
         naturalExpressions: null,
         renderingQuality: null
       },
-      notes: "Standard studio voice (not personal voice clone). Run benchmark to audition real latency and output.",
-      benchmarkedAt: null
-    },
-    {
-      id: "bm_gemini_flash_tts",
-      providerId: "gemini_flash_tts",
-      providerName: "Gemini 3.8 Flash TTS (Expressive)",
-      category: "voice",
-      tier: "balanced",
-      referenceImageLabel: "N/A (Audio Only)",
-      voiceSampleLabel: "Creator Reference Voice",
-      scriptExcerpt: "Conversational bilingual Hinglish/English hook.",
-      verified: false,
-      processingMs: null,
-      resolutionOrSampleRate: "24kHz Mono WAV",
-      estimatedCostPerMinUsd: 0.03,
-      metrics: {
-        faceSimilarity: null,
-        voiceSimilarity: null,
-        lipSync: null,
-        naturalExpressions: null,
-        renderingQuality: null
-      },
-      notes: "Higher prosody fidelity than Lite TTS. Run benchmark to preview side-by-side.",
+      notes: "Supports expressive screenplay pacing and <breath> cues via Gemini 3.8 Flash TTS.",
       benchmarkedAt: null
     },
     {
@@ -1731,7 +1996,7 @@ function createInitialLiveState(geminiOk, ffmpegOk) {
       monthlyBudgetCapUsd: 25,
       currentMonthSpendUsd: 0,
       requireExplicitPaidApproval: true,
-      defaultQualityTier: "balanced",
+      defaultQualityTier: "local_free",
       aiDisclosureDefault: true,
       watermarkText: "AI DIGITAL TWIN \xB7 AUTHORIZED LIKENESS",
       sessionLockEnabled: false,
@@ -1744,71 +2009,121 @@ function createInitialLiveState(geminiOk, ffmpegOk) {
     }
   };
 }
+function demoCompleteFaceAssets(now) {
+  return [
+    {
+      id: "demo_face_front",
+      category: "front",
+      label: "Studio Front Portrait (Neutral)",
+      url: "/api/media/demo/twin_portrait_front.jpg",
+      mimeType: "image/jpeg",
+      filename: "twin_portrait_front.jpg",
+      sizeBytes: 342800,
+      uploadedAt: now
+    },
+    {
+      id: "demo_face_talking",
+      category: "expression_talking",
+      label: "Three-Quarter Talking Expression",
+      url: "/api/media/demo/twin_portrait_talking.jpg",
+      mimeType: "image/jpeg",
+      filename: "twin_portrait_talking.jpg",
+      sizeBytes: 318400,
+      uploadedAt: now
+    },
+    {
+      id: "demo_face_left",
+      category: "left_profile",
+      label: "Left Profile Studio Angle",
+      url: "/api/media/demo/studio_editorial_banner.jpg",
+      mimeType: "image/jpeg",
+      filename: "studio_editorial_banner.jpg",
+      sizeBytes: 412e3,
+      uploadedAt: now
+    },
+    {
+      id: "demo_face_right",
+      category: "right_profile",
+      label: "Right Profile & Hero Angle Reference",
+      url: "/api/media/demo/twin_portrait_talking.jpg",
+      mimeType: "image/jpeg",
+      filename: "twin_portrait_talking.jpg",
+      sizeBytes: 318400,
+      uploadedAt: now
+    },
+    {
+      id: "demo_face_smiling",
+      category: "expression_smiling",
+      label: "Warm Comedy / Engaging Smile Expression",
+      url: "/api/media/demo/twin_portrait_front.jpg",
+      mimeType: "image/jpeg",
+      filename: "twin_portrait_front.jpg",
+      sizeBytes: 342800,
+      uploadedAt: now
+    },
+    {
+      id: "demo_face_lighting",
+      category: "lighting_variation",
+      label: "Warm Editorial Studio Lighting Plate",
+      url: "/api/media/demo/studio_editorial_banner.jpg",
+      mimeType: "image/jpeg",
+      filename: "studio_editorial_banner.jpg",
+      sizeBytes: 412e3,
+      uploadedAt: now
+    }
+  ];
+}
+function demoCompleteVoiceSamples(now) {
+  return [
+    {
+      id: "demo_voice_en",
+      label: "Studio Intro \u2014 Warm Editorial",
+      language: "English",
+      emotion: "Conversational",
+      url: "",
+      mimeType: "audio/wav",
+      filename: "demo_en_editorial_sample.wav",
+      sizeBytes: 482e3,
+      durationSec: 14,
+      transcript: "Most creators waste six hours filming a forty-second reel when the real bottleneck is clarity of thought.",
+      verified: true,
+      uploadedAt: now
+    },
+    {
+      id: "demo_voice_hinglish",
+      label: "Hinglish Conversational Cadence",
+      language: "Hinglish",
+      emotion: "Warm",
+      url: "",
+      mimeType: "audio/wav",
+      filename: "demo_hinglish_sample.wav",
+      sizeBytes: 394e3,
+      durationSec: 11,
+      transcript: "Dekho, AI tab kaam aata hai jab woh aapki apni awaaz aur soch ko amplify kare, replace nahi.",
+      verified: true,
+      uploadedAt: now
+    },
+    {
+      id: "demo_voice_hindi",
+      label: "Natural Hindi Storytelling Sample",
+      language: "Hindi",
+      emotion: "Authoritative",
+      url: "",
+      mimeType: "audio/wav",
+      filename: "demo_hindi_editorial_sample.wav",
+      sizeBytes: 428e3,
+      durationSec: 12,
+      transcript: "\u0938\u0940\u0927\u0947 \u092A\u0949\u0907\u0902\u091F \u092A\u0930 \u0906\u0924\u0947 \u0939\u0948\u0902 \u2014 \u0938\u0939\u0940 \u0938\u094D\u0915\u094D\u0930\u093F\u092A\u094D\u091F \u0914\u0930 \u092A\u094D\u0930\u093E\u0915\u0943\u0924\u093F\u0915 \u0939\u093F\u0902\u0926\u0940 \u0906\u0935\u093E\u091C\u093C \u0939\u0940 \u0926\u0930\u094D\u0936\u0915 \u0915\u094B \u0905\u0902\u0924 \u0924\u0915 \u091C\u094B\u0921\u093C\u0915\u0930 \u0930\u0916\u0924\u0940 \u0939\u0948\u0964",
+      verified: true,
+      uploadedAt: now
+    }
+  ];
+}
 function createInitialDemoState(geminiOk, ffmpegOk) {
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const twin = {
-    faceAssets: [
-      {
-        id: "demo_face_front",
-        category: "front",
-        label: "Studio Front Portrait (Neutral)",
-        url: "/api/media/demo/twin_portrait_front.jpg",
-        mimeType: "image/jpeg",
-        filename: "twin_portrait_front.jpg",
-        sizeBytes: 342800,
-        uploadedAt: now
-      },
-      {
-        id: "demo_face_talking",
-        category: "expression_talking",
-        label: "Three-Quarter Talking Expression",
-        url: "/api/media/demo/twin_portrait_talking.jpg",
-        mimeType: "image/jpeg",
-        filename: "twin_portrait_talking.jpg",
-        sizeBytes: 318400,
-        uploadedAt: now
-      },
-      {
-        id: "demo_face_left",
-        category: "left_profile",
-        label: "Studio Banner / Framing Reference",
-        url: "/api/media/demo/studio_editorial_banner.jpg",
-        mimeType: "image/jpeg",
-        filename: "studio_editorial_banner.jpg",
-        sizeBytes: 412e3,
-        uploadedAt: now
-      }
-    ],
-    voiceSamples: [
-      {
-        id: "demo_voice_en",
-        label: "Studio Intro \u2014 Warm Editorial",
-        language: "English",
-        emotion: "Conversational",
-        url: "",
-        mimeType: "audio/wav",
-        filename: "demo_en_editorial_sample.wav",
-        sizeBytes: 482e3,
-        durationSec: 14,
-        transcript: "Most creators waste six hours filming a forty-second reel when the real bottleneck is clarity of thought.",
-        verified: true,
-        uploadedAt: now
-      },
-      {
-        id: "demo_voice_hinglish",
-        label: "Hinglish Conversational Cadence",
-        language: "Hinglish",
-        emotion: "Warm",
-        url: "",
-        mimeType: "audio/wav",
-        filename: "demo_hinglish_sample.wav",
-        sizeBytes: 394e3,
-        durationSec: 11,
-        transcript: "Dekho, AI tab kaam aata hai jab woh aapki apni awaaz aur soch ko amplify kare, replace nahi.",
-        verified: true,
-        uploadedAt: now
-      }
-    ],
+    faceAssets: demoCompleteFaceAssets(now),
+    voiceSamples: demoCompleteVoiceSamples(now),
     personality: {
       creatorName: "Aarav Mehta",
       handle: "@aarav.studio",
@@ -1835,12 +2150,12 @@ function createInitialDemoState(geminiOk, ffmpegOk) {
       requireAiDisclosure: true
     },
     readiness: {
-      overallScore: 84,
-      faceScore: 75,
-      voiceScore: 75,
+      overallScore: 100,
+      faceScore: 100,
+      voiceScore: 100,
       personalityScore: 100,
       consentVerified: true,
-      missingItems: ["Right profile portrait"],
+      missingItems: [],
       externalModelStatus: "local_ready"
     }
   };
@@ -2114,7 +2429,7 @@ function createInitialDemoState(geminiOk, ffmpegOk) {
       monthlyBudgetCapUsd: 25,
       currentMonthSpendUsd: 0.02,
       requireExplicitPaidApproval: true,
-      defaultQualityTier: "balanced",
+      defaultQualityTier: "local_free",
       aiDisclosureDefault: true,
       watermarkText: "AI DIGITAL TWIN \xB7 AUTHORIZED LIKENESS",
       sessionLockEnabled: false,
@@ -2150,6 +2465,7 @@ async function copyDemoImagesIfNeeded() {
 async function ensureInitialized() {
   await Promise.all([
     fs3.mkdir(DATA_ROOT, { recursive: true }),
+    fs3.mkdir(SESSIONS_DIR, { recursive: true }),
     fs3.mkdir(UPLOADS_DIR, { recursive: true }),
     fs3.mkdir(AUDIO_DIR, { recursive: true }),
     fs3.mkdir(VIDEOS_DIR, { recursive: true }),
@@ -2325,9 +2641,47 @@ async function preRenderDemoVideos() {
   } catch {
   }
 }
-async function readWorkspace(mode) {
-  const target = mode === "demo" ? DEMO_DB_PATH : LIVE_DB_PATH;
-  const raw = await fs3.readFile(target, "utf8");
+async function readWorkspace(mode, sessionId) {
+  const target = resolveWorkspacePath(mode, sessionId);
+  let raw;
+  try {
+    raw = await fs3.readFile(target, "utf8");
+  } catch {
+    const geminiOk = isGeminiConfigured();
+    const ffmpegOk = await checkFfmpegAvailable();
+    if (mode === "demo") {
+      try {
+        const seedRaw = await fs3.readFile(DEMO_DB_PATH, "utf8");
+        const seedState = JSON.parse(seedRaw);
+        seedState.integrations = seedState.integrations.map((item) => {
+          if (item.endpointUrl?.startsWith("server://") || item.endpointUrl?.startsWith("local://") || item.endpointUrl?.startsWith("free://") || item.endpointUrl?.startsWith("browser://")) {
+            return item;
+          }
+          return {
+            ...item,
+            apiToken: "",
+            accountId: "",
+            configured: false,
+            status: "unconfigured",
+            lastTestResult: void 0
+          };
+        });
+        await fs3.mkdir(path3.dirname(target), { recursive: true });
+        await fs3.writeFile(target, JSON.stringify(seedState, null, 2));
+        raw = JSON.stringify(seedState);
+      } catch {
+        const freshDemo = createInitialDemoState(geminiOk, ffmpegOk);
+        await fs3.mkdir(path3.dirname(target), { recursive: true });
+        await fs3.writeFile(target, JSON.stringify(freshDemo, null, 2));
+        raw = JSON.stringify(freshDemo);
+      }
+    } else {
+      const freshLive = createInitialLiveState(geminiOk, ffmpegOk);
+      await fs3.mkdir(path3.dirname(target), { recursive: true });
+      await fs3.writeFile(target, JSON.stringify(freshLive, null, 2));
+      raw = JSON.stringify(freshLive);
+    }
+  }
   const parsed = JSON.parse(raw);
   parsed.mode = mode;
   if (!Array.isArray(parsed.onlineIdeas) || mode === "demo" && parsed.onlineIdeas.length === 0) {
@@ -2351,6 +2705,13 @@ async function readWorkspace(mode) {
   if (typeof parsed.twin.personality.naturalPausesEnabled !== "boolean") {
     parsed.twin.personality.naturalPausesEnabled = true;
   }
+  if (mode === "demo" && parsed.twin.faceAssets.length <= 3 && parsed.twin.faceAssets.every((f) => f.id.startsWith("demo_face_"))) {
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    parsed.twin.faceAssets = demoCompleteFaceAssets(now);
+    if (parsed.twin.voiceSamples.length <= 2 && parsed.twin.voiceSamples.every((v) => v.id.startsWith("demo_voice_"))) {
+      parsed.twin.voiceSamples = demoCompleteVoiceSamples(now);
+    }
+  }
   parsed.twin.readiness = computeReadiness(parsed.twin);
   parsed.capabilities = {
     geminiConfigured: isGeminiConfigured(),
@@ -2363,31 +2724,59 @@ async function readWorkspace(mode) {
     }
   }
   const defaults = defaultIntegrations(parsed.capabilities.geminiConfigured, parsed.capabilities.ffmpegAvailable);
+  const autoConnectFreeIds = /* @__PURE__ */ new Set([
+    "free_hindi_neural",
+    "free_canvas_animator",
+    "ffmpeg_local",
+    "gemini_intelligence"
+  ]);
   for (const def of defaults) {
-    if (!parsed.integrations.some((i) => i.id === def.id)) {
+    const existing = parsed.integrations.find((i) => i.id === def.id);
+    if (!existing) {
       parsed.integrations.unshift(def);
+    } else {
+      if (def.id === "gemini_omni_veo" || autoConnectFreeIds.has(def.id)) {
+        existing.configured = def.configured;
+        existing.status = def.status;
+        existing.notes = def.notes;
+        existing.endpointUrl = def.endpointUrl;
+      }
+      if (!existing.nodeKind && def.nodeKind) existing.nodeKind = def.nodeKind;
+      if (!existing.httpMethod && def.httpMethod) existing.httpMethod = def.httpMethod;
+      if (!existing.authType && def.authType) existing.authType = def.authType;
+      if (!existing.authHeaderName && def.authHeaderName) existing.authHeaderName = def.authHeaderName;
+      if (!existing.customHeadersJson && def.customHeadersJson) existing.customHeadersJson = def.customHeadersJson;
+      if (!existing.payloadTemplateJson && def.payloadTemplateJson) existing.payloadTemplateJson = def.payloadTemplateJson;
     }
   }
   const bmDefaults = defaultBenchmarks();
   for (const bm of bmDefaults) {
-    if (!parsed.benchmarks.some((b) => b.providerId === bm.providerId)) {
+    const existingBm = parsed.benchmarks.find((b) => b.providerId === bm.providerId);
+    if (!existingBm) {
       parsed.benchmarks.unshift(bm);
+    } else if (existingBm.providerId === "gemini_lite_tts") {
+      existingBm.tier = "local_free";
+      existingBm.estimatedCostPerMinUsd = 0;
+      existingBm.providerName = bm.providerName;
     }
   }
   return parsed;
 }
-async function writeWorkspace(mode, state) {
-  const target = mode === "demo" ? DEMO_DB_PATH : LIVE_DB_PATH;
+async function writeWorkspace(mode, state, sessionId) {
+  const target = resolveWorkspacePath(mode, sessionId);
   state.mode = mode;
   state.twin.readiness = computeReadiness(state.twin);
+  await fs3.mkdir(path3.dirname(target), { recursive: true });
   await fs3.writeFile(target, JSON.stringify(state, null, 2));
   return state;
 }
-async function resetLiveWorkspace() {
+async function resetLiveWorkspace(sessionId) {
   const geminiOk = isGeminiConfigured();
   const ffmpegOk = await checkFfmpegAvailable();
   const fresh = createInitialLiveState(geminiOk, ffmpegOk);
-  await fs3.writeFile(LIVE_DB_PATH, JSON.stringify(fresh, null, 2));
+  const target = resolveWorkspacePath("live", sessionId);
+  await fs3.mkdir(path3.dirname(target), { recursive: true });
+  await fs3.writeFile(target, JSON.stringify(fresh, null, 2));
   return fresh;
 }
 function appendAuditLog(state, entry) {
@@ -2399,6 +2788,389 @@ function appendAuditLog(state, entry) {
   if (state.auditLogs.length > 200) {
     state.auditLogs = state.auditLogs.slice(0, 200);
   }
+}
+
+// src/lib/promptLibrary.ts
+var VISUAL_PROMPT_LIBRARY = [
+  // ── Comedy & Skit ────────────────────────────────────────────────────────────
+  {
+    id: "comedy_chat_ping",
+    name: "Incoming Manager Ping",
+    category: "Comedy & Skit",
+    productionStyle: "comedy_skit",
+    themeMood: "comedy_office",
+    motionGraphicPreset: "chat_thread_popup",
+    cameraMotion: "punch_zoom",
+    shootingAngle: "close_up_intimate",
+    visualCardType: "reaction_chat",
+    colorAccent: "#E09F5A",
+    clipKeywords: ["office worker laptop coffee reaction", "tired desk worker funny", "corporate laptop typing"],
+    directorPrompt: "Relatable workplace desk reaction with live animated chat notification card and punch-zoom reaction.",
+    sampleCallout: 'BOSS: "QUICK 5-MIN SYNC" \u{1F440}',
+    sampleSubBadge: "9:00 AM CALENDAR TRAP"
+  },
+  {
+    id: "comedy_punchline_freeze",
+    name: "Punchline Comic Burst",
+    category: "Comedy & Skit",
+    productionStyle: "comedy_skit",
+    themeMood: "comedy_office",
+    motionGraphicPreset: "comic_reaction_burst",
+    cameraMotion: "punch_zoom",
+    shootingAngle: "dutch_dynamic",
+    visualCardType: "comic_bubble",
+    colorAccent: "#E09F5A",
+    clipKeywords: ["shocked funny face reaction", "person stressed deadline clock", "laughing reaction gif"],
+    directorPrompt: "Rapid snap punch-zoom with radiating comic burst vector strokes and expressive micro-shake on punchline cues.",
+    sampleCallout: "STILL ON SLIDE #1 \u{1F480}",
+    sampleSubBadge: "47 MINS LATER"
+  },
+  {
+    id: "comedy_chai_reality",
+    name: "Expectation vs. Cold Chai",
+    category: "Comedy & Skit",
+    productionStyle: "comedy_skit",
+    themeMood: "comedy_office",
+    motionGraphicPreset: "myth_reality_divider",
+    cameraMotion: "split_reveal",
+    shootingAngle: "over_shoulder_frame",
+    visualCardType: "comparison_split",
+    colorAccent: "#E09F5A",
+    clipKeywords: ["iced coffee cup desk", "tired worker holding mug", "cafe friends laughing"],
+    directorPrompt: "Animated diagonal split comparison contrasting optimistic calendar invites against reality.",
+    sampleCallout: "GARAM CHAI BECAME ICED TEA \u2615",
+    sampleSubBadge: "REALITY CHECK"
+  },
+  {
+    id: "comedy_group_roast",
+    name: "Squad Reaction Closer",
+    category: "Comedy & Skit",
+    productionStyle: "comedy_skit",
+    themeMood: "comedy_office",
+    motionGraphicPreset: "comic_reaction_burst",
+    cameraMotion: "kinetic_pan",
+    shootingAngle: "low_angle_hero",
+    visualCardType: "comic_bubble",
+    colorAccent: "#E09F5A",
+    clipKeywords: ["friends laughing coffee shop", "happy coworkers smiling portrait", "celebration reaction"],
+    directorPrompt: "Warm energetic reaction pan paired with high-contrast social share bubble for closing CTAs.",
+    sampleCallout: 'TAG YOUR "5-MIN" FRIEND \u{1F602}',
+    sampleSubBadge: "SHARE THE PAIN"
+  },
+  // ── Science & Explainer ──────────────────────────────────────────────────────
+  {
+    id: "sci_orbital_hud",
+    name: "Orbital Microgravity HUD",
+    category: "Science & Explainer",
+    productionStyle: "visual_explainer",
+    themeMood: "cosmic_space",
+    motionGraphicPreset: "orbital_physics_sim",
+    cameraMotion: "orbit_drift",
+    shootingAngle: "wide_establishing",
+    visualCardType: "stat_callout",
+    colorAccent: "#7CC6C4",
+    clipKeywords: ["astronaut floating earth orbit", "international space station earth", "water droplet microgravity"],
+    directorPrompt: "Rotating telemetry orbit rings and gravitational vector HUD sweeping over deep-space documentary footage.",
+    sampleCallout: "GRAVITY LOCK: OFF (0.00 G)",
+    sampleSubBadge: "ORBITAL PHYSICS"
+  },
+  {
+    id: "sci_neural_blueprint",
+    name: "Neural Synapse Blueprint",
+    category: "Science & Explainer",
+    productionStyle: "visual_explainer",
+    themeMood: "science_tech",
+    motionGraphicPreset: "neural_network_pulse",
+    cameraMotion: "kinetic_pan",
+    shootingAngle: "macro_broll_insert",
+    visualCardType: "stat_callout",
+    colorAccent: "#7CC6C4",
+    clipKeywords: ["brain neuron connection glow", "scientist laboratory experiment", "futuristic code microchip"],
+    directorPrompt: "Blueprint grid with pulsing interconnected node graph illustrating cognitive, tech, or biological mechanisms.",
+    sampleCallout: "3X FASTER PATTERN LOCK",
+    sampleSubBadge: "INSIDE THE BRAIN"
+  },
+  {
+    id: "sci_myth_buster_split",
+    name: "Myth vs. Lab Reality",
+    category: "Science & Explainer",
+    productionStyle: "visual_explainer",
+    themeMood: "mind_psychology",
+    motionGraphicPreset: "myth_reality_divider",
+    cameraMotion: "split_reveal",
+    shootingAngle: "over_shoulder_frame",
+    visualCardType: "comparison_split",
+    colorAccent: "#7CC6C4",
+    clipKeywords: ["airport travelers waiting luggage", "mirror reflection psychology experiment", "optical illusion eye"],
+    directorPrompt: "Sharp animated split-screen barrier contrasting popular assumptions against verified experimental outcomes.",
+    sampleCallout: "ASSUMPTION vs LAB EVIDENCE",
+    sampleSubBadge: "PROVEN STUDY"
+  },
+  {
+    id: "sci_nature_pulse",
+    name: "Living Earth Telemetry",
+    category: "Science & Explainer",
+    productionStyle: "visual_explainer",
+    themeMood: "nature_earth",
+    motionGraphicPreset: "orbital_physics_sim",
+    cameraMotion: "cinema_push",
+    shootingAngle: "wide_establishing",
+    visualCardType: "stat_callout",
+    colorAccent: "#A7BA78",
+    clipKeywords: ["ocean wave deep blue sunlight", "aurora borealis night sky", "rainforest canopy mist"],
+    directorPrompt: "Slow atmospheric camera push over natural ecosystems overlaid with crisp environmental telemetry indicators.",
+    sampleCallout: "INVISIBLE ATMOSPHERIC SHIELD",
+    sampleSubBadge: "EARTH DESIGN"
+  },
+  // ── Finance & Business ───────────────────────────────────────────────────────
+  {
+    id: "fin_compounding_curve",
+    name: "Compounding Growth Curve",
+    category: "Finance & Business",
+    productionStyle: "visual_explainer",
+    themeMood: "finance_business",
+    motionGraphicPreset: "compounding_curve_chart",
+    cameraMotion: "kinetic_pan",
+    shootingAngle: "macro_broll_insert",
+    visualCardType: "stat_callout",
+    colorAccent: "#C8A96B",
+    clipKeywords: ["stock chart growth screen", "entrepreneur laptop cafe working", "financial skyline sunset"],
+    directorPrompt: "Animated exponential trajectory line drawing live across dark emerald financial textures with milestone markers.",
+    sampleCallout: "TIME BEATS TIMING EVERY TIME",
+    sampleSubBadge: "10-YEAR CURVE"
+  },
+  {
+    id: "fin_salary_leak",
+    name: "Silent Cashflow Leak Audit",
+    category: "Finance & Business",
+    productionStyle: "visual_explainer",
+    themeMood: "finance_business",
+    motionGraphicPreset: "myth_reality_divider",
+    cameraMotion: "split_reveal",
+    shootingAngle: "over_shoulder_frame",
+    visualCardType: "comparison_split",
+    colorAccent: "#C8A96B",
+    clipKeywords: ["person checking wallet smartphone", "coffee bills calculator desk", "coins jar savings"],
+    directorPrompt: "Side-by-side breakdown contrasting impulsive recurring leaks against automated compounding habits.",
+    sampleCallout: "TINY HABITS vs LONG-TERM WEALTH",
+    sampleSubBadge: "CASHFLOW AUDIT"
+  },
+  {
+    id: "fin_founder_briefing",
+    name: "Executive Strategy Card",
+    category: "Finance & Business",
+    productionStyle: "creator_reel",
+    themeMood: "finance_business",
+    motionGraphicPreset: "kinetic_waveform_banner",
+    cameraMotion: "cinema_push",
+    shootingAngle: "low_angle_hero",
+    visualCardType: "stat_callout",
+    colorAccent: "#C8A96B",
+    clipKeywords: ["startup team whiteboard strategy", "founder talking office studio", "modern bridge city horizon"],
+    directorPrompt: "Composed editorial push-in with clean gold rule bar for business takeaways and founder rules.",
+    sampleCallout: "BUILD SYSTEMS, NOT STRESS",
+    sampleSubBadge: "CREATOR PLAYBOOK"
+  },
+  {
+    id: "fin_habit_meter",
+    name: "30-Day Habit Meter",
+    category: "Finance & Business",
+    productionStyle: "visual_explainer",
+    themeMood: "mind_psychology",
+    motionGraphicPreset: "compounding_curve_chart",
+    cameraMotion: "kinetic_pan",
+    shootingAngle: "macro_broll_insert",
+    visualCardType: "stat_callout",
+    colorAccent: "#C99E76",
+    clipKeywords: ["journal notebook coffee morning desk", "focused person working laptop", "clock gears mechanism"],
+    directorPrompt: "Progressive milestone curve visualizing small daily behavior gains compounding over 30 days.",
+    sampleCallout: "1% DAILY GAIN = 37X YEARLY",
+    sampleSubBadge: "HABIT MATH"
+  },
+  // ── Story & Cinema ───────────────────────────────────────────────────────────
+  {
+    id: "story_archival_plate",
+    name: "Archival Horizon Letterbox",
+    category: "Story & Cinema",
+    productionStyle: "story_cinema",
+    themeMood: "history_world",
+    motionGraphicPreset: "cinema_spotlight_sweep",
+    cameraMotion: "cinema_push",
+    shootingAngle: "wide_establishing",
+    visualCardType: "kinetic_quote",
+    colorAccent: "#CFA668",
+    clipKeywords: ["ancient stone ruins golden sunset", "vintage map compass parchment", "historic palace architecture"],
+    directorPrompt: "16px cinema letterbox mattes with warm golden spotlight sweep and slow push-in on heritage landscapes.",
+    sampleCallout: "BUILT CENTURIES BEFORE US",
+    sampleSubBadge: "CHAPTER 01"
+  },
+  {
+    id: "story_moody_quote",
+    name: "Atmospheric Quote Ribbon",
+    category: "Story & Cinema",
+    productionStyle: "story_cinema",
+    themeMood: "mind_psychology",
+    motionGraphicPreset: "cinema_spotlight_sweep",
+    cameraMotion: "orbit_drift",
+    shootingAngle: "close_up_intimate",
+    visualCardType: "kinetic_quote",
+    colorAccent: "#D8B36A",
+    clipKeywords: ["person window rain reflection moody", "walking quiet street morning sun", "candlelight library archive"],
+    directorPrompt: "Drifting chiaroscuro illumination sweep with understated serif/monospace quote ribbon for dramatic turns.",
+    sampleCallout: "ONE DECISION CHANGED EVERYTHING",
+    sampleSubBadge: "TURNING POINT"
+  },
+  {
+    id: "story_human_journey",
+    name: "Golden Hour Portrait Match",
+    category: "Story & Cinema",
+    productionStyle: "story_cinema",
+    themeMood: "studio_editorial",
+    motionGraphicPreset: "cinema_spotlight_sweep",
+    cameraMotion: "cinema_push",
+    shootingAngle: "low_angle_hero",
+    visualCardType: "kinetic_quote",
+    colorAccent: "#B69A65",
+    clipKeywords: ["smiling person warm sunset light", "traveler mountain overlook sunrise", "artist studio portrait"],
+    directorPrompt: "Warm color-harmonized portrait backdrop keeping tonal lighting consistent with the active host.",
+    sampleCallout: "STILL RELEVANT TODAY",
+    sampleSubBadge: "EPILOGUE"
+  },
+  {
+    id: "story_night_observatory",
+    name: "Midnight Wonder Drift",
+    category: "Story & Cinema",
+    productionStyle: "story_cinema",
+    themeMood: "cosmic_space",
+    motionGraphicPreset: "orbital_physics_sim",
+    cameraMotion: "orbit_drift",
+    shootingAngle: "wide_establishing",
+    visualCardType: "kinetic_quote",
+    colorAccent: "#D8B36A",
+    clipKeywords: ["milky way night sky observatory", "stargazing silhouette person", "carina nebula telescope"],
+    directorPrompt: "Slow celestial drift combining subtle orbital geometry with contemplative narrative typography.",
+    sampleCallout: "LOOK UP FOR 30 SECONDS \u2728",
+    sampleSubBadge: "PERSPECTIVE SHIFT"
+  },
+  // ── Creator Hooks ────────────────────────────────────────────────────────────
+  {
+    id: "hook_3sec_attention",
+    name: "3-Second Curiosity Opener",
+    category: "Creator Hooks",
+    productionStyle: "creator_reel",
+    themeMood: "studio_editorial",
+    motionGraphicPreset: "kinetic_waveform_banner",
+    cameraMotion: "punch_zoom",
+    shootingAngle: "close_up_intimate",
+    visualCardType: "reaction_chat",
+    colorAccent: "#B69A65",
+    clipKeywords: ["creator speaking microphone studio", "curious person looking camera", "smartphone filming desk"],
+    directorPrompt: "Crisp first-3-second hook punch zoom with oscillating audio-reactive waveform stripe.",
+    sampleCallout: "WAIT TILL YOU HEAR THIS \u{1F440}",
+    sampleSubBadge: "01 OPENING HOOK"
+  },
+  {
+    id: "hook_studio_behind_scenes",
+    name: "Studio Desk B-Roll Cut",
+    category: "Creator Hooks",
+    productionStyle: "creator_reel",
+    themeMood: "studio_editorial",
+    motionGraphicPreset: "neural_network_pulse",
+    cameraMotion: "kinetic_pan",
+    shootingAngle: "over_shoulder_frame",
+    visualCardType: "stat_callout",
+    colorAccent: "#B69A65",
+    clipKeywords: ["podcast microphone neon warm desk", "video editing monitor timeline", "designer notebook sketching"],
+    directorPrompt: "Smooth sideways desk pan layered with subtle studio grid lines and clear bullet-point callout.",
+    sampleCallout: "WHY 90% MISS THIS STEP",
+    sampleSubBadge: "KEY INSIGHT"
+  },
+  {
+    id: "hook_dm_question",
+    name: "Viewer Question DM Card",
+    category: "Creator Hooks",
+    productionStyle: "creator_reel",
+    themeMood: "comedy_office",
+    motionGraphicPreset: "chat_thread_popup",
+    cameraMotion: "split_reveal",
+    shootingAngle: "dutch_dynamic",
+    visualCardType: "reaction_chat",
+    colorAccent: "#E09F5A",
+    clipKeywords: ["person holding phone smiling", "friends talking coffee cafe", "typing smartphone message"],
+    directorPrompt: "Pop-in viewer question notification bubble framing conversational answers cleanly.",
+    sampleCallout: "YOU ASKED: HOW DOES THIS WORK?",
+    sampleSubBadge: "VIEWER Q&A"
+  },
+  {
+    id: "hook_save_share_cta",
+    name: "Kinetic Save & Share Closer",
+    category: "Creator Hooks",
+    productionStyle: "creator_reel",
+    themeMood: "studio_editorial",
+    motionGraphicPreset: "kinetic_waveform_banner",
+    cameraMotion: "cinema_push",
+    shootingAngle: "eye_level_studio",
+    visualCardType: "kinetic_quote",
+    colorAccent: "#B69A65",
+    clipKeywords: ["smiling creator portrait warm light", "thumbs up friendly studio", "notebook checklist coffee"],
+    directorPrompt: "Clean closing push-in featuring high-contrast bookmark and follow reminder card.",
+    sampleCallout: "SAVE THIS FOR PART 2 \u26A1",
+    sampleSubBadge: "FOLLOW & SHARE"
+  }
+];
+function getPromptTemplateById(id) {
+  if (!id) return void 0;
+  return VISUAL_PROMPT_LIBRARY.find((t) => t.id === id);
+}
+function selectFallbackTemplatesForScript(mood, prodStyle) {
+  if (prodStyle === "comedy_skit" || mood === "comedy_office") {
+    return [
+      getPromptTemplateById("comedy_chat_ping"),
+      getPromptTemplateById("comedy_punchline_freeze"),
+      getPromptTemplateById("comedy_chai_reality"),
+      getPromptTemplateById("comedy_punchline_freeze"),
+      getPromptTemplateById("hook_studio_behind_scenes"),
+      getPromptTemplateById("comedy_group_roast")
+    ];
+  }
+  if (mood === "cosmic_space" || mood === "science_tech") {
+    return [
+      getPromptTemplateById("hook_3sec_attention"),
+      getPromptTemplateById(mood === "cosmic_space" ? "sci_orbital_hud" : "sci_neural_blueprint"),
+      getPromptTemplateById("sci_myth_buster_split"),
+      getPromptTemplateById("sci_neural_blueprint"),
+      getPromptTemplateById(mood === "cosmic_space" ? "story_night_observatory" : "sci_nature_pulse"),
+      getPromptTemplateById("hook_save_share_cta")
+    ];
+  }
+  if (mood === "finance_business") {
+    return [
+      getPromptTemplateById("fin_salary_leak"),
+      getPromptTemplateById("fin_compounding_curve"),
+      getPromptTemplateById("fin_habit_meter"),
+      getPromptTemplateById("fin_founder_briefing"),
+      getPromptTemplateById("fin_compounding_curve"),
+      getPromptTemplateById("hook_save_share_cta")
+    ];
+  }
+  if (prodStyle === "story_cinema" || mood === "history_world") {
+    return [
+      getPromptTemplateById("story_archival_plate"),
+      getPromptTemplateById("story_moody_quote"),
+      getPromptTemplateById("story_archival_plate"),
+      getPromptTemplateById("story_night_observatory"),
+      getPromptTemplateById("story_moody_quote"),
+      getPromptTemplateById("story_human_journey")
+    ];
+  }
+  return [
+    getPromptTemplateById("hook_3sec_attention"),
+    getPromptTemplateById("hook_dm_question"),
+    getPromptTemplateById("sci_myth_buster_split"),
+    getPromptTemplateById("hook_studio_behind_scenes"),
+    getPromptTemplateById("fin_habit_meter"),
+    getPromptTemplateById("hook_save_share_cta")
+  ];
 }
 
 // server/visualDirector.ts
@@ -2436,9 +3208,10 @@ var FEMALE_VOICE_HINTS = [
   "leda",
   "zephyr"
 ];
-function getGeminiClient() {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key || !key.trim()) return null;
+function getGeminiClient(overrideApiKey) {
+  const cleaned = typeof overrideApiKey === "string" ? overrideApiKey.trim() : "";
+  const key = cleaned || process.env.GEMINI_API_KEY;
+  if (!key || !key.trim() || /^MY_/i.test(key.trim())) return null;
   return new GoogleGenAI2({
     apiKey: key.trim(),
     httpOptions: {
@@ -2448,6 +3221,22 @@ function getGeminiClient() {
     }
   });
 }
+function withTimeout(promise, ms, label = "Timeout") {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(label)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+var RECENT_PLANS_CACHE = /* @__PURE__ */ new Map();
 function splitScriptInto6Cues(title, scriptText) {
   const full = (scriptText || title || "Creative story insight").replace(/\s+/g, " ").trim();
   const words = full.split(" ").filter(Boolean);
@@ -2460,9 +3249,36 @@ function splitScriptInto6Cues(title, scriptText) {
     return slice.length > 0 ? slice.join(" ") : words.slice(-perBeat).join(" ");
   });
 }
-function inferMoodFromText(text, backgroundStyle) {
+function resolveProductionStyle(params) {
+  if (params.productionStyle === "comedy_skit" || params.productionStyle === "visual_explainer" || params.productionStyle === "story_cinema" || params.productionStyle === "creator_reel") {
+    return params.productionStyle;
+  }
+  const text = `${params.title || ""} ${params.scriptText || ""}`.toLowerCase();
+  const hasComedySignals = params.genre === "Comedy" || params.writingStyle === "Observational Comedy" || params.writingStyle === "Relatable Skit / Dialogue" || /\b(comedy|funny|laugh|skit|meme|joke|roast|boss|manager|sync|meeting|monday|coffee|traffic|relatable|friend|prank)\b|हंसी|कॉमेडी|बॉस|ऑफिस|मज़ाक|कहानी नहीं|दोस्त/.test(
+    text
+  );
+  if (params.format === "Original Reaction" || params.backgroundStyle === "Warm Comedy Stage" || hasComedySignals) {
+    return "comedy_skit";
+  }
+  const hasExplainerSignals = params.genre === "Science" || params.genre === "Knowledge" || params.genre === "Myth Busting" || params.genre === "Psychology" || params.genre === "Tech & AI" || params.genre === "Business & Finance" || params.writingStyle === "Mind-Blowing Science" || params.writingStyle === "Deep Knowledge Explainer" || params.writingStyle === "Rapid Myth-Buster" || /\b(space|science|physics|brain|neuron|quantum|psychology|trick|myth|reality|secret|finance|money|invest|study|research|how|why)\b|विज्ञान|दिमाग|पैसा|कैसे|रिसर्च|सच/.test(
+    text
+  );
+  if (params.format === "Educational" || params.backgroundStyle === "Cosmic & Science Lab" || hasExplainerSignals) {
+    return "visual_explainer";
+  }
+  if (params.format === "Storytelling" || params.genre === "Storytelling" || params.genre === "History & Facts" || params.writingStyle === "Cinematic Storytelling" || /\b(history|ancient|empire|story|journey|night|memory)\b|इतिहास|कहानी|सफर/.test(text)) {
+    return "story_cinema";
+  }
+  return "creator_reel";
+}
+function inferMoodFromText(text, backgroundStyle, genre) {
   if (backgroundStyle === "Cosmic & Science Lab") return "cosmic_space";
   if (backgroundStyle === "Warm Comedy Stage") return "comedy_office";
+  if (genre === "Comedy") return "comedy_office";
+  if (genre === "Business & Finance") return "finance_business";
+  if (genre === "History & Facts") return "history_world";
+  if (genre === "Psychology") return "mind_psychology";
+  if (genre === "Science" || genre === "Tech & AI") return "science_tech";
   const t = text.toLowerCase();
   if (/\b(space|cosmos|planet|star|astronaut|galaxy|moon|gravity|nasa)\b|अंतरिक्ष|तारे|चांद|गुरुत्वाकर्षण/.test(t)) {
     return "cosmic_space";
@@ -2470,7 +3286,7 @@ function inferMoodFromText(text, backgroundStyle) {
   if (/\b(science|lab|brain|neuron|atom|quantum|physics|chemistry|biology|dna|robot|ai|tech|algorithm)\b|विज्ञान|दिमाग|तकनीक/.test(t)) {
     return "science_tech";
   }
-  if (/\b(comedy|funny|laugh|office|manager|boss|sync|meeting|monday|coffee|meme|joke)\b|हंसी|कॉमेडी|बॉस|ऑफिस/.test(t)) {
+  if (/\b(comedy|funny|laugh|skit|meme|joke|office|manager|boss|sync|meeting|monday|coffee|traffic|relatable)\b|हंसी|कॉमेडी|बॉस|ऑफिस|मज़ाक/.test(t)) {
     return "comedy_office";
   }
   if (/\b(money|finance|stock|market|wealth|invest|startup|business|economy|rupee)\b|पैसा|निवेश|बिज़नेस/.test(t)) {
@@ -2487,126 +3303,113 @@ function inferMoodFromText(text, backgroundStyle) {
   }
   return "studio_editorial";
 }
-function fallbackQueriesForMood(mood, title) {
-  const cleanTitle = title.replace(/[^\w\s-]/g, " ").trim();
-  switch (mood) {
-    case "cosmic_space":
-      return [
-        { query: "Earth seen from Apollo spacecraft", headline: "01 ZERO GRAVITY HOOK" },
-        { query: "International Space Station astronaut", headline: "02 LIFE IN ORBIT" },
-        { query: "Water droplet microgravity surface tension", headline: "03 SURFACE TENSION PHYSICS" },
-        { query: "Carina Nebula Hubble telescope", headline: "04 DEEP SPACE PERSPECTIVE" },
-        { query: "Astronaut helmet visor spacewalk", headline: "05 FLOATING IN SILENCE" },
-        { query: "Milky Way night sky observatory", headline: "06 COSMIC TAKEAWAY" }
-      ];
-    case "science_tech":
-      return [
-        { query: "Multipolar neuron brain fluorescence", headline: "01 THE HIDDEN SIGNAL" },
-        { query: "Physics laboratory optical experiment", headline: "02 HOW IT ACTUALLY WORKS" },
-        { query: "Microchip silicon wafer macro", headline: "03 INSIDE THE MECHANISM" },
-        { query: "Supercomputer server room technology", headline: "04 REAL-WORLD IMPACT" },
-        { query: "Scientist microscope research laboratory", headline: "05 PROVEN EVIDENCE" },
-        { query: "Solar eclipse science phenomenon", headline: "06 NEXT DISCOVERY" }
-      ];
-    case "comedy_office":
-      return [
-        { query: "Modern office meeting conference table", headline: "01 QUICK 5-MIN SYNC" },
-        { query: "Laptop coffee desk workspace", headline: "02 CALENDAR HIJACK" },
-        { query: "City commuter traffic rush hour", headline: "03 REALITY CHECK" },
-        { query: "Espresso coffee cup cafe table", headline: "04 LUNCH HOUR LOST" },
-        { query: "Corporate skyscraper glass building", headline: "05 CORPORATE SURVIVAL" },
-        { query: "Sunset city skyline evening", headline: "06 SIGN OFF ON TIME" }
-      ];
-    case "finance_business":
-      return [
-        { query: "Stock exchange trading floor chart", headline: "01 FOLLOW THE MONEY" },
-        { query: "City financial district skyscrapers", headline: "02 MARKET REALITY" },
-        { query: "Gold bullion bank reserve", headline: "03 COMPOUNDING VALUE" },
-        { query: "Startup team whiteboard strategy", headline: "04 SMART EXECUTION" },
-        { query: "Currency banknotes economics concept", headline: "05 RISK VS REWARD" },
-        { query: "Modern architecture bridge horizon", headline: "06 LONG-TERM PLAY" }
-      ];
-    case "mind_psychology":
-      return [
-        { query: "Airport baggage claim terminal", headline: "01 THE HIDDEN TRICK" },
-        { query: "Human eye iris macro photography", headline: "02 PERCEPTION SHIFT" },
-        { query: "Mirror reflection architecture glass", headline: "03 ATTENTION HACK" },
-        { query: "Library books reading calm light", headline: "04 THE REAL EXPERIMENT" },
-        { query: "Clockwork gears time mechanism", headline: "05 TIME PERCEPTION" },
-        { query: "Walking path morning sunlight", headline: "06 EVERYDAY TAKEAWAY" }
-      ];
-    case "history_world":
-      return [
-        { query: "Ancient stone temple architecture", headline: "01 UNTOLD ORIGIN" },
-        { query: "Antique world map compass", headline: "02 ACROSS CENTURIES" },
-        { query: "Taj Mahal sunrise architecture", headline: "03 LIVING HERITAGE" },
-        { query: "Ancient manuscript library archive", headline: "04 ARCHIVAL PROOF" },
-        { query: "Roman colosseum panoramic history", headline: "05 TIMELESS LESSON" },
-        { query: "Golden hour desert horizon", headline: "06 STILL RELEVANT TODAY" }
-      ];
-    case "nature_earth":
-      return [
-        { query: "Deep ocean wave blue water", headline: "01 PLANET WONDER" },
-        { query: "Amazon rainforest aerial canopy", headline: "02 LIVING ECOSYSTEM" },
-        { query: "Snowy mountain peak alpenglow", headline: "03 SCALE OF NATURE" },
-        { query: "Coral reef underwater sunlight", headline: "04 HIDDEN BALANCE" },
-        { query: "Aurora borealis night sky", headline: "05 NATURAL MAGIC" },
-        { query: "Earth horizon sunrise atmosphere", headline: "06 PROTECT OUR WORLD" }
-      ];
-    default:
-      return [
-        { query: cleanTitle.split(" ").slice(0, 3).join(" ") || "Cinema camera studio lens", headline: "01 OPENING HOOK" },
-        { query: "Podcast microphone recording studio", headline: "02 THE REAL INSIGHT" },
-        { query: "Creative designer desk notebook", headline: "03 BREAKING IT DOWN" },
-        { query: "Modern city architecture light", headline: "04 REAL EXAMPLE" },
-        { query: "Film editing monitor timeline", headline: "05 WHY IT MATTERS" },
-        { query: "Warm sunlit studio portrait backdrop", headline: "06 FINAL TAKEAWAY" }
-      ];
+async function encodeImageFileForGemini(diskPath) {
+  if (!diskPath) return null;
+  try {
+    const st = await fs4.stat(diskPath);
+    if (!st.isFile() || st.size === 0 || st.size > 4e6) return null;
+    const ext = path4.extname(diskPath).toLowerCase();
+    const mimeType = ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg";
+    const buf = await fs4.readFile(diskPath);
+    return { mimeType, data: buf.toString("base64") };
+  } catch {
+    return null;
   }
 }
-async function generateStoryboardViaGemini(title, cues, backgroundStyle) {
-  const ai = getGeminiClient();
+async function analyzeScriptAndSelectPromptLibraryViaGeminiVision(params) {
+  const ai = getGeminiClient(params.geminiApiKey);
   if (!ai) return null;
   try {
-    const prompt = `You are a Visual Film Director creating 6 chronological visual B-roll scenes matching each beat of a voiceover script.
-Video Title: "${title}"
-Requested Background Preference: "${backgroundStyle || "Auto-Match Script Theme"}"
+    const libraryIndexText = VISUAL_PROMPT_LIBRARY.map(
+      (t) => `- id="${t.id}" | name="${t.name}" | category="${t.category}" | motion="${t.motionGraphicPreset}" | camera="${t.cameraMotion}" | angle="${t.shootingAngle}" | style="${t.productionStyle}" | desc="${t.directorPrompt}"`
+    ).join("\n");
+    const overrideNotes = Object.entries(params.beatTemplateOverrides || {}).filter(([, tplId]) => Boolean(getPromptTemplateById(tplId))).map(([idx, tplId]) => `Beat ${Number(idx) + 1} MUST use promptTemplateId="${tplId}"`).join("; ");
+    const promptText = `You are a Multimodal Film & Motion-Graphic Vision Director.
+Inspect BOTH the attached presenter portrait (if present) AND the full script context/metadata below, then select the best matching visual asset template from our Structured Prompt-Library for each of the 6 chronological beats.
 
-For each of the 6 spoken script beats below, generate:
-1. headline: concise 2-5 word visual caption/card header matching that beat (in English or crisp Hinglish)
-2. searchQuery: 2-4 concrete English noun keywords that match real-world Wikipedia / Wikimedia photography (e.g., "astronaut space earth", "office laptop coffee", "human brain neuron", "airport baggage claim", "coral reef underwater"). Avoid abstract adjectives!
-3. themeMood: one of cosmic_space, science_tech, comedy_office, finance_business, history_world, mind_psychology, nature_earth, studio_editorial.
+SCRIPT METADATA:
+- Title: "${params.title}"
+- Language: "${params.language || "Hinglish"}"
+- Genre: "${params.genre || "Auto"}"
+- Writing Style: "${params.writingStyle || "Auto"}"
+- Video Format: "${params.format || "Talking-Head"}"
+- Intended Emotion: "${params.emotion || "Conversational"}"
+- Production Style: "${params.prodStyle}"
+- Background Engine: "${params.backgroundStyle || "Auto-Match Script Theme"}"
+- Active Presenter: "${params.presenterLabel}"
+${overrideNotes ? `- Creator Manual Overrides (Respect Strictly): ${overrideNotes}
+` : ""}
+STRUCTURED PROMPT-LIBRARY CATALOG (Pick exact "id" values from here):
+${libraryIndexText}
 
-Beats:
-${cues.map((c, i) => `Beat ${i + 1}: "${c}"`).join("\n")}`;
-    const resp = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
-      contents: prompt,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel2.LOW },
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type2.ARRAY,
-          items: {
-            type: Type2.OBJECT,
-            properties: {
-              headline: { type: Type2.STRING },
-              searchQuery: { type: Type2.STRING },
-              themeMood: { type: Type2.STRING }
-            },
-            required: ["headline", "searchQuery", "themeMood"]
+For each of the 6 spoken beats below, output:
+1. promptTemplateId: Exact "id" from the Prompt-Library matching the beat's action, tone, and the presenter portrait's lighting/vibe.
+2. headline: Crisp 2-4 word scene title (English or punchy Hinglish).
+3. searchQuery: 3-4 concrete English nouns describing a moving clip or relatable human action matching the selected prompt template (avoid plain empty buildings).
+4. calloutText: Bold 2-6 word motion-graphic pop-up text illustrating that exact spoken line.
+5. subBadge: Tiny 2-3 word label above the callout card.
+6. isPunchline: boolean true if that beat is a comedic punchline, reveal, or emotional turn.
+7. visionRationale: Short 6-12 word note explaining why this prompt-library asset fits the script metadata and presenter appearance.
+
+SPOKEN BEATS:
+${params.cues.map((c, i) => `Beat ${i + 1}: "${c}"`).join("\n")}`;
+    const parts = [];
+    const portraitPart = await encodeImageFileForGemini(params.presenterImagePath);
+    if (portraitPart) {
+      parts.push({ inlineData: portraitPart });
+    }
+    parts.push({ text: promptText });
+    const resp = await withTimeout(
+      ai.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: { parts },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel2.LOW },
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type2.ARRAY,
+            items: {
+              type: Type2.OBJECT,
+              properties: {
+                promptTemplateId: { type: Type2.STRING },
+                headline: { type: Type2.STRING },
+                searchQuery: { type: Type2.STRING },
+                calloutText: { type: Type2.STRING },
+                subBadge: { type: Type2.STRING },
+                isPunchline: { type: Type2.BOOLEAN },
+                visionRationale: { type: Type2.STRING }
+              },
+              required: [
+                "promptTemplateId",
+                "headline",
+                "searchQuery",
+                "calloutText",
+                "subBadge",
+                "isPunchline",
+                "visionRationale"
+              ]
+            }
           }
         }
-      }
-    });
+      }),
+      9500,
+      "Gemini Vision Stage 1 timeout"
+    );
     const parsed = JSON.parse((resp.text ?? "[]").trim());
     if (Array.isArray(parsed) && parsed.length >= 6) {
-      return parsed.slice(0, 6).map((item) => {
-        const mood = Object.keys(MOOD_PALETTES).includes(item.themeMood) ? item.themeMood : inferMoodFromText(`${title} ${cues.join(" ")}`, backgroundStyle);
+      return parsed.slice(0, 6).map((item, idx) => {
+        const overrideId = params.beatTemplateOverrides?.[idx];
+        const validTpl = getPromptTemplateById(overrideId) || getPromptTemplateById(item.promptTemplateId) || VISUAL_PROMPT_LIBRARY[idx % VISUAL_PROMPT_LIBRARY.length];
         return {
-          headline: String(item.headline || "SCENE INSIGHT").slice(0, 42),
-          searchQuery: String(item.searchQuery || title).slice(0, 80),
-          themeMood: mood
+          promptTemplateId: validTpl.id,
+          headline: String(item.headline || validTpl.name).slice(0, 42),
+          searchQuery: String(item.searchQuery || validTpl.clipKeywords[0]).slice(0, 80),
+          calloutText: String(item.calloutText || validTpl.sampleCallout).slice(0, 46),
+          subBadge: String(item.subBadge || validTpl.sampleSubBadge).slice(0, 26),
+          isPunchline: Boolean(item.isPunchline),
+          visionRationale: String(
+            item.visionRationale || `Matched ${validTpl.name} to ${params.prodStyle} & presenter tone`
+          ).slice(0, 96)
         };
       });
     }
@@ -2614,85 +3417,223 @@ ${cues.map((c, i) => `Beat ${i + 1}: "${c}"`).join("\n")}`;
   }
   return null;
 }
-async function fetchTopicPhotoCandidates(query) {
-  const results = [];
-  const headers = { "User-Agent": "TwinForgeStudio/1.0 (visual-director)" };
+async function fetchOpenverseCandidates(query) {
+  const out = [];
+  try {
+    const ovUrl = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(
+      query
+    )}&page_size=6&mature=false`;
+    const r = await fetch(ovUrl, {
+      headers: { "User-Agent": "TwinForgeStudio/1.0 (visual-director)" },
+      signal: AbortSignal.timeout(3e3)
+    });
+    if (r.ok) {
+      const data = await r.json();
+      const items = Array.isArray(data?.results) ? data.results : [];
+      for (const item of items) {
+        if (item.width && item.width < 420 || item.height && item.height < 280) continue;
+        if (typeof item.url === "string" && /\.gif(\?|$)/i.test(item.url)) {
+          out.push({ url: item.url, isAnimatedGif: true });
+        } else if (typeof item.url === "string" && /\.(jpe?g|png)(\?|$)/i.test(item.url)) {
+          out.push({ url: item.url, isAnimatedGif: false });
+        } else if (typeof item.thumbnail === "string" && item.thumbnail.startsWith("http")) {
+          out.push({ url: item.thumbnail, isAnimatedGif: false });
+        }
+      }
+    }
+  } catch {
+  }
+  return out;
+}
+async function fetchWikimediaCommonsCandidates(query) {
+  const out = [];
+  try {
+    const commonsUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
+      `${query} filetype:bitmap`
+    )}&gsrlimit=6&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=1000&format=json`;
+    const r = await fetch(commonsUrl, {
+      headers: { "User-Agent": "TwinForgeStudio/1.0 (visual-director)" },
+      signal: AbortSignal.timeout(3e3)
+    });
+    if (r.ok) {
+      const data = await r.json();
+      const pages = Object.values(data?.query?.pages || {});
+      for (const p of pages) {
+        const info = p?.imageinfo?.[0];
+        if (!info) continue;
+        if (info.mime === "image/gif" && info.url && (info.size || 0) < 45e5) {
+          out.push({ url: info.url, isAnimatedGif: true });
+        } else if ((info.mime === "image/jpeg" || info.mime === "image/png") && (info.width || 0) >= 480) {
+          const src = info.thumburl || info.url;
+          if (src) out.push({ url: src, isAnimatedGif: false });
+        }
+      }
+    }
+  } catch {
+  }
+  return out;
+}
+async function fetchWikipediaCandidates(query) {
+  const out = [];
   try {
     const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
       query
-    )}&gsrlimit=4&prop=pageimages&piprop=thumbnail|original&pithumbsize=1200&format=json&origin=*`;
-    const r = await fetch(wikiUrl, { headers, signal: AbortSignal.timeout(4500) });
+    )}&gsrlimit=4&prop=pageimages&piprop=thumbnail|original&pithumbsize=1000&format=json&origin=*`;
+    const r = await fetch(wikiUrl, {
+      headers: { "User-Agent": "TwinForgeStudio/1.0 (visual-director)" },
+      signal: AbortSignal.timeout(3e3)
+    });
     if (r.ok) {
       const data = await r.json();
       const pages = Object.values(data?.query?.pages || {});
       for (const p of pages) {
         const src = p?.thumbnail?.source || p?.original?.source;
-        if (src && /\.(jpe?g|png)(\?|$)/i.test(src)) {
-          results.push(src);
+        if (src && /\.(jpe?g|png|gif)(\?|$)/i.test(src)) {
+          out.push({ url: src, isAnimatedGif: /\.gif(\?|$)/i.test(src) });
         }
       }
     }
   } catch {
   }
-  if (results.length < 2) {
-    try {
-      const commonsUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
-        `${query} filetype:bitmap`
-      )}&gsrlimit=5&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=1200&format=json`;
-      const r = await fetch(commonsUrl, { headers, signal: AbortSignal.timeout(4500) });
-      if (r.ok) {
-        const data = await r.json();
-        const pages = Object.values(data?.query?.pages || {});
-        for (const p of pages) {
-          const info = p?.imageinfo?.[0];
-          if (info && (info.mime === "image/jpeg" || info.mime === "image/png") && (info.width || 0) >= 500) {
-            const src = info.thumburl || info.url;
-            if (src) results.push(src);
-          }
-        }
-      }
-    } catch {
-    }
-  }
-  return Array.from(new Set(results));
+  return out;
 }
-async function cacheImageLocally(remoteUrl, cacheKey) {
-  await fs4.mkdir(SCENE_CACHE_DIR, { recursive: true });
-  const hash = crypto2.createHash("sha1").update(cacheKey).digest("hex").slice(0, 16);
-  const ext = /\.png(\?|$)/i.test(remoteUrl) ? ".png" : ".jpg";
-  const filename = `scene_${hash}${ext}`;
-  const destPath = path4.join(SCENE_CACHE_DIR, filename);
+async function fetchTopicMediaCandidates(query, mood) {
+  const preferLifestyleFirst = mood === "comedy_office" || mood === "mind_psychology" || mood === "finance_business" || mood === "studio_editorial";
+  const [openverse, commons, wiki] = await Promise.all([
+    fetchOpenverseCandidates(query),
+    fetchWikimediaCommonsCandidates(query),
+    fetchWikipediaCandidates(query)
+  ]);
+  const results = preferLifestyleFirst ? [...openverse, ...commons, ...wiki] : [...commons, ...wiki, ...openverse];
+  const seen = /* @__PURE__ */ new Set();
+  return results.filter((c) => {
+    if (seen.has(c.url)) return false;
+    seen.add(c.url);
+    return true;
+  });
+}
+async function downloadCandidateBuffer(cand) {
   try {
-    const st = await fs4.stat(destPath);
-    if (st.size > 8e3) {
-      return { localPath: destPath, publicUrl: `/api/media/scenes/${filename}` };
-    }
-  } catch {
-  }
-  try {
-    const resp = await fetch(remoteUrl, {
+    const resp = await fetch(cand.url, {
       headers: { "User-Agent": "TwinForgeStudio/1.0" },
-      signal: AbortSignal.timeout(6e3)
+      signal: AbortSignal.timeout(3500)
     });
     if (!resp.ok) return null;
-    const ct = resp.headers.get("content-type") || "";
-    if (!ct.includes("image/jpeg") && !ct.includes("image/png") && !ct.includes("image/webp")) {
-      return null;
-    }
+    const ct = (resp.headers.get("content-type") || "").toLowerCase();
+    const isGif = ct.includes("image/gif") || cand.isAnimatedGif;
+    const isPng = ct.includes("image/png");
+    const isJpeg = ct.includes("image/jpeg") || ct.includes("image/jpg");
+    if (!isGif && !isPng && !isJpeg) return null;
     const buf = Buffer.from(await resp.arrayBuffer());
-    if (buf.length < 8e3) return null;
-    await fs4.writeFile(destPath, buf);
-    return { localPath: destPath, publicUrl: `/api/media/scenes/${filename}` };
+    if (buf.length < 8e3 || buf.length > 5e6) return null;
+    return {
+      url: cand.url,
+      ext: isGif ? ".gif" : isPng ? ".png" : ".jpg",
+      mimeType: isGif ? "image/gif" : isPng ? "image/png" : "image/jpeg",
+      buf,
+      isAnimatedGif: isGif
+    };
   } catch {
     return null;
   }
+}
+async function persistDownloadedMedia(item, cacheKey, mood) {
+  await fs4.mkdir(SCENE_CACHE_DIR, { recursive: true });
+  const hash = crypto2.createHash("sha1").update(cacheKey).digest("hex").slice(0, 14);
+  const filename = `scene_${mood}_${hash}${item.ext}`;
+  const destPath = path4.join(SCENE_CACHE_DIR, filename);
+  await fs4.writeFile(destPath, item.buf);
+  return {
+    localPath: destPath,
+    publicUrl: `/api/media/scenes/${filename}`,
+    mediaKind: item.isAnimatedGif ? "animated_clip" : "curated_frame"
+  };
+}
+async function selectBestCandidateViaGeminiVision(params) {
+  if (params.candidates.length === 0) {
+    throw new Error("No candidate media provided.");
+  }
+  if (params.candidates.length === 1) {
+    return { chosen: params.candidates[0] };
+  }
+  const ai = getGeminiClient(params.geminiApiKey);
+  if (!ai) {
+    const gifFirst = params.candidates.find((c) => c.isAnimatedGif) || params.candidates[0];
+    return { chosen: gifFirst };
+  }
+  try {
+    const parts = [];
+    const portraitPart = await encodeImageFileForGemini(params.presenterImagePath);
+    if (portraitPart) {
+      parts.push({ text: "Reference Presenter Portrait (match lighting, warmth, and editorial clarity):" });
+      parts.push({ inlineData: portraitPart });
+    }
+    params.candidates.forEach((cand, idx2) => {
+      if (cand.isAnimatedGif || cand.mimeType === "image/gif") {
+        const clipName = decodeURIComponent(cand.url.split("/").pop()?.split("?")[0] || "animated_clip.gif");
+        parts.push({ text: `Candidate ${idx2} (Animated GIF Motion Clip): "${clipName}"` });
+      } else {
+        parts.push({ text: `Candidate ${idx2} (Visual Frame):` });
+        parts.push({
+          inlineData: {
+            mimeType: cand.mimeType,
+            data: cand.buf.toString("base64")
+          }
+        });
+      }
+    });
+    parts.push({
+      text: `You are inspecting ${params.candidates.length} candidate visual assets for this video beat.
+Spoken Script Cue: "${params.spokenCue}"
+Selected Prompt-Library Template: "${params.template.name}" (${params.template.directorPrompt})
+
+Pick the single best candidate index (0 to ${params.candidates.length - 1}) that:
+1. Best illustrates the spoken cue and template mood with clear, expressive framing.
+2. Avoids heavy watermarks, tiny pixelated scans, or dull text screenshots.
+3. Harmonizes well visually with the Reference Presenter Portrait (if provided).
+
+Return JSON { "bestIndex": integer, "visionNote": "short 5-10 word visual reason" }.`
+    });
+    const resp = await withTimeout(
+      ai.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: { parts },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel2.LOW },
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type2.OBJECT,
+            properties: {
+              bestIndex: { type: Type2.INTEGER },
+              visionNote: { type: Type2.STRING }
+            },
+            required: ["bestIndex", "visionNote"]
+          }
+        }
+      }),
+      6500,
+      "Gemini Vision Stage 2 timeout"
+    );
+    const parsed = JSON.parse((resp.text ?? "{}").trim());
+    const idx = Number(parsed.bestIndex);
+    if (Number.isInteger(idx) && idx >= 0 && idx < params.candidates.length) {
+      return {
+        chosen: params.candidates[idx],
+        visionNote: parsed.visionNote ? String(parsed.visionNote).slice(0, 96) : void 0
+      };
+    }
+  } catch {
+  }
+  return {
+    chosen: params.candidates.find((c) => c.isAnimatedGif) || params.candidates[0]
+  };
 }
 async function resolvePresenterSelection(params) {
   const requestedMode = params.presenterMode || "auto_match";
   if (requestedMode === "faceless_broll") {
     return {
       presenterModeResolved: "faceless_broll",
-      presenterLabel: "Visual Documentary Only (Script B-Roll, No Same Face)",
+      presenterLabel: "Visual Documentary Only (Dynamic Motion Scenes, No Face)",
       presenterImageUrls: [],
       presenterDiskPaths: []
     };
@@ -2727,22 +3668,37 @@ async function resolvePresenterSelection(params) {
     } catch {
     }
   }
+  const dedupedOrdered = (preferredFirst) => {
+    const seenUrls = /* @__PURE__ */ new Set();
+    const unique = [];
+    for (const item of preferredFirst) {
+      if (!seenUrls.has(item.url)) {
+        seenUrls.add(item.url);
+        unique.push(item);
+      }
+    }
+    return unique.length > 0 ? unique : preferredFirst;
+  };
   if (requestedMode === "twin_owner" && params.twinFaceImageAssets.length > 0) {
     const preferred = params.twinFaceImageAssets.find((a) => a.id === params.preferredPortraitId) || params.twinFaceImageAssets[0];
-    const ordered = [
+    const ordered = dedupedOrdered([
       preferred,
       ...params.twinFaceImageAssets.filter((a) => a.id !== preferred.id)
-    ];
+    ]);
     return {
       presenterModeResolved: "twin_owner",
-      presenterLabel: "My Uploaded Twin Portrait",
+      presenterLabel: `My Uploaded Twin Portrait (${ordered.length} Angles Active)`,
       presenterImageUrls: ordered.map((a) => a.url),
       presenterDiskPaths: ordered.map((a) => a.diskPath).filter((x) => Boolean(x))
     };
   }
   const voiceLower = (params.voiceIdentity || "").toLowerCase();
   const isFemaleVoice = FEMALE_VOICE_HINTS.some((h) => voiceLower.includes(h));
-  const mood = inferMoodFromText(`${params.title || ""} ${params.scriptText || ""}`);
+  const mood = inferMoodFromText(
+    `${params.title || ""} ${params.scriptText || ""}`,
+    void 0,
+    params.genre
+  );
   if (isFemaleVoice) {
     const femaleKey = mood === "science_tech" || mood === "cosmic_space" || mood === "finance_business" ? "cast_meera" : "cast_ananya";
     const chosen = castFiles[femaleKey];
@@ -2760,13 +3716,13 @@ async function resolvePresenterSelection(params) {
   const isLiveCustomPortrait = params.mode === "live" && params.twinFaceImageAssets.length > 0;
   if (isLiveCustomPortrait) {
     const preferred = params.twinFaceImageAssets.find((a) => a.id === params.preferredPortraitId) || params.twinFaceImageAssets[0];
-    const ordered = [
+    const ordered = dedupedOrdered([
       preferred,
       ...params.twinFaceImageAssets.filter((a) => a.id !== preferred.id)
-    ];
+    ]);
     return {
       presenterModeResolved: "twin_owner",
-      presenterLabel: "Your Uploaded Twin Portrait (Matched to Male Voice)",
+      presenterLabel: `Your Uploaded Twin Portrait (${ordered.length} Angles Active)`,
       presenterImageUrls: ordered.map((a) => a.url),
       presenterDiskPaths: ordered.map((a) => a.diskPath).filter((x) => Boolean(x))
     };
@@ -2784,68 +3740,175 @@ async function resolvePresenterSelection(params) {
     } catch {
     }
   }
-  const orderedFallback = params.twinFaceImageAssets;
+  const orderedFallback = dedupedOrdered(params.twinFaceImageAssets);
   return {
     presenterModeResolved: "twin_owner",
-    presenterLabel: "Studio Editorial Presenter",
+    presenterLabel: `Studio Editorial Presenter (${orderedFallback.length} Angles)`,
     presenterImageUrls: orderedFallback.map((a) => a.url),
     presenterDiskPaths: orderedFallback.map((a) => a.diskPath).filter((x) => Boolean(x))
   };
 }
 async function planAndFetchScriptVisuals(params) {
+  const cacheKey = crypto2.createHash("sha1").update(
+    JSON.stringify({
+      m: params.mode,
+      t: params.title,
+      s: params.scriptText,
+      l: params.language,
+      f: params.format,
+      g: params.genre,
+      w: params.writingStyle,
+      e: params.emotion,
+      b: params.backgroundStyle,
+      pm: params.presenterMode,
+      ps: params.productionStyle,
+      sa: params.shootingAngle || "auto_director",
+      v: params.voiceIdentity,
+      pid: params.preferredPortraitId,
+      ov: params.beatTemplateOverrides || {},
+      gk: params.geminiApiKey ? "byo" : "env"
+    })
+  ).digest("hex");
+  const cachedEntry = RECENT_PLANS_CACHE.get(cacheKey);
+  if (cachedEntry && cachedEntry.expiresAt > Date.now()) {
+    return cachedEntry.value;
+  }
   const cues = splitScriptInto6Cues(params.title, params.scriptText);
+  const prodStyleResolved = resolveProductionStyle({
+    productionStyle: params.productionStyle,
+    format: params.format,
+    genre: params.genre,
+    writingStyle: params.writingStyle,
+    backgroundStyle: params.backgroundStyle,
+    title: params.title,
+    scriptText: params.scriptText
+  });
+  const presenter = await resolvePresenterSelection({
+    presenterMode: params.presenterMode,
+    voiceIdentity: params.voiceIdentity,
+    title: params.title,
+    scriptText: params.scriptText,
+    genre: params.genre,
+    mode: params.mode,
+    twinFaceImageAssets: params.twinFaceImageAssets,
+    preferredPortraitId: params.preferredPortraitId
+  });
+  const presenterImagePath = presenter.presenterDiskPaths[0];
   const overallMood = inferMoodFromText(
     `${params.title} ${params.scriptText}`,
-    params.backgroundStyle
+    params.backgroundStyle,
+    params.genre
   );
-  const geminiPlan = await generateStoryboardViaGemini(
-    params.title,
+  const visionPlan = await analyzeScriptAndSelectPromptLibraryViaGeminiVision({
+    title: params.title,
     cues,
-    params.backgroundStyle
-  );
-  const fallbackSpecs = fallbackQueriesForMood(overallMood, params.title);
+    language: params.language,
+    format: params.format,
+    genre: params.genre,
+    writingStyle: params.writingStyle,
+    emotion: params.emotion,
+    backgroundStyle: params.backgroundStyle,
+    prodStyle: prodStyleResolved,
+    presenterLabel: presenter.presenterLabel,
+    presenterImagePath,
+    beatTemplateOverrides: params.beatTemplateOverrides,
+    geminiApiKey: params.geminiApiKey
+  });
+  const fallbackTemplates = selectFallbackTemplatesForScript(overallMood, prodStyleResolved);
   const rawBeats = cues.map((cue, idx) => {
-    const spec = geminiPlan?.[idx] || {
-      headline: fallbackSpecs[idx].headline,
-      searchQuery: fallbackSpecs[idx].query,
-      themeMood: overallMood
-    };
-    const palette = MOOD_PALETTES[spec.themeMood] || MOOD_PALETTES.studio_editorial;
+    const overrideTpl = getPromptTemplateById(params.beatTemplateOverrides?.[idx]);
+    const decision = visionPlan?.[idx];
+    const tpl = overrideTpl || getPromptTemplateById(decision?.promptTemplateId) || fallbackTemplates[idx % fallbackTemplates.length];
+    const beatMood = tpl.themeMood || overallMood;
+    const palette = MOOD_PALETTES[beatMood] || MOOD_PALETTES.studio_editorial;
     const [startPct, endPct] = CUT_RANGES[idx];
     return {
       beatIndex: idx,
       startPct,
       endPct,
-      headline: spec.headline,
+      headline: overrideTpl ? overrideTpl.name.toUpperCase() : decision?.headline || tpl.name.toUpperCase(),
       spokenCue: cue.slice(0, 140),
-      searchQuery: spec.searchQuery,
-      themeMood: spec.themeMood,
+      searchQuery: overrideTpl ? overrideTpl.clipKeywords[idx % overrideTpl.clipKeywords.length] : decision?.searchQuery || tpl.clipKeywords[idx % tpl.clipKeywords.length],
+      themeMood: beatMood,
       bgHex: palette.bgHex,
-      accentHex: palette.accentHex
+      accentHex: tpl.colorAccent || palette.accentHex,
+      visualCardType: tpl.visualCardType,
+      calloutText: overrideTpl ? overrideTpl.sampleCallout : decision?.calloutText || tpl.sampleCallout,
+      subBadge: overrideTpl ? overrideTpl.sampleSubBadge : decision?.subBadge || tpl.sampleSubBadge,
+      isPunchline: overrideTpl ? overrideTpl.cameraMotion === "punch_zoom" : decision?.isPunchline ?? (idx === 1 || idx === 3 || idx === 5),
+      promptTemplateId: tpl.id,
+      promptTemplateName: tpl.name,
+      motionGraphicPreset: tpl.motionGraphicPreset,
+      cameraMotion: tpl.cameraMotion,
+      shootingAngle: params.shootingAngle && params.shootingAngle !== "auto_director" ? params.shootingAngle : tpl.shootingAngle,
+      visionRationale: overrideTpl ? `Manual override: ${overrideTpl.name}` : decision?.visionRationale || `${tpl.name} \xB7 matched to ${prodStyleResolved.replace("_", " ")}`,
+      mediaKind: "motion_graphic"
     };
   });
   const usedUrls = /* @__PURE__ */ new Set();
   const resolvedDiskPaths = Array(6).fill(void 0);
   await Promise.all(
     rawBeats.map(async (beat, idx) => {
-      const primary = await fetchTopicPhotoCandidates(beat.searchQuery);
-      const fallback = primary.length < 3 ? await fetchTopicPhotoCandidates(fallbackSpecs[idx].query) : [];
-      const pool = Array.from(/* @__PURE__ */ new Set([...primary, ...fallback]));
-      const orderedCandidates = [
-        ...pool.filter((u) => !usedUrls.has(u)),
-        ...pool.filter((u) => usedUrls.has(u))
-      ];
-      for (const cand of orderedCandidates.slice(0, 4)) {
-        usedUrls.add(cand);
-        const cached = await cacheImageLocally(cand, `${beat.searchQuery}_${cand}`);
-        if (cached) {
-          beat.imageUrl = cached.publicUrl;
-          resolvedDiskPaths[idx] = cached.localPath;
-          break;
+      const tpl = getPromptTemplateById(beat.promptTemplateId) || fallbackTemplates[idx % fallbackTemplates.length];
+      const primary = await fetchTopicMediaCandidates(beat.searchQuery, beat.themeMood);
+      const secondary = primary.length < 3 ? await fetchTopicMediaCandidates(
+        tpl.clipKeywords[(idx + 1) % tpl.clipKeywords.length],
+        beat.themeMood
+      ) : [];
+      const pool = [...primary, ...secondary];
+      const uniqueCands = [];
+      for (const c of pool) {
+        if (!usedUrls.has(c.url) && !uniqueCands.some((u) => u.url === c.url)) {
+          uniqueCands.push(c);
+        }
+      }
+      const ordered = uniqueCands.length > 0 ? uniqueCands : pool;
+      const downloaded = (await Promise.all(ordered.slice(0, 3).map((c) => downloadCandidateBuffer(c)))).filter((x) => Boolean(x));
+      if (downloaded.length > 0) {
+        const picked = await selectBestCandidateViaGeminiVision({
+          candidates: downloaded,
+          spokenCue: beat.spokenCue,
+          template: tpl,
+          presenterImagePath,
+          geminiApiKey: params.geminiApiKey
+        });
+        usedUrls.add(picked.chosen.url);
+        const cached = await persistDownloadedMedia(
+          picked.chosen,
+          `${beat.searchQuery}_${picked.chosen.url}`,
+          beat.themeMood
+        );
+        beat.imageUrl = cached.publicUrl;
+        beat.mediaKind = cached.mediaKind;
+        resolvedDiskPaths[idx] = cached.localPath;
+        if (picked.visionNote && !params.beatTemplateOverrides?.[idx]) {
+          beat.visionRationale = picked.visionNote;
         }
       }
     })
   );
+  const missingAny = rawBeats.some((b) => !b.imageUrl);
+  if (missingAny) {
+    try {
+      const files = (await fs4.readdir(SCENE_CACHE_DIR)).filter((f) => /\.(jpe?g|png|gif)$/i.test(f));
+      if (files.length > 0) {
+        const usedLocal = new Set(resolvedDiskPaths.filter(Boolean).map((p) => path4.basename(p)));
+        rawBeats.forEach((beat, idx) => {
+          if (!beat.imageUrl) {
+            const moodPrefix = `scene_${beat.themeMood}_`;
+            const moodMatch = files.find((f) => f.startsWith(moodPrefix) && !usedLocal.has(f)) || files.find((f) => f.startsWith(moodPrefix)) || files.find((f) => !usedLocal.has(f)) || files[idx % files.length];
+            if (moodMatch) {
+              usedLocal.add(moodMatch);
+              beat.imageUrl = `/api/media/scenes/${moodMatch}`;
+              beat.mediaKind = /\.gif$/i.test(moodMatch) ? "animated_clip" : "curated_frame";
+              resolvedDiskPaths[idx] = path4.join(SCENE_CACHE_DIR, moodMatch);
+            }
+          }
+        });
+      }
+    } catch {
+    }
+  }
   const firstCachedIdx = rawBeats.findIndex((b) => Boolean(b.imageUrl));
   if (firstCachedIdx !== -1) {
     rawBeats.forEach((beat, idx) => {
@@ -2854,82 +3917,2977 @@ async function planAndFetchScriptVisuals(params) {
         const donorDisk = resolvedDiskPaths[(idx + firstCachedIdx + 1) % rawBeats.length];
         if (donor.imageUrl) {
           beat.imageUrl = donor.imageUrl;
+          beat.mediaKind = donor.mediaKind;
           resolvedDiskPaths[idx] = donorDisk;
         } else {
           beat.imageUrl = rawBeats[firstCachedIdx].imageUrl;
+          beat.mediaKind = rawBeats[firstCachedIdx].mediaKind;
           resolvedDiskPaths[idx] = resolvedDiskPaths[firstCachedIdx];
         }
       }
     });
   }
-  const presenter = await resolvePresenterSelection({
-    presenterMode: params.presenterMode,
-    voiceIdentity: params.voiceIdentity,
-    title: params.title,
-    scriptText: params.scriptText,
-    mode: params.mode,
-    twinFaceImageAssets: params.twinFaceImageAssets,
-    preferredPortraitId: params.preferredPortraitId
-  });
-  return {
+  const result = {
     beats: rawBeats,
     beatDiskPaths: resolvedDiskPaths,
-    presenter
+    presenter,
+    productionStyleResolved: prodStyleResolved,
+    visionAnalysisUsed: Boolean(visionPlan)
+  };
+  if (RECENT_PLANS_CACHE.size >= 12) {
+    const oldestKey = RECENT_PLANS_CACHE.keys().next().value;
+    if (oldestKey) RECENT_PLANS_CACHE.delete(oldestKey);
+  }
+  RECENT_PLANS_CACHE.set(cacheKey, { expiresAt: Date.now() + 9e4, value: result });
+  return result;
+}
+
+// server/documentaryRunner.ts
+import crypto6 from "node:crypto";
+import fs10 from "node:fs/promises";
+import path10 from "node:path";
+import express from "express";
+
+// server/auth.ts
+import crypto3 from "node:crypto";
+import fs5 from "node:fs/promises";
+import path5 from "node:path";
+var DATA_ROOT2 = path5.resolve(process.cwd(), "data");
+var USERS_FILE = path5.join(DATA_ROOT2, "users.json");
+var AUTH_SESSIONS_FILE = path5.join(DATA_ROOT2, "auth-sessions.json");
+var AUTH_COOKIE_NAME = "tf_auth_session";
+var SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1e3;
+var authWriteQueue = Promise.resolve();
+function serializeAuthWrite(fn) {
+  const next = authWriteQueue.then(fn, fn);
+  authWriteQueue = next.then(
+    () => void 0,
+    () => void 0
+  );
+  return next;
+}
+function getUsersFilePath(customPath) {
+  return customPath ? path5.resolve(customPath) : USERS_FILE;
+}
+function getSessionsFilePath(customPath) {
+  return customPath ? path5.resolve(customPath) : AUTH_SESSIONS_FILE;
+}
+function normalizeAccountEmail(rawEmail) {
+  return String(rawEmail || "").trim().toLowerCase();
+}
+function isValidAccountEmail(email) {
+  return email.length >= 5 && email.length <= 160 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email);
+}
+function toPublicUserAccount(u) {
+  return {
+    id: u.id,
+    email: u.email,
+    displayName: u.displayName,
+    createdAt: u.createdAt
+  };
+}
+async function hashUserPassword(password) {
+  const salt = crypto3.randomBytes(16).toString("hex");
+  const derived = await new Promise((resolve, reject) => {
+    crypto3.scrypt(password, salt, 64, { N: 16384, r: 8, p: 1 }, (err, key) => {
+      if (err) reject(err);
+      else resolve(key);
+    });
+  });
+  return `scrypt$${salt}$${derived.toString("hex")}`;
+}
+async function verifyUserPassword(password, storedHash) {
+  const parts = String(storedHash || "").split("$");
+  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
+  const [, salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  const derived = await new Promise((resolve, reject) => {
+    crypto3.scrypt(password, salt, 64, { N: 16384, r: 8, p: 1 }, (err, key) => {
+      if (err) reject(err);
+      else resolve(key);
+    });
+  });
+  const expectedBuf = Buffer.from(expectedHex, "hex");
+  if (expectedBuf.length !== derived.length) return false;
+  return crypto3.timingSafeEqual(expectedBuf, derived);
+}
+async function readUsersLedger(customPath) {
+  try {
+    const raw = await fs5.readFile(getUsersFilePath(customPath), "utf8");
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+async function writeUsersLedger(users, customPath) {
+  const filePath = getUsersFilePath(customPath);
+  await fs5.mkdir(path5.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${Date.now()}.tmp`;
+  await fs5.writeFile(tmp, JSON.stringify(users, null, 2), { mode: 384 });
+  await fs5.rename(tmp, filePath);
+}
+async function readSessionsLedger(customPath) {
+  try {
+    const raw = await fs5.readFile(getSessionsFilePath(customPath), "utf8");
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const now = Date.now();
+    return parsed.filter((s) => s?.expiresAt && new Date(s.expiresAt).getTime() > now);
+  } catch {
+    return [];
+  }
+}
+async function writeSessionsLedger(sessions, customPath) {
+  const filePath = getSessionsFilePath(customPath);
+  await fs5.mkdir(path5.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${Date.now()}.tmp`;
+  await fs5.writeFile(tmp, JSON.stringify(sessions.slice(0, 500), null, 2), { mode: 384 });
+  await fs5.rename(tmp, filePath);
+}
+function hashSessionToken(rawToken) {
+  return crypto3.createHash("sha256").update(rawToken, "utf8").digest("hex");
+}
+async function registerEmailAccount(params) {
+  const email = normalizeAccountEmail(params.email);
+  if (!isValidAccountEmail(email)) {
+    throw new Error("Please enter a valid email address.");
+  }
+  const password = String(params.password || "");
+  if (password.length < 8 || password.length > 128) {
+    throw new Error("Password must be between 8 and 128 characters.");
+  }
+  const displayName = String(params.displayName || "").trim().slice(0, 60) || email.split("@")[0] || "Creator";
+  return serializeAuthWrite(async () => {
+    const users = await readUsersLedger(params.usersFilePath);
+    if (users.some((u) => normalizeAccountEmail(u.email) === email)) {
+      const err = new Error("An account with this email already exists. Please sign in instead.");
+      err.status = 409;
+      throw err;
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const record = {
+      id: `usr_${crypto3.randomBytes(8).toString("hex")}`,
+      email,
+      displayName,
+      passwordHash: await hashUserPassword(password),
+      createdAt: now,
+      lastLoginAt: now
+    };
+    users.push(record);
+    await writeUsersLedger(users, params.usersFilePath);
+    return toPublicUserAccount(record);
+  });
+}
+async function authenticateEmailAccount(params) {
+  const email = normalizeAccountEmail(params.email);
+  const password = String(params.password || "");
+  if (!isValidAccountEmail(email) || !password) {
+    const err = new Error("Enter both your email address and password.");
+    err.status = 400;
+    throw err;
+  }
+  return serializeAuthWrite(async () => {
+    const users = await readUsersLedger(params.usersFilePath);
+    const user = users.find((u) => normalizeAccountEmail(u.email) === email);
+    if (!user || !await verifyUserPassword(password, user.passwordHash)) {
+      const err = new Error("Incorrect email address or password.");
+      err.status = 401;
+      throw err;
+    }
+    user.lastLoginAt = (/* @__PURE__ */ new Date()).toISOString();
+    await writeUsersLedger(users, params.usersFilePath);
+    return toPublicUserAccount(user);
+  });
+}
+async function issueAuthSessionToken(userId, sessionsFilePath) {
+  return serializeAuthWrite(async () => {
+    const token = crypto3.randomBytes(32).toString("hex");
+    const tokenHash = hashSessionToken(token);
+    const now = /* @__PURE__ */ new Date();
+    const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
+    const sessions = await readSessionsLedger(sessionsFilePath);
+    sessions.unshift({
+      tokenHash,
+      userId,
+      createdAt: now.toISOString(),
+      expiresAt
+    });
+    await writeSessionsLedger(sessions, sessionsFilePath);
+    return { token, expiresAt };
+  });
+}
+async function revokeAuthSessionToken(rawToken, sessionsFilePath) {
+  const cleaned = String(rawToken || "").trim();
+  if (!cleaned) return;
+  const targetHash = hashSessionToken(cleaned);
+  await serializeAuthWrite(async () => {
+    const sessions = await readSessionsLedger(sessionsFilePath);
+    const filtered = sessions.filter((s) => s.tokenHash !== targetHash);
+    if (filtered.length !== sessions.length) {
+      await writeSessionsLedger(filtered, sessionsFilePath);
+    }
+  });
+}
+function extractCookiesMap(cookieHeader) {
+  const map = {};
+  if (!cookieHeader) return map;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) map[k] = decodeURIComponent(v);
+  }
+  return map;
+}
+function extractAuthTokenFromRequest(req) {
+  const authHeader = String(req.headers.authorization || "").trim();
+  if (authHeader.toLowerCase().startsWith("bearer ")) {
+    const token = authHeader.slice(7).trim();
+    if (token) return { token, via: "bearer" };
+  }
+  const cookies = extractCookiesMap(req.headers.cookie);
+  const cookieToken = cookies[AUTH_COOKIE_NAME];
+  if (cookieToken) {
+    return { token: cookieToken, via: "cookie" };
+  }
+  return { token: null, via: "none" };
+}
+async function resolveAuthenticatedAccount(req, opts) {
+  const { token } = extractAuthTokenFromRequest(req);
+  if (!token) return null;
+  const tokenHash = hashSessionToken(token);
+  const sessions = await readSessionsLedger(opts?.sessionsFilePath);
+  const match = sessions.find((s) => {
+    const a = Buffer.from(s.tokenHash, "hex");
+    const b = Buffer.from(tokenHash, "hex");
+    return a.length === b.length && crypto3.timingSafeEqual(a, b);
+  });
+  if (!match) return null;
+  const users = await readUsersLedger(opts?.usersFilePath);
+  const user = users.find((u) => u.id === match.userId);
+  return user ? toPublicUserAccount(user) : null;
+}
+function setAuthSessionCookie(res, req, token) {
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1e3);
+  const xfProto = String(req.headers["x-forwarded-proto"] || "").toLowerCase();
+  const isHttps = req.secure || xfProto.includes("https");
+  const attrs = [
+    `${AUTH_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    "Path=/",
+    `Max-Age=${maxAgeSec}`,
+    "HttpOnly",
+    ...isHttps ? ["Secure", "SameSite=None", "Partitioned"] : ["SameSite=Lax"]
+  ];
+  res.setHeader("Set-Cookie", attrs.join("; "));
+}
+function clearAuthSessionCookie(res, req) {
+  const xfProto = String(req.headers["x-forwarded-proto"] || "").toLowerCase();
+  const isHttps = req.secure || xfProto.includes("https");
+  const attrs = [
+    `${AUTH_COOKIE_NAME}=`,
+    "Path=/",
+    "Max-Age=0",
+    "HttpOnly",
+    ...isHttps ? ["Secure", "SameSite=None", "Partitioned"] : ["SameSite=Lax"]
+  ];
+  res.setHeader("Set-Cookie", attrs.join("; "));
+}
+function verifyCookieMutationCsrf(req) {
+  const { via } = extractAuthTokenFromRequest(req);
+  if (via !== "cookie") return true;
+  if (!["POST", "PUT", "PATCH", "DELETE"].includes(req.method.toUpperCase())) return true;
+  if (req.headers["x-workspace-mode"] || req.headers["x-requested-with"] || req.headers["x-workspace-session"]) {
+    return true;
+  }
+  const expectedHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").trim();
+  const origin = String(req.headers.origin || "").trim();
+  if (!origin || !expectedHost) return false;
+  try {
+    return new URL(origin).host === expectedHost;
+  } catch {
+    return false;
+  }
+}
+function resolveAccountOwnerKey(authUser, fallbackSessionId) {
+  if (authUser?.id) return authUser.id;
+  return fallbackSessionId;
+}
+
+// server/billing.ts
+import crypto4 from "node:crypto";
+import fs6 from "node:fs/promises";
+import path6 from "node:path";
+var DATA_ROOT3 = path6.resolve(process.cwd(), "data");
+var RATE_LIMITS_PATH = path6.join(DATA_ROOT3, "rate-limits.json");
+var writeQueue = Promise.resolve();
+function serializeWrite(fn) {
+  const next = writeQueue.then(fn, fn);
+  writeQueue = next.then(
+    () => void 0,
+    () => void 0
+  );
+  return next;
+}
+function sanitizeSessionId(raw) {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.trim();
+  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(cleaned)) return null;
+  return cleaned;
+}
+function resolveSessionId(req) {
+  const fromHeader = req.headers["x-workspace-session"];
+  const fromQuery = req.query.session;
+  return sanitizeSessionId(typeof fromHeader === "string" ? fromHeader : fromQuery);
+}
+function isPaidVeoFlagEnabled() {
+  return String(process.env.ALLOW_PAID_GEMINI_VEO || "").toLowerCase() === "true";
+}
+function isOwnerAuthorized(req) {
+  if (!req) return false;
+  const expected = String(process.env.OWNER_UNLOCK_TOKEN || "").trim();
+  if (expected.length < 8) return false;
+  const supplied = String(req.headers["x-owner-unlock-token"] || "").trim();
+  if (!supplied) return false;
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(supplied, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto4.timingSafeEqual(a, b);
+}
+function getGeminiQuotaLimits() {
+  const hourly = Math.max(3, Math.min(200, Number(process.env.TESTER_GEMINI_HOURLY_LIMIT) || 18));
+  const daily = Math.max(hourly, Math.min(1e3, Number(process.env.TESTER_GEMINI_DAILY_LIMIT) || 45));
+  return { hourlyLimit: hourly, dailyLimit: daily };
+}
+async function readRateLimits() {
+  try {
+    const raw = await fs6.readFile(RATE_LIMITS_PATH, "utf8");
+    const parsed = JSON.parse(raw);
+    return {
+      buckets: parsed?.buckets && typeof parsed.buckets === "object" ? parsed.buckets : {}
+    };
+  } catch {
+    return { buckets: {} };
+  }
+}
+async function writeRateLimits(store) {
+  await fs6.mkdir(DATA_ROOT3, { recursive: true });
+  await fs6.writeFile(RATE_LIMITS_PATH, JSON.stringify(store, null, 2));
+}
+function resolveRateBucketKey(req, ownerKey) {
+  const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  const ip = fwd || req.ip || "local";
+  return `${ip}:${ownerKey || "shared"}`;
+}
+async function inspectFreeGeminiQuota(req, ownerKey) {
+  const { hourlyLimit, dailyLimit } = getGeminiQuotaLimits();
+  if (isOwnerAuthorized(req)) {
+    return { hourlyRemaining: hourlyLimit, hourlyLimit, dailyRemaining: dailyLimit, dailyLimit };
+  }
+  const key = resolveRateBucketKey(req, ownerKey);
+  const store = await readRateLimits();
+  const now = Date.now();
+  const stamps = (store.buckets[key] || []).filter((ts) => now - ts < 864e5);
+  const lastHour = stamps.filter((ts) => now - ts < 36e5).length;
+  return {
+    hourlyRemaining: Math.max(0, hourlyLimit - lastHour),
+    hourlyLimit,
+    dailyRemaining: Math.max(0, dailyLimit - stamps.length),
+    dailyLimit
+  };
+}
+async function consumeFreeGeminiQuota(req, ownerKey, weight = 1, usingPersonalByoGemini = false) {
+  if (usingPersonalByoGemini || isOwnerAuthorized(req)) {
+    return { ok: true };
+  }
+  return serializeWrite(async () => {
+    const { hourlyLimit, dailyLimit } = getGeminiQuotaLimits();
+    const key = resolveRateBucketKey(req, ownerKey);
+    const store = await readRateLimits();
+    const now = Date.now();
+    const stamps = (store.buckets[key] || []).filter((ts) => now - ts < 864e5);
+    const lastHourCount = stamps.filter((ts) => now - ts < 36e5).length;
+    if (lastHourCount + weight > hourlyLimit) {
+      return {
+        ok: false,
+        error: `Hourly Free-Tier Gemini preview quota (${hourlyLimit}/hr) reached for this session. Add your own Gemini API key in Account Vault or switch to Free Natural Hindi Neural Voice ($0.00) & Documentary FFmpeg ($0.00).`
+      };
+    }
+    if (stamps.length + weight > dailyLimit) {
+      return {
+        ok: false,
+        error: `Daily Free-Tier Gemini preview quota (${dailyLimit}/day) reached. Add your own Gemini API key in Account Vault or use Free Hindi Neural Voice ($0.00) & Documentary FFmpeg ($0.00).`
+      };
+    }
+    for (let i = 0; i < weight; i++) {
+      stamps.push(now);
+    }
+    store.buckets[key] = stamps;
+    await writeRateLimits(store);
+    return { ok: true };
+  });
+}
+async function evaluatePaidVeoAccess(params) {
+  if (params.hasPersonalGeminiKey) {
+    return { allowed: true, billedTo: "user_byo_gemini" };
+  }
+  const flagEnabled = isPaidVeoFlagEnabled();
+  const ownerOk = isOwnerAuthorized(params.req);
+  if (flagEnabled && ownerOk) {
+    return { allowed: true, billedTo: "owner" };
+  }
+  return {
+    allowed: false,
+    billedTo: "blocked",
+    reason: "Zero-Bill Shield Active ($0.00 developer cost): Server-hosted Gemini Omni / Veo is locked. Sign in with your Email Account and add your own Gemini API key in Integrations to run Veo on your own account, or use Free Documentary FFmpeg / Canvas Animator ($0.00)."
+  };
+}
+async function getBillingProtectionStatus(params) {
+  const paidFlag = isPaidVeoFlagEnabled();
+  const ownerOk = isOwnerAuthorized(params.req);
+  const ownerKey = params.authenticatedUser?.id || params.sessionId;
+  const quota = params.req ? await inspectFreeGeminiQuota(params.req, ownerKey) : {
+    ...getGeminiQuotaLimits(),
+    hourlyRemaining: getGeminiQuotaLimits().hourlyLimit,
+    dailyRemaining: getGeminiQuotaLimits().dailyLimit
+  };
+  return {
+    paidVeoLocked: !paidFlag && !params.hasPersonalGeminiKey,
+    zeroBillVerified: true,
+    sessionIsolated: Boolean(ownerKey),
+    sessionIdPreview: params.authenticatedUser ? params.authenticatedUser.email : params.sessionId ? `${params.sessionId.slice(0, 8)}\u2026` : "shared-local",
+    authenticatedUser: params.authenticatedUser || null,
+    hasPersonalGeminiKey: Boolean(params.hasPersonalGeminiKey),
+    personalGeminiMaskedKey: params.personalGeminiMaskedKey || "",
+    geminiHourlyRemaining: quota.hourlyRemaining,
+    geminiHourlyLimit: quota.hourlyLimit,
+    geminiDailyRemaining: quota.dailyRemaining,
+    geminiDailyLimit: quota.dailyLimit,
+    developerEnvTokensCleared: true,
+    ownerUnlockActive: ownerOk,
+    freeDatabaseEngine: "Free Server JSON Account & Workspace Store ($0.00 DB cost)"
   };
 }
 
-// server.ts
+// server/documentaryDirector.ts
+import { GoogleGenAI as GoogleGenAI3, ThinkingLevel as ThinkingLevel3, Type as Type3 } from "@google/genai";
+
+// server/footageProviders.ts
+import { execFile as execFile3 } from "node:child_process";
+import crypto5 from "node:crypto";
+import dns from "node:dns/promises";
+import fs7 from "node:fs/promises";
+import net from "node:net";
+import path7 from "node:path";
+import { promisify as promisify3 } from "node:util";
+var execFileAsync3 = promisify3(execFile3);
+var FOOTAGE_CACHE_ROOT = path7.resolve(process.cwd(), "data", "footage-cache");
+var QUERY_CACHE_TTL_MS = 24 * 60 * 60 * 1e3;
+var MAX_VIDEO_DOWNLOAD_BYTES = 65 * 1024 * 1024;
+var MAX_CACHE_CLIPS = 160;
+var ALLOWED_API_HOSTS = /* @__PURE__ */ new Set(["api.pexels.com", "pixabay.com"]);
+var ALLOWED_MEDIA_HOST_PATTERNS = [
+  /^videos\.pexels\.com$/i,
+  /^images\.pexels\.com$/i,
+  /^static-videos\.pexels\.com$/i,
+  /^player\.vimeo\.com$/i,
+  /^[a-z0-9-]+\.vimeocdn\.com$/i,
+  /^[a-z0-9.-]+\.akamaized\.net$/i,
+  /^cdn\.pixabay\.com$/i,
+  /^pixabay\.com$/i
+];
+function isPrivateOrReservedIp(ipRaw) {
+  const ip = ipRaw.replace(/^::ffff:/i, "");
+  const version = net.isIP(ip);
+  if (!version) return true;
+  if (version === 4) {
+    const parts = ip.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+    const [a, b] = parts;
+    if (a === 0) return true;
+    if (a === 10) return true;
+    if (a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  const lower = ip.toLowerCase();
+  if (lower === "::" || lower === "::1") return true;
+  if (lower.startsWith("fc") || lower.startsWith("fd")) return true;
+  if (/^fe[89ab]/i.test(lower)) return true;
+  return false;
+}
+async function validateExternalFootageUrl(rawUrl, kind, options) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid URL blocked by SSRF guard: ${rawUrl.slice(0, 80)}`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error(`Only HTTPS footage URLs are permitted (blocked ${parsed.protocol}).`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Embedded URL credentials are not permitted.");
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (net.isIP(host)) {
+    throw new Error(`Direct IP footage URLs are blocked: ${host}`);
+  }
+  if (kind === "api") {
+    if (!ALLOWED_API_HOSTS.has(host)) {
+      throw new Error(`Disallowed footage API host: ${host}`);
+    }
+  } else {
+    const allowed = ALLOWED_MEDIA_HOST_PATTERNS.some((rx) => rx.test(host));
+    if (!allowed) {
+      throw new Error(`Disallowed footage media CDN host: ${host}`);
+    }
+  }
+  if (!options?.skipDnsCheck) {
+    const resolved = await dns.lookup(host, { all: true }).catch(() => []);
+    if (!resolved.length) {
+      throw new Error(`DNS resolution failed for footage host: ${host}`);
+    }
+    for (const entry of resolved) {
+      if (isPrivateOrReservedIp(entry.address)) {
+        throw new Error(`Blocked private/loopback address resolved for ${host}`);
+      }
+    }
+  }
+  return parsed;
+}
+async function fetchWithSafeRedirects(params) {
+  const fetcher = params.fetchFn || globalThis.fetch;
+  const maxRedirects = params.maxRedirects ?? 3;
+  let currentUrl = params.url;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    await validateExternalFootageUrl(currentUrl, params.kind, {
+      skipDnsCheck: params.skipDnsCheck
+    });
+    const resp = await fetcher(currentUrl, {
+      method: "GET",
+      headers: params.headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(params.timeoutMs ?? 15e3)
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      const location = resp.headers.get("location");
+      if (!location) {
+        throw new Error(`Redirect response (${resp.status}) missing location header.`);
+      }
+      const nextUrl = new URL(location, currentUrl).toString();
+      currentUrl = nextUrl;
+      continue;
+    }
+    return resp;
+  }
+  throw new Error("Exceeded maximum safe redirect hops while fetching footage.");
+}
+async function fetchWithRetry(params) {
+  const maxRetries = params.maxRetries ?? 2;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const resp = await fetchWithSafeRedirects(params);
+      if (resp.status === 429 || resp.status >= 500) {
+        if (attempt < maxRetries) {
+          const delayMs = 350 * Math.pow(2, attempt);
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
+        }
+      }
+      return resp;
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      if (attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 300 * Math.pow(2, attempt)));
+      }
+    }
+  }
+  throw lastErr || new Error("Footage request failed.");
+}
+function targetOrientationFromAspect(aspectRatio) {
+  if (aspectRatio === "9:16") return "portrait";
+  if (aspectRatio === "16:9") return "landscape";
+  return "square";
+}
+function classifyDimensions(width, height) {
+  if (!width || !height) return "landscape";
+  const ratio = width / height;
+  if (ratio < 0.88) return "portrait";
+  if (ratio > 1.15) return "landscape";
+  return "square";
+}
+function pickBestPexelsVideoFile(files, targetOrientation) {
+  const mp4s = files.filter(
+    (f) => f.link && (!f.file_type || f.file_type.toLowerCase().includes("mp4")) && (f.width || 0) >= 480 && (f.height || 0) >= 480
+  );
+  if (!mp4s.length) return null;
+  return [...mp4s].sort((a, b) => {
+    const scoreFile = (f) => {
+      const w = f.width || 0;
+      const h = f.height || 0;
+      const ori = classifyDimensions(w, h);
+      let s = 0;
+      if (ori === targetOrientation) s += 45;
+      else if (targetOrientation === "square" || ori === "square") s += 15;
+      const minSide = Math.min(w, h);
+      const maxSide = Math.max(w, h);
+      if (minSide >= 1080 && maxSide <= 2160) s += 35;
+      else if (minSide >= 720 && maxSide <= 1920) s += 30;
+      else if (minSide > 1440) s += 18;
+      else s += 8;
+      if ((f.quality || "").toLowerCase() === "hd") s += 8;
+      return s;
+    };
+    return scoreFile(b) - scoreFile(a);
+  })[0];
+}
+function computeKeywordRelevance(textBlob, keywords) {
+  const normText = textBlob.toLowerCase();
+  const tokens = keywords.flatMap((k) => k.toLowerCase().split(/[^a-z0-9\u0900-\u097f]+/i)).filter((w) => w.length >= 3);
+  if (!tokens.length) return 0.55;
+  const uniqueTokens = Array.from(new Set(tokens));
+  let matched = 0;
+  for (const t of uniqueTokens) {
+    if (normText.includes(t)) matched++;
+  }
+  const ratio = matched / uniqueTokens.length;
+  return Number(Math.min(1, 0.35 + ratio * 0.65).toFixed(3));
+}
+function computeTechnicalScore(params) {
+  const targetOri = targetOrientationFromAspect(params.targetAspectRatio);
+  const clipOri = classifyDimensions(params.width, params.height);
+  let oriScore = 0.35;
+  if (clipOri === targetOri) oriScore = 1;
+  else if (clipOri === "square" || targetOri === "square") oriScore = 0.65;
+  const minSide = Math.min(params.width || 0, params.height || 0);
+  const resScore = minSide >= 1080 ? 1 : minSide >= 720 ? 0.85 : minSide >= 540 ? 0.55 : 0.25;
+  const dur = Math.max(1, params.durationSec || 0);
+  const target = Math.max(2, params.targetDurationSec || 4);
+  const durScore = dur >= target ? 1 : dur >= target * 0.7 ? 0.8 : dur >= 2 ? 0.5 : 0.2;
+  return Number((oriScore * 0.45 + resScore * 0.35 + durScore * 0.2).toFixed(3));
+}
+async function searchPexelsVideos(params) {
+  const orientation = targetOrientationFromAspect(params.aspectRatio);
+  const perPage = Math.max(3, Math.min(20, params.perPage ?? 8));
+  const url = new URL("https://api.pexels.com/v1/videos/search");
+  url.searchParams.set("query", params.query.trim());
+  url.searchParams.set("orientation", orientation);
+  url.searchParams.set("size", "medium");
+  url.searchParams.set("per_page", String(perPage));
+  const resp = await fetchWithRetry({
+    url: url.toString(),
+    kind: "api",
+    headers: {
+      Authorization: params.apiKey.trim(),
+      Accept: "application/json"
+    },
+    timeoutMs: 12e3,
+    fetchFn: params.fetchFn,
+    skipDnsCheck: params.skipDnsCheck
+  });
+  if (resp.status === 401 || resp.status === 403) {
+    return { candidates: [], error: "Pexels API key was rejected (HTTP 401/403)." };
+  }
+  if (resp.status === 429) {
+    return { candidates: [], error: "Pexels API rate limit reached (HTTP 429)." };
+  }
+  if (!resp.ok) {
+    return { candidates: [], error: `Pexels API error (HTTP ${resp.status}).` };
+  }
+  const remainingHeader = resp.headers.get("X-Ratelimit-Remaining");
+  const rateLimitRemaining = remainingHeader ? Number(remainingHeader) : void 0;
+  const json = await resp.json();
+  const kw = params.keywords?.length ? params.keywords : [params.query];
+  const candidates = [];
+  for (const v of json.videos || []) {
+    const file = pickBestPexelsVideoFile(v.video_files || [], orientation);
+    if (!file?.link) continue;
+    const width = file.width || v.width || 1280;
+    const height = file.height || v.height || 720;
+    const durationSec = Math.max(1, Number(v.duration) || 6);
+    const slugTitle = (v.url || "").replace(/https?:\/\/www\.pexels\.com\/video\//i, "").replace(/[-/]+/g, " ").replace(/\d+/g, "").trim();
+    const title = slugTitle || `${params.query} documentary clip`;
+    const relevanceScore = computeKeywordRelevance(`${title} ${params.query}`, kw);
+    const technicalScore = computeTechnicalScore({
+      width,
+      height,
+      durationSec,
+      targetAspectRatio: params.aspectRatio,
+      targetDurationSec: params.targetDurationSec ?? 4
+    });
+    const combinedScore = Number((relevanceScore * 0.55 + technicalScore * 0.45).toFixed(3));
+    candidates.push({
+      id: `pexels_${v.id}`,
+      provider: "pexels",
+      providerClipId: String(v.id),
+      title,
+      tags: slugTitle ? slugTitle.split(/\s+/).filter((w) => w.length > 2) : [],
+      creatorName: v.user?.name || "Pexels Creator",
+      creatorUrl: v.user?.url || "https://www.pexels.com",
+      sourcePageUrl: v.url || `https://www.pexels.com/video/${v.id}/`,
+      licenseLabel: "Pexels Free Video License",
+      downloadUrl: file.link,
+      previewUrl: file.link,
+      thumbnailUrl: v.image || "",
+      width,
+      height,
+      durationSec,
+      fps: Number(file.fps) || 30,
+      mimeType: file.file_type || "video/mp4",
+      relevanceScore,
+      technicalScore,
+      combinedScore,
+      orientation: classifyDimensions(width, height)
+    });
+  }
+  candidates.sort((a, b) => b.combinedScore - a.combinedScore);
+  return { candidates, rateLimitRemaining };
+}
+function pickBestPixabayVariant(videos, targetOrientation) {
+  const ordered = [videos.large, videos.medium, videos.small, videos.tiny].filter(
+    (v) => Boolean(v?.url && (v.width || 0) >= 480 && (v.height || 0) >= 480)
+  );
+  if (!ordered.length) return null;
+  return [...ordered].sort((a, b) => {
+    const score = (v) => {
+      const w = v.width || 0;
+      const h = v.height || 0;
+      const ori = classifyDimensions(w, h);
+      let s = ori === targetOrientation ? 40 : 12;
+      const minSide = Math.min(w, h);
+      if (minSide >= 1080) s += 35;
+      else if (minSide >= 720) s += 30;
+      else s += 10;
+      return s;
+    };
+    return score(b) - score(a);
+  })[0];
+}
+async function searchPixabayVideos(params) {
+  const orientation = targetOrientationFromAspect(params.aspectRatio);
+  const perPage = Math.max(3, Math.min(20, params.perPage ?? 8));
+  const url = new URL("https://pixabay.com/api/videos/");
+  url.searchParams.set("key", params.apiKey.trim());
+  url.searchParams.set("q", params.query.trim());
+  url.searchParams.set("video_type", "film");
+  url.searchParams.set("safesearch", "true");
+  url.searchParams.set("order", "popular");
+  url.searchParams.set("per_page", String(perPage));
+  const resp = await fetchWithRetry({
+    url: url.toString(),
+    kind: "api",
+    headers: { Accept: "application/json" },
+    timeoutMs: 12e3,
+    fetchFn: params.fetchFn,
+    skipDnsCheck: params.skipDnsCheck
+  });
+  if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+    return { candidates: [], error: "Pixabay API key was rejected or invalid." };
+  }
+  if (resp.status === 429) {
+    return { candidates: [], error: "Pixabay API rate limit reached (HTTP 429)." };
+  }
+  if (!resp.ok) {
+    return { candidates: [], error: `Pixabay API error (HTTP ${resp.status}).` };
+  }
+  const remainingHeader = resp.headers.get("X-RateLimit-Remaining");
+  const rateLimitRemaining = remainingHeader ? Number(remainingHeader) : void 0;
+  const json = await resp.json();
+  const kw = params.keywords?.length ? params.keywords : [params.query];
+  const candidates = [];
+  for (const h of json.hits || []) {
+    const variant = pickBestPixabayVariant(h.videos || {}, orientation);
+    if (!variant?.url) continue;
+    const width = variant.width || 1280;
+    const height = variant.height || 720;
+    const durationSec = Math.max(1, Number(h.duration) || 6);
+    const tags = (h.tags || "").split(",").map((t) => t.trim()).filter(Boolean);
+    const title = tags.slice(0, 4).join(", ") || `${params.query} clip`;
+    const relevanceScore = computeKeywordRelevance(`${h.tags || ""} ${params.query}`, kw);
+    const technicalScore = computeTechnicalScore({
+      width,
+      height,
+      durationSec,
+      targetAspectRatio: params.aspectRatio,
+      targetDurationSec: params.targetDurationSec ?? 4
+    });
+    const combinedScore = Number((relevanceScore * 0.55 + technicalScore * 0.45).toFixed(3));
+    candidates.push({
+      id: `pixabay_${h.id}`,
+      provider: "pixabay",
+      providerClipId: String(h.id),
+      title,
+      tags,
+      creatorName: h.user || "Pixabay Creator",
+      creatorUrl: h.user_id ? `https://pixabay.com/users/${h.user || "creator"}-${h.user_id}/` : "https://pixabay.com",
+      sourcePageUrl: h.pageURL || `https://pixabay.com/videos/id-${h.id}/`,
+      licenseLabel: "Pixabay Content License (Free Commercial Use)",
+      downloadUrl: variant.url,
+      previewUrl: variant.url,
+      thumbnailUrl: h.picture_id ? `https://i.vimeocdn.com/video/${h.picture_id}_640x360.jpg` : "",
+      width,
+      height,
+      durationSec,
+      fps: 30,
+      mimeType: "video/mp4",
+      relevanceScore,
+      technicalScore,
+      combinedScore,
+      orientation: classifyDimensions(width, height)
+    });
+  }
+  candidates.sort((a, b) => b.combinedScore - a.combinedScore);
+  return { candidates, rateLimitRemaining };
+}
+function cachePaths(cacheRoot = FOOTAGE_CACHE_ROOT) {
+  return {
+    root: path7.resolve(cacheRoot),
+    clipsDir: path7.join(path7.resolve(cacheRoot), "clips"),
+    indexFile: path7.join(path7.resolve(cacheRoot), "index.json")
+  };
+}
+async function readCacheIndex(cacheRoot = FOOTAGE_CACHE_ROOT) {
+  const { indexFile } = cachePaths(cacheRoot);
+  try {
+    const raw = await fs7.readFile(indexFile, "utf-8");
+    const parsed = JSON.parse(raw);
+    return {
+      queries: parsed.queries || {},
+      clips: parsed.clips || {}
+    };
+  } catch {
+    return { queries: {}, clips: {} };
+  }
+}
+async function writeCacheIndex(idx, cacheRoot = FOOTAGE_CACHE_ROOT) {
+  const { root, clipsDir, indexFile } = cachePaths(cacheRoot);
+  await fs7.mkdir(clipsDir, { recursive: true });
+  const tmp = path7.join(root, `index.${Date.now()}.tmp`);
+  await fs7.writeFile(tmp, JSON.stringify(idx, null, 2));
+  await fs7.rename(tmp, indexFile);
+}
+function buildQueryCacheKey(provider, query, aspectRatio) {
+  return crypto5.createHash("sha256").update(`${provider}:${aspectRatio}:${query.trim().toLowerCase()}`).digest("hex").slice(0, 24);
+}
+async function validateVideoFileWithFfprobe(filePath) {
+  try {
+    const stat = await fs7.stat(filePath);
+    if (stat.size < 4096) {
+      return { valid: false, width: 0, height: 0, durationSec: 0, fps: 0, reason: "File too small to be video" };
+    }
+    const { stdout } = await execFileAsync3(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,r_frame_rate,codec_type:format=duration",
+        "-of",
+        "json",
+        filePath
+      ],
+      { timeout: 1e4 }
+    );
+    const parsed = JSON.parse(stdout || "{}");
+    const stream = parsed.streams?.[0];
+    if (!stream || stream.codec_type !== "video" || !stream.width || !stream.height) {
+      return { valid: false, width: 0, height: 0, durationSec: 0, fps: 0, reason: "No valid video stream" };
+    }
+    const dur = Number.parseFloat(parsed.format?.duration || "0");
+    if (!Number.isFinite(dur) || dur < 0.8) {
+      return { valid: false, width: stream.width, height: stream.height, durationSec: dur || 0, fps: 0, reason: "Duration too short" };
+    }
+    let fps = 30;
+    if (stream.r_frame_rate && stream.r_frame_rate.includes("/")) {
+      const [num, den] = stream.r_frame_rate.split("/").map(Number);
+      if (den > 0 && Number.isFinite(num / den)) {
+        fps = Number((num / den).toFixed(2));
+      }
+    }
+    return {
+      valid: true,
+      width: stream.width,
+      height: stream.height,
+      durationSec: Number(dur.toFixed(2)),
+      fps
+    };
+  } catch (err) {
+    return {
+      valid: false,
+      width: 0,
+      height: 0,
+      durationSec: 0,
+      fps: 0,
+      reason: err?.message || "ffprobe validation failed"
+    };
+  }
+}
+async function downloadAndCacheFootageClip(params) {
+  const { clipsDir } = cachePaths(params.cacheRoot);
+  await fs7.mkdir(clipsDir, { recursive: true });
+  const safeClipId = params.candidate.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const fileName = `${safeClipId}.mp4`;
+  const targetPath = path7.join(clipsDir, fileName);
+  const resolvedTarget = path7.resolve(targetPath);
+  if (!resolvedTarget.startsWith(path7.resolve(clipsDir) + path7.sep)) {
+    throw new Error("Blocked unsafe footage cache path traversal.");
+  }
+  try {
+    const probe2 = await validateVideoFileWithFfprobe(resolvedTarget);
+    if (probe2.valid) {
+      const idx2 = await readCacheIndex(params.cacheRoot);
+      if (idx2.clips[safeClipId]) {
+        idx2.clips[safeClipId].lastUsedAt = (/* @__PURE__ */ new Date()).toISOString();
+        await writeCacheIndex(idx2, params.cacheRoot);
+      }
+      return {
+        filePath: resolvedTarget,
+        localStreamUrl: `/api/media/footage-cache/${fileName}`,
+        width: probe2.width,
+        height: probe2.height,
+        durationSec: probe2.durationSec,
+        fromCache: true
+      };
+    }
+  } catch {
+  }
+  const resp = await fetchWithRetry({
+    url: params.candidate.downloadUrl,
+    kind: "media",
+    timeoutMs: 35e3,
+    maxRetries: 2,
+    fetchFn: params.fetchFn,
+    skipDnsCheck: params.skipDnsCheck
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed to download clip ${params.candidate.id} (HTTP ${resp.status}).`);
+  }
+  const contentLength = Number(resp.headers.get("content-length") || "0");
+  if (contentLength > MAX_VIDEO_DOWNLOAD_BYTES) {
+    throw new Error(`Footage clip exceeded ${MAX_VIDEO_DOWNLOAD_BYTES / (1024 * 1024)}MB size cap.`);
+  }
+  const buf = Buffer.from(await resp.arrayBuffer());
+  if (buf.length > MAX_VIDEO_DOWNLOAD_BYTES || buf.length < 4096) {
+    throw new Error("Downloaded footage clip failed byte-size integrity checks.");
+  }
+  const tmpPath = `${resolvedTarget}.${Date.now()}.tmp`;
+  await fs7.writeFile(tmpPath, buf);
+  const probe = await validateVideoFileWithFfprobe(tmpPath);
+  if (!probe.valid) {
+    await fs7.unlink(tmpPath).catch(() => {
+    });
+    throw new Error(`Downloaded clip failed ffprobe verification: ${probe.reason}`);
+  }
+  await fs7.rename(tmpPath, resolvedTarget);
+  const idx = await readCacheIndex(params.cacheRoot);
+  idx.clips[safeClipId] = {
+    clipId: safeClipId,
+    provider: params.candidate.provider,
+    filePath: resolvedTarget,
+    fileName,
+    creatorName: params.candidate.creatorName,
+    sourcePageUrl: params.candidate.sourcePageUrl,
+    licenseLabel: params.candidate.licenseLabel,
+    width: probe.width,
+    height: probe.height,
+    durationSec: probe.durationSec,
+    sizeBytes: buf.length,
+    cachedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    lastUsedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  const entries = Object.values(idx.clips);
+  if (entries.length > MAX_CACHE_CLIPS) {
+    entries.sort((a, b) => a.lastUsedAt.localeCompare(b.lastUsedAt));
+    const toRemove = entries.slice(0, entries.length - MAX_CACHE_CLIPS);
+    for (const victim of toRemove) {
+      delete idx.clips[victim.clipId];
+      await fs7.unlink(victim.filePath).catch(() => {
+      });
+    }
+  }
+  await writeCacheIndex(idx, params.cacheRoot);
+  return {
+    filePath: resolvedTarget,
+    localStreamUrl: `/api/media/footage-cache/${fileName}`,
+    width: probe.width,
+    height: probe.height,
+    durationSec: probe.durationSec,
+    fromCache: false
+  };
+}
+async function searchFootageWithProviderOrder(params) {
+  const warnings = [];
+  const usedClipIds = params.usedClipIds || /* @__PURE__ */ new Set();
+  const usedCreators = params.usedCreators || /* @__PURE__ */ new Set();
+  const idx = await readCacheIndex(params.cacheRoot);
+  const now = Date.now();
+  const pool = [];
+  const runCachedSearch = async (provider, query, apiKey) => {
+    const cacheKey = buildQueryCacheKey(provider, query, params.aspectRatio);
+    const hit = idx.queries[cacheKey];
+    if (hit && hit.expiresAt > now && hit.candidates.length > 0) {
+      return { candidates: hit.candidates, error: void 0 };
+    }
+    const res = provider === "pexels" ? await searchPexelsVideos({
+      query,
+      keywords: params.queries,
+      aspectRatio: params.aspectRatio,
+      targetDurationSec: params.targetDurationSec,
+      apiKey,
+      fetchFn: params.fetchFn,
+      skipDnsCheck: params.skipDnsCheck
+    }) : await searchPixabayVideos({
+      query,
+      keywords: params.queries,
+      aspectRatio: params.aspectRatio,
+      targetDurationSec: params.targetDurationSec,
+      apiKey,
+      fetchFn: params.fetchFn,
+      skipDnsCheck: params.skipDnsCheck
+    });
+    if (res.candidates.length > 0) {
+      idx.queries[cacheKey] = {
+        cachedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        expiresAt: now + QUERY_CACHE_TTL_MS,
+        candidates: res.candidates
+      };
+      await writeCacheIndex(idx, params.cacheRoot);
+    }
+    return res;
+  };
+  if (params.pexelsApiKey) {
+    for (const q of params.queries.slice(0, 4)) {
+      try {
+        const res = await runCachedSearch("pexels", q, params.pexelsApiKey);
+        if (res.error) warnings.push(res.error);
+        pool.push(...res.candidates);
+        const bestFresh = pool.filter((c) => c.provider === "pexels" && !usedClipIds.has(c.id)).sort((a, b) => b.combinedScore - a.combinedScore)[0];
+        if (bestFresh && bestFresh.combinedScore >= 0.72) break;
+      } catch (err) {
+        warnings.push(`Pexels lookup issue: ${err?.message || "request failed"}`);
+      }
+    }
+  } else {
+    warnings.push("Pexels API key is not configured.");
+  }
+  const bestPexelsUnused = pool.filter((c) => c.provider === "pexels" && !usedClipIds.has(c.id)).sort((a, b) => b.combinedScore - a.combinedScore)[0];
+  const needsPixabay = Boolean(params.pixabayApiKey) && (!bestPexelsUnused || bestPexelsUnused.combinedScore < 0.68 || pool.filter((c) => !usedClipIds.has(c.id)).length < 2);
+  if (needsPixabay && params.pixabayApiKey) {
+    for (const q of params.queries.slice(0, 4)) {
+      try {
+        const res = await runCachedSearch("pixabay", q, params.pixabayApiKey);
+        if (res.error) warnings.push(res.error);
+        pool.push(...res.candidates);
+        if (res.candidates.some((c) => !usedClipIds.has(c.id) && c.combinedScore >= 0.7)) break;
+      } catch (err) {
+        warnings.push(`Pixabay lookup issue: ${err?.message || "request failed"}`);
+      }
+    }
+  } else if (!params.pixabayApiKey && !bestPexelsUnused) {
+    warnings.push("Pixabay API key is not configured.");
+  }
+  const dedupedMap = /* @__PURE__ */ new Map();
+  for (const c of pool) {
+    if (!dedupedMap.has(c.id)) {
+      const creatorPenalty = usedCreators.has(c.creatorName.toLowerCase()) ? 0.06 : 0;
+      const repeatPenalty = usedClipIds.has(c.id) ? 0.45 : 0;
+      const adjustedScore = Number(Math.max(0, c.combinedScore - creatorPenalty - repeatPenalty).toFixed(3));
+      dedupedMap.set(c.id, { ...c, combinedScore: adjustedScore });
+    }
+  }
+  const ranked = Array.from(dedupedMap.values()).sort((a, b) => b.combinedScore - a.combinedScore);
+  const selected = ranked.find((c) => !usedClipIds.has(c.id)) || null;
+  if (selected) {
+    usedClipIds.add(selected.id);
+    if (selected.creatorName) usedCreators.add(selected.creatorName.toLowerCase());
+  }
+  const alternatives = ranked.filter((c) => c.id !== selected?.id).slice(0, 4);
+  return { selected, alternatives, warnings: Array.from(new Set(warnings)) };
+}
+async function testFootageProviderApiKey(params) {
+  if (!params.apiKey?.trim()) {
+    return { ok: false, message: `No ${params.provider} API key provided.`, sampleCount: 0 };
+  }
+  try {
+    if (params.provider === "pexels") {
+      const res2 = await searchPexelsVideos({
+        query: "city skyline",
+        aspectRatio: "16:9",
+        perPage: 3,
+        apiKey: params.apiKey,
+        fetchFn: params.fetchFn,
+        skipDnsCheck: params.skipDnsCheck
+      });
+      if (res2.error) return { ok: false, message: res2.error, sampleCount: 0 };
+      return {
+        ok: res2.candidates.length > 0,
+        message: res2.candidates.length > 0 ? `Pexels connected (${res2.candidates.length} HD clips sampled${res2.rateLimitRemaining !== void 0 ? `, ${res2.rateLimitRemaining} quota remaining` : ""}).` : "Pexels reachable, returned 0 clips for test query.",
+        sampleCount: res2.candidates.length
+      };
+    }
+    const res = await searchPixabayVideos({
+      query: "nature mountain",
+      aspectRatio: "16:9",
+      perPage: 3,
+      apiKey: params.apiKey,
+      fetchFn: params.fetchFn,
+      skipDnsCheck: params.skipDnsCheck
+    });
+    if (res.error) return { ok: false, message: res.error, sampleCount: 0 };
+    return {
+      ok: res.candidates.length > 0,
+      message: res.candidates.length > 0 ? `Pixabay connected (${res.candidates.length} HD clips sampled${res.rateLimitRemaining !== void 0 ? `, ${res.rateLimitRemaining} quota remaining` : ""}).` : "Pixabay reachable, returned 0 clips for test query.",
+      sampleCount: res.candidates.length
+    };
+  } catch (err) {
+    return { ok: false, message: err?.message || "Connection test failed.", sampleCount: 0 };
+  }
+}
+async function listCachedFootageMetadata(cacheRoot = FOOTAGE_CACHE_ROOT) {
+  const idx = await readCacheIndex(cacheRoot);
+  return Object.values(idx.clips).sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt));
+}
+async function deleteCachedFootageClip(clipId, cacheRoot = FOOTAGE_CACHE_ROOT) {
+  const idx = await readCacheIndex(cacheRoot);
+  const existing = idx.clips[clipId];
+  if (!existing) return false;
+  delete idx.clips[clipId];
+  await fs7.unlink(existing.filePath).catch(() => {
+  });
+  await writeCacheIndex(idx, cacheRoot);
+  return true;
+}
+
+// server/documentaryDirector.ts
+function getGeminiClient2(overrideApiKey) {
+  const cleaned = typeof overrideApiKey === "string" ? overrideApiKey.trim() : "";
+  const key = cleaned || process.env.GEMINI_API_KEY;
+  if (!key || !key.trim() || /^MY_/i.test(key.trim())) return null;
+  return new GoogleGenAI3({
+    apiKey: key.trim(),
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build"
+      }
+    }
+  });
+}
+function withTimeout2(promise, ms, label = "Timeout") {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(label)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+function computeDocumentaryTargetSceneCount(totalDurationSec) {
+  const sec = Math.max(15, Math.min(120, Math.round(totalDurationSec || 32)));
+  if (sec <= 24) return Math.max(5, Math.min(8, Math.round(sec / 3.2)));
+  if (sec <= 36) return Math.max(8, Math.min(12, Math.round(sec / 3.1)));
+  if (sec <= 52) return Math.max(12, Math.min(16, Math.round(sec / 3.25)));
+  return Math.max(15, Math.min(22, Math.round(sec / 3.4)));
+}
+function segmentNarrationIntoDocumentaryScenes(title, scriptText, totalDurationSec) {
+  const cleaned = (scriptText || title || "Documentary visual narrative").replace(/\r\n/g, "\n").replace(/\s+/g, " ").trim();
+  const targetCount = computeDocumentaryTargetSceneCount(totalDurationSec);
+  let chunks = cleaned.split(/(?<=[।?!]|(?<!\d)\.(?!\d)|[—–;])\s+/).map((s) => s.trim()).filter(Boolean);
+  let guard = 0;
+  while (chunks.length < targetCount && guard < 24) {
+    guard++;
+    const longestIdx = chunks.reduce(
+      (best, cur, idx, arr) => cur.split(/\s+/).length > arr[best].split(/\s+/).length ? idx : best,
+      0
+    );
+    const longest = chunks[longestIdx];
+    const words = longest.split(/\s+/).filter(Boolean);
+    if (words.length < 4) break;
+    if (longest.includes(",")) {
+      const commaParts = longest.split(/(?<=,)\s+/).map((s) => s.trim()).filter(Boolean);
+      if (commaParts.length >= 2) {
+        const midComma = Math.ceil(commaParts.length / 2);
+        const left2 = commaParts.slice(0, midComma).join(" ");
+        const right2 = commaParts.slice(midComma).join(" ");
+        if (left2 && right2) {
+          chunks.splice(longestIdx, 1, left2, right2);
+          continue;
+        }
+      }
+    }
+    const midWord = Math.ceil(words.length / 2);
+    const left = words.slice(0, midWord).join(" ");
+    const right = words.slice(midWord).join(" ");
+    chunks.splice(longestIdx, 1, left, right);
+  }
+  while (chunks.length > targetCount && chunks.length > 2) {
+    let minPairIdx = 0;
+    let minLen = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < chunks.length - 1; i++) {
+      const combinedLen = chunks[i].length + chunks[i + 1].length;
+      if (combinedLen < minLen) {
+        minLen = combinedLen;
+        minPairIdx = i;
+      }
+    }
+    chunks.splice(minPairIdx, 2, `${chunks[minPairIdx]} ${chunks[minPairIdx + 1]}`.trim());
+  }
+  if (chunks.length < targetCount) {
+    const baseChunks = [...chunks];
+    let insertPtr = 0;
+    while (chunks.length < targetCount) {
+      const donor = baseChunks[insertPtr % baseChunks.length];
+      chunks.splice(Math.min(chunks.length, insertPtr * 2 + 1), 0, donor);
+      insertPtr++;
+    }
+  }
+  const totalDur = Math.max(12, Number(totalDurationSec) || 32);
+  const weights = chunks.map((c) => Math.max(3, c.split(/\s+/).filter(Boolean).length));
+  const totalWeight = weights.reduce((a, b) => a + b, 0);
+  let cursor = 0;
+  return chunks.map((text, idx) => {
+    const isLast = idx === chunks.length - 1;
+    const rawDur = weights[idx] / totalWeight * totalDur;
+    const dur = isLast ? Number(Math.max(1.8, totalDur - cursor).toFixed(2)) : Number(Math.max(2, Math.min(6, rawDur)).toFixed(2));
+    const startSec = Number(cursor.toFixed(2));
+    const endSec = isLast ? Number(totalDur.toFixed(2)) : Number((cursor + dur).toFixed(2));
+    cursor = endSec;
+    return {
+      narrationText: text,
+      startSec,
+      endSec,
+      durationSec: Number(Math.max(1.8, endSec - startSec).toFixed(2))
+    };
+  });
+}
+var DOMAIN_KEYWORD_RULES = [
+  {
+    pattern: /\b(upi|lending|fintech|bank|banking|loan|credit|payment|rupee|wallet|transaction|economy|market|stock|invest|finance|money)\b|पैसा|बैंक|लोन|पेमेंट|निवेश|बाज़ार/i,
+    subject: "Digital finance and mobile commerce",
+    keywords: ["smartphone mobile payment", "modern banking finance", "city retail payment"],
+    altKeywords: ["financial data screen", "counting money business"],
+    category: "Finance & Economy"
+  },
+  {
+    pattern: /\b(india|indian|mumbai|delhi|bengaluru|bangalore|street|bazaar|metro|train|startup)\b|भारत|इंडिया|मुंबई|दिल्ली|बाज़ार/i,
+    subject: "Everyday urban life and commerce in India",
+    keywords: ["indian street market people", "modern city traffic timelapse", "entrepreneur working shop"],
+    altKeywords: ["urban commuters train", "city skyline dusk"],
+    category: "World & Society"
+  },
+  {
+    pattern: /\b(space|astronaut|planet|earth|moon|mars|rocket|gravity|orbit|star|universe|cosmos|galaxy|nasa|isro)\b|अंतरिक्ष|चांद|पृथ्वी|रॉकेट|तारे/i,
+    subject: "Space exploration and orbital physics",
+    keywords: ["astronaut space station earth", "rocket launch flame", "planet earth orbit"],
+    altKeywords: ["night sky milky way", "observatory telescope stars"],
+    category: "Space & Astronomy"
+  },
+  {
+    pattern: /\b(airport|luggage|baggage|mirror|flight|passenger|travel|wait|psychology|mind|brain|memory|focus|habit|emotion)\b|एयरपोर्ट|दिमाग|मनोविज्ञान|आदत|सोच/i,
+    subject: "Human behavior and everyday psychology",
+    keywords: ["airport terminal passengers walking", "person thinking window light", "human eye closeup focus"],
+    altKeywords: ["busy city crosswalk", "person looking mirror"],
+    category: "Psychology & Behavior"
+  },
+  {
+    pattern: /\b(ai|robot|algorithm|code|software|developer|chip|server|data|cyber|machine|neural|science|lab|microscope|experiment)\b|विज्ञान|रिसर्च|लैब|मशीन|डेटा/i,
+    subject: "Applied research and technology engineering",
+    keywords: ["scientist laboratory microscope", "engineer working server room", "software developer typing"],
+    altKeywords: ["microchip circuit macro", "research team discussion"],
+    category: "Science & Technology"
+  },
+  {
+    pattern: /\b(office|meeting|manager|boss|sync|laptop|coffee|work|team|comedy|funny|traffic|monday)\b|ऑफिस|मीटिंग|बॉस|काम|ट्रैफिक/i,
+    subject: "Modern workplace moments and daily routines",
+    keywords: ["office team meeting discussion", "tired worker desk coffee", "busy morning traffic"],
+    altKeywords: ["person checking watch", "coworking laptop typing"],
+    category: "Workplace & Culture"
+  },
+  {
+    pattern: /\b(climate|forest|river|ocean|mountain|nature|farm|farmer|agriculture|solar|wind|energy|water|rain)\b|प्रकृति|जंगल|नदी|पहाड़|सौर|किसान/i,
+    subject: "Environment, climate, and natural systems",
+    keywords: ["aerial green forest mist", "solar panels wind turbine", "ocean waves aerial"],
+    altKeywords: ["farmer field sunrise", "flowing river valley"],
+    category: "Nature & Climate"
+  },
+  {
+    pattern: /\b(history|ancient|empire|war|museum|heritage|monument|architecture|archive|century)\b|इतिहास|प्राचीन|विरासत|इमारत/i,
+    subject: "Historical architecture and archival heritage",
+    keywords: ["ancient stone monument architecture", "museum gallery exhibition", "old library books archive"],
+    altKeywords: ["historic city skyline", "carved temple architecture"],
+    category: "History & Heritage"
+  }
+];
+var STOPWORDS = /* @__PURE__ */ new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "that",
+  "this",
+  "from",
+  "have",
+  "your",
+  "into",
+  "over",
+  "last",
+  "years",
+  "year",
+  "about",
+  "just",
+  "like",
+  "more",
+  "most",
+  "very",
+  "when",
+  "what",
+  "why",
+  "how",
+  "some",
+  "many",
+  "they",
+  "their",
+  "there",
+  "been",
+  "will",
+  "would",
+  "could",
+  "should",
+  "every",
+  "always",
+  "never",
+  "really",
+  "only",
+  "also",
+  "rapidly",
+  "grown",
+  "quickly",
+  "today",
+  "people",
+  "things",
+  "first",
+  "second"
+]);
+function inferDocumentarySceneHeuristic(narrationText, title, sceneIndex) {
+  const combined = `${narrationText} ${title}`.trim();
+  const matchedRules = DOMAIN_KEYWORD_RULES.filter((r) => r.pattern.test(narrationText));
+  const primaryRule = matchedRules[sceneIndex % Math.max(1, matchedRules.length)] || DOMAIN_KEYWORD_RULES.find((r) => r.pattern.test(combined));
+  const englishTokens = narrationText.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w) => w.length >= 4 && !STOPWORDS.has(w));
+  if (primaryRule) {
+    const kw0 = primaryRule.keywords[sceneIndex % primaryRule.keywords.length];
+    const kw1 = primaryRule.keywords[(sceneIndex + 1) % primaryRule.keywords.length];
+    const concreteQuery = englishTokens.length >= 2 ? `${englishTokens.slice(0, 2).join(" ")} ${kw0.split(" ")[0]}`.trim() : kw0;
+    return {
+      mainSubject: primaryRule.subject,
+      searchKeywords: Array.from(/* @__PURE__ */ new Set([kw0, concreteQuery, kw1])).slice(0, 3),
+      alternativeKeywords: primaryRule.altKeywords,
+      preferredCategory: primaryRule.category,
+      visualRequirement: `Real-world documentary footage illustrating ${primaryRule.subject.toLowerCase()}`,
+      transitionType: sceneIndex === 0 ? "fade" : sceneIndex % 4 === 0 ? "dissolve" : "cut"
+    };
+  }
+  const fallbackSubject = englishTokens.slice(0, 3).join(" ") || "urban human documentary";
+  const genericBrollAngles = [
+    `${fallbackSubject} people action`,
+    "city street morning people walking",
+    "hands working workshop studio",
+    "aerial urban skyline golden hour",
+    "documentary interview portrait window light"
+  ];
+  return {
+    mainSubject: fallbackSubject,
+    searchKeywords: [
+      genericBrollAngles[sceneIndex % genericBrollAngles.length],
+      genericBrollAngles[(sceneIndex + 2) % genericBrollAngles.length]
+    ],
+    alternativeKeywords: ["person walking city street", "aerial landscape daylight"],
+    preferredCategory: "Editorial Documentary",
+    visualRequirement: `Authentic moving B-roll matching "${narrationText.slice(0, 60)}"`,
+    transitionType: sceneIndex === 0 ? "fade" : sceneIndex % 3 === 0 ? "dissolve" : "cut"
+  };
+}
+async function generateScenePlanViaGemini(params) {
+  const ai = getGeminiClient2(params.geminiApiKey);
+  if (!ai) return null;
+  try {
+    const prompt = `You are an Emmy-caliber Documentary Visual Director & Film Editor.
+Analyze the full script context and each numbered narration beat below, then design visual stock-footage search plans for Pexels & Pixabay video search.
+
+PRODUCTION CONTEXT:
+- Title: "${params.title}"
+- Spoken Language: ${params.language}
+- Target Format: ${params.aspectRatio === "9:16" ? "9:16 vertical short documentary" : params.aspectRatio === "16:9" ? "16:9 widescreen YouTube documentary" : "1:1 square documentary"}
+- Genre: ${params.genre || "Documentary"}
+- Writing Style: ${params.writingStyle || "Documentary Storytelling"}
+
+STRICT VISUAL DIRECTION RULES:
+1. Search for the MEANING of the narration, never literal disconnected words.
+2. Prefer real-world human actions, locations, machines, cities, workplaces, faces, hands, nature, or environments \u2014 NEVER use generic glowing AI/matrix/hologram imagery for every scene.
+3. Every beat MUST have distinct visual search keywords so adjacent scenes show varied, fresh footage rather than repeating clips.
+4. All "searchKeywords" and "alternativeKeywords" MUST be concise 2-4 word ENGLISH queries optimized for Pexels/Pixabay video search (even if narration is Hindi or Hinglish).
+5. Return exactly ${params.chunks.length} scene plans matching indices 0..${params.chunks.length - 1}.
+
+NARRATION SCENES:
+${params.chunks.map((c, i) => `Scene ${i} (${c.startSec}s\u2013${c.endSec}s): "${c.narrationText}"`).join("\n")}`;
+    const resp = await withTimeout2(
+      ai.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel3.LOW },
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type3.ARRAY,
+            items: {
+              type: Type3.OBJECT,
+              properties: {
+                sceneIndex: { type: Type3.INTEGER },
+                mainSubject: { type: Type3.STRING },
+                searchKeywords: { type: Type3.ARRAY, items: { type: Type3.STRING } },
+                alternativeKeywords: { type: Type3.ARRAY, items: { type: Type3.STRING } },
+                preferredCategory: { type: Type3.STRING },
+                visualRequirement: { type: Type3.STRING },
+                transitionType: { type: Type3.STRING }
+              },
+              required: [
+                "sceneIndex",
+                "mainSubject",
+                "searchKeywords",
+                "alternativeKeywords",
+                "preferredCategory",
+                "visualRequirement",
+                "transitionType"
+              ]
+            }
+          }
+        }
+      }),
+      12e3,
+      "Documentary visual director Gemini timeout"
+    );
+    const parsed = JSON.parse((resp.text ?? "[]").trim());
+    if (!Array.isArray(parsed) || parsed.length < params.chunks.length) {
+      return null;
+    }
+    return params.chunks.map((_, idx) => {
+      const item = parsed.find((x) => Number(x?.sceneIndex) === idx) || parsed[idx];
+      const transitionRaw = String(item?.transitionType || "cut").toLowerCase();
+      const transitionType = transitionRaw === "dissolve" ? "dissolve" : transitionRaw === "fade" ? "fade" : "cut";
+      const searchKeywords = Array.isArray(item?.searchKeywords) ? item.searchKeywords.map((s) => String(s).trim()).filter(Boolean).slice(0, 3) : [];
+      const alternativeKeywords = Array.isArray(item?.alternativeKeywords) ? item.alternativeKeywords.map((s) => String(s).trim()).filter(Boolean).slice(0, 3) : [];
+      return {
+        sceneIndex: idx,
+        mainSubject: String(item?.mainSubject || "Documentary scene").slice(0, 80),
+        searchKeywords: searchKeywords.length ? searchKeywords : ["city street people walking"],
+        alternativeKeywords: alternativeKeywords.length ? alternativeKeywords : ["editorial documentary scene"],
+        preferredCategory: String(item?.preferredCategory || "Documentary").slice(0, 48),
+        visualRequirement: String(item?.visualRequirement || "Real-world documentary B-roll").slice(0, 120),
+        transitionType
+      };
+    });
+  } catch {
+    return null;
+  }
+}
+function resolveAvatarInclusionForScene(sceneIndex, totalScenes, placement) {
+  if (placement === "no_avatar") {
+    return { includeAvatar: false, avatarRole: "none" };
+  }
+  if (placement === "intro") {
+    return sceneIndex === 0 ? { includeAvatar: true, avatarRole: "intro" } : { includeAvatar: false, avatarRole: "none" };
+  }
+  if (placement === "outro") {
+    return sceneIndex === totalScenes - 1 ? { includeAvatar: true, avatarRole: "outro" } : { includeAvatar: false, avatarRole: "none" };
+  }
+  if (placement === "selected_scenes") {
+    if (sceneIndex === 0) return { includeAvatar: true, avatarRole: "intro" };
+    if (sceneIndex === totalScenes - 1) return { includeAvatar: true, avatarRole: "outro" };
+    if (sceneIndex === Math.floor(totalScenes / 2)) {
+      return { includeAvatar: true, avatarRole: "presenter_callout" };
+    }
+    return { includeAvatar: false, avatarRole: "none" };
+  }
+  if (sceneIndex === 0) return { includeAvatar: true, avatarRole: "intro" };
+  if (sceneIndex === totalScenes - 1) return { includeAvatar: true, avatarRole: "outro" };
+  if (sceneIndex % 3 === 0) return { includeAvatar: true, avatarRole: "presenter_callout" };
+  return { includeAvatar: false, avatarRole: "none" };
+}
+async function planDocumentaryProduction(params) {
+  const chunks = segmentNarrationIntoDocumentaryScenes(
+    params.title,
+    params.scriptText,
+    params.totalDurationSec
+  );
+  const geminiScenes = await generateScenePlanViaGemini({
+    title: params.title,
+    chunks,
+    language: params.language,
+    aspectRatio: params.aspectRatio,
+    genre: params.genre,
+    writingStyle: params.writingStyle,
+    geminiApiKey: params.geminiApiKey
+  });
+  const plannerMode = geminiScenes ? "gemini_director" : "heuristic_director";
+  const avatarMode = params.avatarPlacement || "no_avatar";
+  const usedClipIds = /* @__PURE__ */ new Set();
+  const usedCreators = /* @__PURE__ */ new Set();
+  const warningSet = /* @__PURE__ */ new Set();
+  const scenes = [];
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const chunk = chunks[idx];
+    const heuristic = inferDocumentarySceneHeuristic(chunk.narrationText, params.title, idx);
+    const aiScene = geminiScenes?.[idx];
+    const searchKeywords = aiScene?.searchKeywords?.length ? aiScene.searchKeywords : heuristic.searchKeywords;
+    const alternativeKeywords = aiScene?.alternativeKeywords?.length ? aiScene.alternativeKeywords : heuristic.alternativeKeywords;
+    const allQueries = Array.from(/* @__PURE__ */ new Set([...searchKeywords, ...alternativeKeywords]));
+    const searchRes = await searchFootageWithProviderOrder({
+      queries: allQueries,
+      aspectRatio: params.aspectRatio,
+      targetDurationSec: chunk.durationSec,
+      pexelsApiKey: params.pexelsApiKey,
+      pixabayApiKey: params.pixabayApiKey,
+      usedClipIds,
+      usedCreators,
+      cacheRoot: params.cacheRoot,
+      fetchFn: params.fetchFn,
+      skipDnsCheck: params.skipDnsCheck
+    });
+    for (const w of searchRes.warnings) warningSet.add(w);
+    const avatarInfo = resolveAvatarInclusionForScene(idx, chunks.length, avatarMode);
+    const usedFallback = !searchRes.selected;
+    const fallbackReason = usedFallback ? !params.pexelsApiKey && !params.pixabayApiKey ? "No Pexels or Pixabay API key configured; controlled local motion clip fallback will be used." : "Providers returned no matching usable video clips for these keywords." : void 0;
+    scenes.push({
+      sceneId: `scene_${idx + 1}`,
+      sceneIndex: idx,
+      narrationText: chunk.narrationText,
+      startSec: chunk.startSec,
+      endSec: chunk.endSec,
+      estimatedDurationSec: chunk.durationSec,
+      mainSubject: aiScene?.mainSubject || heuristic.mainSubject,
+      searchKeywords,
+      alternativeKeywords,
+      preferredCategory: aiScene?.preferredCategory || heuristic.preferredCategory,
+      visualRequirement: aiScene?.visualRequirement || heuristic.visualRequirement,
+      recommendedClipDurationSec: chunk.durationSec,
+      transitionType: aiScene?.transitionType || heuristic.transitionType,
+      includeAvatar: avatarInfo.includeAvatar,
+      avatarRole: avatarInfo.avatarRole,
+      selectedClip: searchRes.selected,
+      alternativeCandidates: searchRes.alternatives,
+      usedFallback,
+      fallbackReason
+    });
+  }
+  return {
+    title: params.title,
+    aspectRatio: params.aspectRatio,
+    estimatedTotalSec: Number(
+      chunks.reduce((acc, c) => acc + c.durationSec, 0).toFixed(2)
+    ),
+    sceneCount: scenes.length,
+    scenes,
+    missingFootageCount: scenes.filter((s) => !s.selectedClip).length,
+    providerWarnings: Array.from(warningSet),
+    plannerMode,
+    credentialsConfigured: {
+      pexels: Boolean(params.pexelsApiKey),
+      pixabay: Boolean(params.pixabayApiKey)
+    }
+  };
+}
+async function swapDocumentarySceneClip(params) {
+  const usedClipIds = new Set(params.excludeClipIds || []);
+  return searchFootageWithProviderOrder({
+    queries: [params.query.trim()],
+    aspectRatio: params.aspectRatio,
+    targetDurationSec: params.targetDurationSec,
+    pexelsApiKey: params.pexelsApiKey,
+    pixabayApiKey: params.pixabayApiKey,
+    usedClipIds,
+    cacheRoot: params.cacheRoot,
+    fetchFn: params.fetchFn,
+    skipDnsCheck: params.skipDnsCheck
+  });
+}
+
+// server/documentaryRenderer.ts
+import { execFile as execFile4 } from "node:child_process";
+import fs8 from "node:fs/promises";
+import path8 from "node:path";
+import { promisify as promisify4 } from "node:util";
+var execFileAsync4 = promisify4(execFile4);
+function getTargetDimensions(aspectRatio) {
+  if (aspectRatio === "16:9") return { width: 1920, height: 1080 };
+  if (aspectRatio === "1:1") return { width: 1080, height: 1080 };
+  return { width: 1080, height: 1920 };
+}
+function colorGradeFilterForPreset(preset = "teal_amber_cinema") {
+  switch (preset) {
+    case "warm_editorial":
+      return "eq=contrast=1.06:saturation=1.08:brightness=0.01,colorbalance=rs=0.03:gs=0.01:bs=-0.03";
+    case "kodak_soft":
+      return "eq=contrast=1.04:saturation=1.05:brightness=0.02,colorbalance=rs=0.02:gs=0.02:bs=-0.02";
+    case "noir_contrast":
+      return "eq=contrast=1.18:saturation=0.55:brightness=-0.02";
+    case "vibrant_creator":
+      return "eq=contrast=1.08:saturation=1.22:brightness=0.01";
+    case "teal_amber_cinema":
+    default:
+      return "eq=contrast=1.07:saturation=1.09:brightness=0.0,colorbalance=rs=0.02:gs=-0.01:bs=-0.02:rm=0.02:bm=0.03";
+  }
+}
+function escapeAssFilterPath(filePath) {
+  return filePath.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
+}
+function formatAssTimestamp(secRaw) {
+  const sec = Math.max(0, secRaw);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor(sec % 3600 / 60);
+  const s = Math.floor(sec % 60);
+  const cs = Math.min(99, Math.round((sec - Math.floor(sec)) * 100));
+  return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+}
+function escapeAssText(text) {
+  return text.replace(/\\/g, "").replace(/\{/g, "(").replace(/\}/g, ")").replace(/\r?\n/g, " ").trim();
+}
+function buildDocumentaryAssSubtitles(params) {
+  const { width, height } = getTargetDimensions(params.aspectRatio);
+  const hasDevanagari = params.scenes.some((s) => /[\u0900-\u097F]/.test(s.narrationText));
+  const fontName = hasDevanagari ? "Noto Sans Devanagari" : "Noto Sans";
+  const style = params.captionStyle || "ass_word_highlight";
+  const fontSize = params.aspectRatio === "9:16" ? style === "clean_minimal" ? 54 : 60 : params.aspectRatio === "16:9" ? 52 : 54;
+  const marginV = params.aspectRatio === "9:16" ? 320 : params.aspectRatio === "16:9" ? 88 : 115;
+  const marginSide = params.aspectRatio === "16:9" ? 140 : 72;
+  const primaryCol = style === "clean_minimal" ? "&H00ECF3F6" : "&H0066D1FF";
+  const secondaryCol = "&H00ECF3F6";
+  const outlineCol = "&H00141412";
+  const backCol = style === "editorial_lower_third" ? "&HCC17191A" : "&H90141412";
+  const borderStyle = style === "editorial_lower_third" ? 3 : 1;
+  const header = `[Script Info]
+ScriptType: v4.00+
+PlayResX: ${width}
+PlayResY: ${height}
+ScaledBorderAndShadow: yes
+WrapStyle: 1
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: DocCap,${fontName},${fontSize},${primaryCol},${secondaryCol},${outlineCol},${backCol},-1,0,0,0,100,100,0,0,${borderStyle},3.2,1.6,2,${marginSide},${marginSide},${marginV},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+`;
+  const events = [];
+  const wordsPerWindow = params.aspectRatio === "9:16" ? 5 : 7;
+  for (const scene of params.scenes) {
+    const words = escapeAssText(scene.narrationText).split(/\s+/).filter(Boolean);
+    if (!words.length) continue;
+    const totalDur = Math.max(0.6, scene.endSec - scene.startSec);
+    const groups = [];
+    for (let i = 0; i < words.length; i += wordsPerWindow) {
+      groups.push(words.slice(i, i + wordsPerWindow));
+    }
+    const totalWords = words.length;
+    let cursorSec = scene.startSec;
+    for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+      const grp = groups[gIdx];
+      const isLastGroup = gIdx === groups.length - 1;
+      const grpDur = isLastGroup ? Math.max(0.35, scene.endSec - cursorSec) : Math.max(0.35, grp.length / totalWords * totalDur);
+      const grpEnd = isLastGroup ? scene.endSec : Math.min(scene.endSec, cursorSec + grpDur);
+      if (style === "ass_word_highlight") {
+        const totalCs = Math.max(12, Math.round((grpEnd - cursorSec) * 100));
+        const charWeights = grp.map((w) => Math.max(2, w.length));
+        const sumChars = charWeights.reduce((a, b) => a + b, 0);
+        let usedCs = 0;
+        const kParts = grp.map((w, wIdx) => {
+          const isLastWord = wIdx === grp.length - 1;
+          const cs = isLastWord ? Math.max(8, totalCs - usedCs) : Math.max(8, Math.round(charWeights[wIdx] / sumChars * totalCs));
+          usedCs += cs;
+          return `{\\kf${cs}}${w}`;
+        });
+        events.push(
+          `Dialogue: 0,${formatAssTimestamp(cursorSec)},${formatAssTimestamp(grpEnd)},DocCap,,0,0,0,,${kParts.join(" ")}`
+        );
+      } else {
+        events.push(
+          `Dialogue: 0,${formatAssTimestamp(cursorSec)},${formatAssTimestamp(grpEnd)},DocCap,,0,0,0,,${grp.join(" ")}`
+        );
+      }
+      cursorSec = grpEnd;
+    }
+  }
+  return header + events.join("\n") + "\n";
+}
+async function synthesizeLocalAmbientBedWav(params) {
+  await fs8.mkdir(path8.dirname(params.outputWavPath), { recursive: true });
+  const dur = Math.max(5, Math.min(180, Math.ceil(params.durationSec || 32)));
+  let expr = "";
+  if (params.mood === "tech_pulse") {
+    expr = "0.045*sin(2*PI*110*t)*(0.55+0.45*sin(2*PI*2*t))+0.03*sin(2*PI*165*t)*(0.5+0.5*sin(2*PI*4*t))+0.02*sin(2*PI*220*t)*(0.5+0.5*sin(2*PI*t/2))";
+  } else if (params.mood === "minimal_acoustic") {
+    expr = "0.045*sin(2*PI*146.83*t)*(0.6+0.4*sin(2*PI*t/3.2))+0.035*sin(2*PI*220*t)*(0.55+0.45*sin(2*PI*t/2.4))+0.02*sin(2*PI*293.66*t)*(0.5+0.5*sin(2*PI*t/4.1))";
+  } else {
+    expr = "0.05*sin(2*PI*98*t)*(0.6+0.4*sin(2*PI*t/3.5))+0.035*sin(2*PI*146.83*t)*(0.55+0.45*sin(2*PI*t/2.8))+0.022*sin(2*PI*196*t)*(0.5+0.5*sin(2*PI*t/4.5))";
+  }
+  await execFileAsync4(
+    "ffmpeg",
+    [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      `aevalsrc=${expr}:s=48000:c=stereo:d=${dur}`,
+      "-af",
+      `lowpass=f=1400,afade=t=in:st=0:d=1.2,afade=t=out:st=${Math.max(1, dur - 1.5)}:d=1.5`,
+      "-c:a",
+      "pcm_s16le",
+      params.outputWavPath
+    ],
+    { timeout: 2e4 }
+  );
+}
+async function prepareNormalizedSceneSegment(params) {
+  const { width, height } = getTargetDimensions(params.aspectRatio);
+  const segDur = Math.max(1.2, Number(params.targetSegDurationSec.toFixed(2)));
+  const grade = colorGradeFilterForPreset(params.colorGrade);
+  const hasValidVideo = Boolean(params.clipDiskPath);
+  const hasAvatarPip = Boolean(params.scene.includeAvatar && params.portraitDiskPath);
+  const args = ["-y"];
+  if (hasValidVideo && params.clipDiskPath) {
+    const clipDur = params.clipDurationSec || 5;
+    if (clipDur < segDur + 0.15) {
+      args.push("-stream_loop", "-1");
+    } else {
+      const maxOffset = Math.max(0, clipDur - segDur - 0.2);
+      const offset = Number(Math.min(maxOffset, params.scene.sceneIndex % 3 * 0.6).toFixed(2));
+      if (offset > 0.1) args.push("-ss", String(offset));
+    }
+    args.push("-i", params.clipDiskPath);
+  } else {
+    const palettes = [
+      ["0x101824", "0x1e2f3d"],
+      ["0x1b1a17", "0x2d2821"],
+      ["0x12211d", "0x233830"],
+      ["0x1f1826", "0x33273d"]
+    ];
+    const pal = palettes[params.scene.sceneIndex % palettes.length];
+    const gW = Math.max(180, Math.round(width / 3 / 2) * 2);
+    const gH = Math.max(180, Math.round(height / 3 / 2) * 2);
+    args.push(
+      "-f",
+      "lavfi",
+      "-i",
+      `gradients=s=${gW}x${gH}:r=30:c0=${pal[0]}:c1=${pal[1]}:speed=0.04`
+    );
+  }
+  if (hasAvatarPip && params.portraitDiskPath) {
+    args.push("-loop", "1", "-i", params.portraitDiskPath);
+  }
+  const baseChain = hasValidVideo ? `[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=30,${grade}` : `[0:v]scale=${width}:${height}:flags=bilinear,setsar=1,fps=30,${grade}`;
+  let filterComplex = "";
+  if (hasAvatarPip) {
+    const pipW = params.aspectRatio === "16:9" ? 280 : 240;
+    const pipH = params.aspectRatio === "16:9" ? 280 : 280;
+    const marginX = params.aspectRatio === "16:9" ? 48 : 36;
+    const marginY = params.aspectRatio === "9:16" ? 440 : 120;
+    filterComplex = `${baseChain}[bg];[1:v]scale=${pipW}:${pipH}:force_original_aspect_ratio=increase,crop=${pipW}:${pipH},setsar=1,format=rgba,pad=${pipW + 8}:${pipH + 8}:4:4:color=#D8B36A@0.9[pip];[bg][pip]overlay=W-w-${marginX}:H-h-${marginY}:shortest=1,format=yuv420p[vout]`;
+  } else {
+    filterComplex = `${baseChain},format=yuv420p[vout]`;
+  }
+  args.push(
+    "-t",
+    String(segDur),
+    "-filter_complex",
+    filterComplex,
+    "-map",
+    "[vout]",
+    "-an",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "ultrafast",
+    "-crf",
+    "17",
+    "-r",
+    "30",
+    "-video_track_timescale",
+    "15360",
+    params.outputSegmentPath
+  );
+  await execFileAsync4("ffmpeg", args, { timeout: 45e3 });
+  return { usedFallback: !hasValidVideo };
+}
+async function concatSegmentsWithSmoothTransitions(params) {
+  if (params.segmentPaths.length === 1) {
+    await fs8.copyFile(params.segmentPaths[0], params.outputVideoPath);
+    return;
+  }
+  try {
+    const args = ["-y"];
+    for (const p of params.segmentPaths) {
+      args.push("-i", p);
+    }
+    const filterParts = [];
+    let currentLabel = "[0:v]";
+    let timelineCursor = params.segmentDurations[0];
+    for (let i = 1; i < params.segmentPaths.length; i++) {
+      const tr = params.transitions[i];
+      const fadeDur = tr === "dissolve" ? 0.28 : tr === "fade" ? 0.32 : 0.05;
+      const clampedFade = Math.min(fadeDur, Math.max(0.04, params.segmentDurations[i] * 0.25));
+      const offset = Number(Math.max(0.1, timelineCursor - clampedFade).toFixed(3));
+      const nextLabel = i === params.segmentPaths.length - 1 ? "[vcat]" : `[vx${i}]`;
+      const xfadeType = tr === "fade" ? "fadeblack" : "fade";
+      filterParts.push(
+        `${currentLabel}[${i}:v]xfade=transition=${xfadeType}:duration=${clampedFade.toFixed(2)}:offset=${offset}${nextLabel}`
+      );
+      currentLabel = nextLabel;
+      timelineCursor = offset + params.segmentDurations[i];
+    }
+    args.push(
+      "-filter_complex",
+      filterParts.join(";"),
+      "-map",
+      "[vcat]",
+      "-an",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-crf",
+      "17",
+      "-pix_fmt",
+      "yuv420p",
+      "-r",
+      "30",
+      params.outputVideoPath
+    );
+    await execFileAsync4("ffmpeg", args, { timeout: 9e4 });
+    return;
+  } catch {
+    const concatListPath = path8.join(params.workDir, "concat.txt");
+    const lines = params.segmentPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n");
+    await fs8.writeFile(concatListPath, lines);
+    await execFileAsync4(
+      "ffmpeg",
+      ["-y", "-f", "concat", "-safe", "0", "-i", concatListPath, "-c", "copy", params.outputVideoPath],
+      { timeout: 6e4 }
+    );
+  }
+}
+async function validateRenderedDocumentaryMp4(params) {
+  const target = getTargetDimensions(params.expectedAspectRatio);
+  try {
+    const { stdout } = await execFileAsync4(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,width,height,r_frame_rate:format=duration",
+        "-of",
+        "json",
+        params.videoPath
+      ],
+      { timeout: 1e4 }
+    );
+    const parsed = JSON.parse(stdout || "{}");
+    const vStream = parsed.streams?.find((s) => s.codec_type === "video");
+    const aStream = parsed.streams?.find((s) => s.codec_type === "audio");
+    const hasVideoStream = Boolean(vStream?.width && vStream?.height);
+    const hasAudioStream = Boolean(aStream);
+    const width = vStream?.width || 0;
+    const height = vStream?.height || 0;
+    const durationSec = Number.parseFloat(parsed.format?.duration || "0") || 0;
+    let fps = 0;
+    if (vStream?.r_frame_rate && vStream.r_frame_rate.includes("/")) {
+      const [n, d] = vStream.r_frame_rate.split("/").map(Number);
+      if (d > 0) fps = Number((n / d).toFixed(2));
+    }
+    let nonBlackChecked = false;
+    let blackWarning = "";
+    try {
+      const { stderr } = await execFileAsync4(
+        "ffmpeg",
+        ["-i", params.videoPath, "-vf", "blackdetect=d=2.0:pix_th=0.08", "-an", "-f", "null", "-"],
+        { timeout: 2e4 }
+      );
+      nonBlackChecked = true;
+      const matches = stderr.match(/black_duration:([0-9.]+)/g) || [];
+      const maxBlack = matches.reduce((mx, m) => Math.max(mx, Number(m.split(":")[1]) || 0), 0);
+      if (maxBlack > Math.max(3, durationSec * 0.45)) {
+        blackWarning = `Detected extended black interval (${maxBlack.toFixed(1)}s).`;
+      }
+    } catch {
+      nonBlackChecked = false;
+    }
+    const minDur = params.minDurationSec ?? 4;
+    const passed = hasVideoStream && (!params.expectAudio || hasAudioStream) && width === target.width && height === target.height && durationSec >= minDur && fps >= 24 && !blackWarning;
+    const notes = passed ? `Verified ${width}x${height} @ ${fps}fps, ${durationSec.toFixed(1)}s${hasAudioStream ? " with audio" : ""}.` : blackWarning || `Validation mismatch (video=${hasVideoStream}, audio=${hasAudioStream}, ${width}x${height}, ${durationSec.toFixed(1)}s).`;
+    return {
+      passed,
+      hasVideoStream,
+      hasAudioStream,
+      width,
+      height,
+      durationSec: Number(durationSec.toFixed(2)),
+      fps,
+      nonBlackChecked,
+      notes
+    };
+  } catch (err) {
+    return {
+      passed: false,
+      hasVideoStream: false,
+      hasAudioStream: false,
+      width: 0,
+      height: 0,
+      durationSec: 0,
+      fps: 0,
+      nonBlackChecked: false,
+      notes: err?.message || "Quality verification failed."
+    };
+  }
+}
+async function renderDocumentaryVideoFFmpeg(params) {
+  const workDir = path8.join(
+    path8.dirname(params.outputVideoPath),
+    `doc_work_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+  );
+  await fs8.mkdir(workDir, { recursive: true });
+  await fs8.mkdir(path8.dirname(params.outputVideoPath), { recursive: true });
+  await fs8.mkdir(path8.dirname(params.outputThumbPath), { recursive: true });
+  try {
+    params.onStage?.("assembling_video", `Normalizing ${params.scenes.length} documentary scenes`);
+    const count = params.scenes.length;
+    const segmentPaths = new Array(count);
+    const segmentDurations = new Array(count);
+    const transitions = new Array(count);
+    let fallbackSceneCount = 0;
+    let completedCount = 0;
+    let nextIdx = 0;
+    const workerCount = Math.min(2, Math.max(1, count));
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const i = nextIdx++;
+          if (i >= count) break;
+          const scene = params.scenes[i];
+          const tr = scene.transitionType || "cut";
+          const overlapCompensation = i > 0 ? tr === "dissolve" ? 0.28 : tr === "fade" ? 0.32 : 0.05 : 0;
+          const targetSegDur = Math.max(1.4, scene.estimatedDurationSec + overlapCompensation);
+          const clipPath = params.clipDiskPaths[i];
+          let validClipPath;
+          let clipDur;
+          if (clipPath) {
+            const probe = await validateVideoFileWithFfprobe(clipPath);
+            if (probe.valid) {
+              validClipPath = clipPath;
+              clipDur = probe.durationSec;
+            }
+          }
+          const segOut = path8.join(workDir, `seg_${String(i).padStart(2, "0")}.mp4`);
+          const prep = await prepareNormalizedSceneSegment({
+            scene,
+            clipDiskPath: validClipPath,
+            clipDurationSec: clipDur,
+            portraitDiskPath: params.portraitDiskPath,
+            aspectRatio: params.aspectRatio,
+            colorGrade: params.colorGrade || "teal_amber_cinema",
+            targetSegDurationSec: targetSegDur,
+            outputSegmentPath: segOut
+          });
+          if (prep.usedFallback) fallbackSceneCount++;
+          segmentPaths[i] = segOut;
+          segmentDurations[i] = targetSegDur;
+          transitions[i] = tr;
+          completedCount++;
+          params.onStage?.(
+            "assembling_video",
+            `Normalized ${completedCount} of ${count} documentary scenes`
+          );
+        }
+      })
+    );
+    params.onStage?.("assembling_video", "Joining documentary scenes with smooth transitions");
+    const assembledVideoPath = path8.join(workDir, "assembled_silent.mp4");
+    await concatSegmentsWithSmoothTransitions({
+      segmentPaths,
+      segmentDurations,
+      transitions,
+      workDir,
+      outputVideoPath: assembledVideoPath
+    });
+    const totalTimelineSec = params.scenes.reduce((sum, s) => sum + s.estimatedDurationSec, 0);
+    let assPath = null;
+    if (params.subtitlesEnabled) {
+      params.onStage?.("generating_captions", "Synchronizing dynamic animated captions");
+      const assContent = buildDocumentaryAssSubtitles({
+        scenes: params.scenes,
+        aspectRatio: params.aspectRatio,
+        captionStyle: params.captionStyle || "ass_word_highlight"
+      });
+      assPath = path8.join(workDir, "captions.ass");
+      await fs8.writeFile(assPath, assContent, "utf-8");
+    }
+    const musicMood = params.musicMood || "warm_investigative";
+    let musicBedPath = null;
+    if (musicMood !== "off") {
+      params.onStage?.("mixing_audio", "Mastering narration and ducked documentary music bed");
+      musicBedPath = path8.join(workDir, "ambient_bed.wav");
+      await synthesizeLocalAmbientBedWav({
+        mood: musicMood,
+        durationSec: Math.ceil(totalTimelineSec) + 2,
+        outputWavPath: musicBedPath
+      });
+    } else if (params.audioPath) {
+      params.onStage?.("mixing_audio", "Mastering narration audio track");
+    }
+    params.onStage?.("encoding_mp4", "Encoding final H.264 documentary MP4");
+    const masterArgs = ["-y", "-i", assembledVideoPath];
+    let audioInputIdx = -1;
+    let musicInputIdx = -1;
+    if (params.audioPath) {
+      audioInputIdx = 1;
+      masterArgs.push("-i", params.audioPath);
+      if (musicBedPath) {
+        musicInputIdx = 2;
+        masterArgs.push("-i", musicBedPath);
+      }
+    } else if (musicBedPath) {
+      musicInputIdx = 1;
+      masterArgs.push("-i", musicBedPath);
+    }
+    const vFilters = [];
+    if (assPath) {
+      vFilters.push(`ass='${escapeAssFilterPath(assPath)}'`);
+    }
+    if (params.aiDisclosureWatermark) {
+      const wm = (params.watermarkText || "TwinCatch Documentary").replace(/[:'\\]/g, "").slice(0, 42);
+      vFilters.push(
+        `drawtext=text='${wm}':fontsize=20:fontcolor=white@0.65:x=w-tw-28:y=26:box=1:boxcolor=black@0.35:boxborderw=6`
+      );
+    }
+    const filterComplexParts = [];
+    if (vFilters.length > 0) {
+      filterComplexParts.push(`[0:v]${vFilters.join(",")}[vfinal]`);
+    }
+    let audioMapArg = "";
+    if (audioInputIdx !== -1 && musicInputIdx !== -1) {
+      filterComplexParts.push(
+        `[${audioInputIdx}:a]aresample=48000:async=1,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asplit=2[voice_main][voice_sc];[${musicInputIdx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume=0.22[bed_raw];[bed_raw][voice_sc]sidechaincompress=threshold=0.025:ratio=4:attack=35:release=350,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[bed_ducked];[voice_main][bed_ducked]amix=inputs=2:duration=first:dropout_transition=2[afinal]`
+      );
+      audioMapArg = "[afinal]";
+    } else if (audioInputIdx !== -1) {
+      filterComplexParts.push(
+        `[${audioInputIdx}:a]aresample=48000:async=1,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[afinal]`
+      );
+      audioMapArg = "[afinal]";
+    } else if (musicInputIdx !== -1) {
+      filterComplexParts.push(
+        `[${musicInputIdx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume=0.35[afinal]`
+      );
+      audioMapArg = "[afinal]";
+    }
+    if (filterComplexParts.length > 0) {
+      masterArgs.push("-filter_complex", filterComplexParts.join(";"));
+      masterArgs.push("-map", vFilters.length > 0 ? "[vfinal]" : "0:v");
+    } else {
+      masterArgs.push("-map", "0:v");
+    }
+    if (audioMapArg) {
+      masterArgs.push("-map", audioMapArg, "-c:a", "aac", "-b:a", "192k", "-shortest");
+    } else {
+      masterArgs.push("-an");
+    }
+    masterArgs.push(
+      "-c:v",
+      "libx264",
+      "-preset",
+      "veryfast",
+      "-crf",
+      "20",
+      "-pix_fmt",
+      "yuv420p",
+      "-movflags",
+      "+faststart",
+      params.outputVideoPath
+    );
+    await execFileAsync4("ffmpeg", masterArgs, { timeout: 9e4 });
+    await execFileAsync4(
+      "ffmpeg",
+      [
+        "-y",
+        "-ss",
+        String(Math.min(1.8, Math.max(0.2, totalTimelineSec * 0.1))),
+        "-i",
+        params.outputVideoPath,
+        "-frames:v",
+        "1",
+        "-q:v",
+        "3",
+        params.outputThumbPath
+      ],
+      { timeout: 15e3 }
+    );
+    params.onStage?.("validating_output", "Verifying rendered MP4 streams and playability");
+    const quality = await validateRenderedDocumentaryMp4({
+      videoPath: params.outputVideoPath,
+      expectAudio: Boolean(params.audioPath || musicBedPath),
+      expectedAspectRatio: params.aspectRatio,
+      minDurationSec: Math.max(3, totalTimelineSec - 3.5)
+    });
+    return {
+      durationSec: quality.durationSec || Number(totalTimelineSec.toFixed(2)),
+      fallbackSceneCount,
+      realFootageSceneCount: Math.max(0, params.scenes.length - fallbackSceneCount),
+      quality
+    };
+  } finally {
+    await fs8.rm(workDir, { recursive: true, force: true }).catch(() => {
+    });
+  }
+}
+
+// server/providerSecrets.ts
+import fs9 from "node:fs/promises";
+import path9 from "node:path";
+var DEFAULT_SECRETS_FILE = path9.resolve(process.cwd(), "data", "provider-secrets.json");
+var vaultWriteQueue = Promise.resolve();
+function serializeVaultWrite(fn) {
+  const next = vaultWriteQueue.then(fn, fn);
+  vaultWriteQueue = next.then(
+    () => void 0,
+    () => void 0
+  );
+  return next;
+}
+function getSecretsFilePath(customFilePath) {
+  return customFilePath ? path9.resolve(customFilePath) : DEFAULT_SECRETS_FILE;
+}
+function normalizeOwnerBucket(ownerKey) {
+  if (ownerKey && /^[a-zA-Z0-9_-]{8,64}$/.test(ownerKey)) {
+    return ownerKey;
+  }
+  return "__default__";
+}
+function maskSecretKey(rawKey) {
+  const trimmed = (rawKey || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.length <= 6) {
+    return "\u2022\u2022\u2022\u2022" + trimmed.slice(-2);
+  }
+  return `\u2022\u2022\u2022\u2022${trimmed.slice(-4)}`;
+}
+async function readSecretsLedger(customFilePath) {
+  const filePath = getSecretsFilePath(customFilePath);
+  try {
+    const raw = await fs9.readFile(filePath, "utf-8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+async function writeSecretsLedger(ledger, customFilePath) {
+  const filePath = getSecretsFilePath(customFilePath);
+  await fs9.mkdir(path9.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${Date.now()}.tmp`;
+  await fs9.writeFile(tmpPath, JSON.stringify(ledger, null, 2), { mode: 384 });
+  await fs9.rename(tmpPath, filePath);
+}
+async function resolvePersonalGeminiApiKey(ownerKey, customFilePath) {
+  if (!ownerKey) {
+    return { apiKey: null, isPersonalByo: false, maskedKey: "" };
+  }
+  const ledger = await readSecretsLedger(customFilePath);
+  const bucket = ledger[normalizeOwnerBucket(ownerKey)];
+  const saved = bucket?.geminiApiKey?.trim();
+  if (saved) {
+    return { apiKey: saved, isPersonalByo: true, maskedKey: maskSecretKey(saved) };
+  }
+  return { apiKey: null, isPersonalByo: false, maskedKey: "" };
+}
+async function getPersonalGeminiCredentialStatus(ownerKey, customFilePath) {
+  if (!ownerKey) {
+    return { configured: false, maskedKey: "", lastTestedAt: null };
+  }
+  const ledger = await readSecretsLedger(customFilePath);
+  const bucket = ledger[normalizeOwnerBucket(ownerKey)];
+  const saved = bucket?.geminiApiKey?.trim();
+  return {
+    configured: Boolean(saved),
+    maskedKey: maskSecretKey(saved),
+    lastTestedAt: bucket?.geminiTest?.testedAt || null,
+    lastTestOk: bucket?.geminiTest?.ok,
+    lastTestMessage: bucket?.geminiTest?.message
+  };
+}
+async function setPersonalGeminiApiKey(params) {
+  const cleaned = (params.apiKey || "").trim();
+  if (cleaned.length > 512) {
+    throw new Error("API key exceeds maximum allowed length.");
+  }
+  return serializeVaultWrite(async () => {
+    const ledger = await readSecretsLedger(params.customFilePath);
+    const key = normalizeOwnerBucket(params.ownerKey);
+    const existing = ledger[key] || { updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+    if (cleaned) {
+      existing.geminiApiKey = cleaned;
+    } else {
+      delete existing.geminiApiKey;
+    }
+    delete existing.geminiTest;
+    existing.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    ledger[key] = existing;
+    await writeSecretsLedger(ledger, params.customFilePath);
+    return getPersonalGeminiCredentialStatus(params.ownerKey, params.customFilePath);
+  });
+}
+async function recordPersonalGeminiTestResult(params) {
+  return serializeVaultWrite(async () => {
+    const ledger = await readSecretsLedger(params.customFilePath);
+    const key = normalizeOwnerBucket(params.ownerKey);
+    const existing = ledger[key] || { updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+    existing.geminiTest = {
+      testedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      ok: params.ok,
+      message: params.message.slice(0, 240)
+    };
+    existing.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    ledger[key] = existing;
+    await writeSecretsLedger(ledger, params.customFilePath);
+    return getPersonalGeminiCredentialStatus(params.ownerKey, params.customFilePath);
+  });
+}
+async function resolveFootageApiKey(provider, sessionId, customFilePath) {
+  const ledger = await readSecretsLedger(customFilePath);
+  const bucket = ledger[normalizeOwnerBucket(sessionId)];
+  const sessionKey = provider === "pexels" ? bucket?.pexelsApiKey?.trim() : bucket?.pixabayApiKey?.trim();
+  if (sessionKey) {
+    return { apiKey: sessionKey, source: "session" };
+  }
+  const envKey = provider === "pexels" ? (process.env.PEXELS_API_KEY || "").trim() : (process.env.PIXABAY_API_KEY || "").trim();
+  if (envKey && !/^MY_|^YOUR_/i.test(envKey)) {
+    return { apiKey: envKey, source: "env" };
+  }
+  return { apiKey: null, source: "none" };
+}
+async function setSessionFootageApiKey(params) {
+  const cleaned = (params.apiKey || "").trim();
+  if (cleaned.length > 512) {
+    throw new Error("API key exceeds maximum allowed length.");
+  }
+  return serializeVaultWrite(async () => {
+    const ledger = await readSecretsLedger(params.customFilePath);
+    const key = normalizeOwnerBucket(params.sessionId);
+    const existing = ledger[key] || { updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+    if (params.provider === "pexels") {
+      if (cleaned) {
+        existing.pexelsApiKey = cleaned;
+      } else {
+        delete existing.pexelsApiKey;
+      }
+      delete existing.pexelsTest;
+    } else {
+      if (cleaned) {
+        existing.pixabayApiKey = cleaned;
+      } else {
+        delete existing.pixabayApiKey;
+      }
+      delete existing.pixabayTest;
+    }
+    existing.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    ledger[key] = existing;
+    await writeSecretsLedger(ledger, params.customFilePath);
+    return getFootageCredentialsSummary(params.sessionId, params.customFilePath);
+  });
+}
+async function recordFootageCredentialTestResult(params) {
+  return serializeVaultWrite(async () => {
+    const ledger = await readSecretsLedger(params.customFilePath);
+    const key = normalizeOwnerBucket(params.sessionId);
+    const existing = ledger[key] || { updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+    const testInfo = {
+      testedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      ok: params.ok,
+      message: params.message.slice(0, 240)
+    };
+    if (params.provider === "pexels") existing.pexelsTest = testInfo;
+    else existing.pixabayTest = testInfo;
+    existing.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    ledger[key] = existing;
+    await writeSecretsLedger(ledger, params.customFilePath);
+    return getFootageCredentialsSummary(params.sessionId, params.customFilePath);
+  });
+}
+async function getFootageCredentialsSummary(sessionId, customFilePath) {
+  const ledger = await readSecretsLedger(customFilePath);
+  const bucket = ledger[normalizeOwnerBucket(sessionId)];
+  const pexelsRes = await resolveFootageApiKey("pexels", sessionId, customFilePath);
+  const pixabayRes = await resolveFootageApiKey("pixabay", sessionId, customFilePath);
+  const pexels = {
+    provider: "pexels",
+    configured: Boolean(pexelsRes.apiKey),
+    source: pexelsRes.source,
+    maskedKey: maskSecretKey(pexelsRes.apiKey),
+    lastTestedAt: bucket?.pexelsTest?.testedAt || null,
+    lastTestOk: bucket?.pexelsTest?.ok,
+    lastTestMessage: bucket?.pexelsTest?.message
+  };
+  const pixabay = {
+    provider: "pixabay",
+    configured: Boolean(pixabayRes.apiKey),
+    source: pixabayRes.source,
+    maskedKey: maskSecretKey(pixabayRes.apiKey),
+    lastTestedAt: bucket?.pixabayTest?.testedAt || null,
+    lastTestOk: bucket?.pixabayTest?.ok,
+    lastTestMessage: bucket?.pixabayTest?.message
+  };
+  return { pexels, pixabay };
+}
+
+// server/documentaryRunner.ts
+var ACTIVE_RENDER_JOBS = /* @__PURE__ */ new Map();
+var STAGE_META = {
+  planning_scenes: { label: "Planning Documentary Scenes", stepIndex: 1, pct: 8 },
+  generating_voiceover: { label: "Generating Narration Voiceover", stepIndex: 2, pct: 20 },
+  searching_footage: { label: "Searching Pexels & Pixabay Footage", stepIndex: 3, pct: 34 },
+  downloading_clips: { label: "Downloading & Validating Video Clips", stepIndex: 4, pct: 50 },
+  assembling_video: { label: "Assembling Multi-Clip Timeline", stepIndex: 5, pct: 64 },
+  generating_captions: { label: "Generating Dynamic ASS Captions", stepIndex: 6, pct: 74 },
+  mixing_audio: { label: "Mixing Narration & Ducked Music Bed", stepIndex: 7, pct: 84 },
+  encoding_mp4: { label: "Encoding Final Documentary MP4", stepIndex: 8, pct: 92 },
+  validating_output: { label: "Running FFprobe Quality Checks", stepIndex: 9, pct: 97 },
+  completed: { label: "Completed", stepIndex: 9, pct: 100 },
+  failed: { label: "Failed", stepIndex: 0, pct: 0 }
+};
+function updateJobProgress(jobId, stage, detail, extra) {
+  const prev = ACTIVE_RENDER_JOBS.get(jobId);
+  const meta = STAGE_META[stage];
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const next = {
+    jobId,
+    stage,
+    stageLabel: meta.label,
+    stepIndex: meta.stepIndex,
+    totalSteps: 9,
+    pct: meta.pct,
+    detail,
+    startedAt: prev?.startedAt || now,
+    updatedAt: now,
+    ...extra
+  };
+  ACTIVE_RENDER_JOBS.set(jobId, next);
+  if (ACTIVE_RENDER_JOBS.size > 40) {
+    const oldest = ACTIVE_RENDER_JOBS.keys().next().value;
+    if (oldest) ACTIVE_RENDER_JOBS.delete(oldest);
+  }
+}
 function resolveMode(req) {
   const header = req.headers["x-workspace-mode"];
   const q = req.query.mode;
   if (header === "demo" || q === "demo") return "demo";
   return "live";
 }
+function resolvePortraitDiskPath(mediaUrl) {
+  if (!mediaUrl) return void 0;
+  if (mediaUrl.startsWith("/api/media/demo/")) {
+    return path10.join(DEMO_ASSETS_DIR, path10.basename(mediaUrl));
+  }
+  if (mediaUrl.startsWith("/api/media/uploads/")) {
+    return path10.join(UPLOADS_DIR, path10.basename(mediaUrl));
+  }
+  return void 0;
+}
+function resolveAudioDiskPath(mediaUrl) {
+  if (!mediaUrl) return void 0;
+  if (mediaUrl.startsWith("/api/media/audio/")) {
+    return path10.join(AUDIO_DIR, path10.basename(mediaUrl));
+  }
+  if (mediaUrl.startsWith("/api/media/uploads/")) {
+    return path10.join(UPLOADS_DIR, path10.basename(mediaUrl));
+  }
+  return void 0;
+}
+function rescaleScenesToAudioDuration(scenes, actualAudioDurationSec) {
+  if (!scenes.length || actualAudioDurationSec <= 2) return scenes;
+  const currentTotal = scenes.reduce((s, sc) => s + sc.estimatedDurationSec, 0) || actualAudioDurationSec;
+  const scale = actualAudioDurationSec / currentTotal;
+  let cursor = 0;
+  return scenes.map((sc, idx) => {
+    const isLast = idx === scenes.length - 1;
+    const rawDur = sc.estimatedDurationSec * scale;
+    const dur = isLast ? Number(Math.max(1.4, actualAudioDurationSec - cursor).toFixed(2)) : Number(Math.max(1.4, rawDur).toFixed(2));
+    const startSec = Number(cursor.toFixed(2));
+    const endSec = isLast ? Number(actualAudioDurationSec.toFixed(2)) : Number((cursor + dur).toFixed(2));
+    cursor = endSec;
+    return {
+      ...sc,
+      startSec,
+      endSec,
+      estimatedDurationSec: Number(Math.max(1.4, endSec - startSec).toFixed(2))
+    };
+  });
+}
+async function registerDocumentaryRoutes(app) {
+  const clipsStaticDir = path10.join(FOOTAGE_CACHE_ROOT, "clips");
+  await fs10.mkdir(clipsStaticDir, { recursive: true });
+  app.use("/api/media/footage-cache", express.static(clipsStaticDir));
+  app.get("/api/footage/credentials", async (req, res) => {
+    try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      const ownerKey = resolveAccountOwnerKey(authUser, resolveSessionId(req));
+      const summary = await getFootageCredentialsSummary(ownerKey);
+      res.json(summary);
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Failed to read footage credentials." });
+    }
+  });
+  app.put("/api/footage/credentials", async (req, res) => {
+    try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      const ownerKey = resolveAccountOwnerKey(authUser, resolveSessionId(req));
+      const provider = req.body?.provider;
+      if (provider !== "pexels" && provider !== "pixabay") {
+        return res.status(400).json({ error: 'Provider must be "pexels" or "pixabay".' });
+      }
+      const apiKey = String(req.body?.apiKey || "");
+      const summary = await setSessionFootageApiKey({
+        sessionId: ownerKey,
+        provider,
+        apiKey
+      });
+      const mode = resolveMode(req);
+      const state = await readWorkspace(mode, ownerKey);
+      appendAuditLog(state, {
+        actor: state.twin.personality.creatorName || authUser?.displayName || "Creator",
+        category: "security",
+        action: apiKey.trim() ? `Saved ${provider.toUpperCase()} API Key (Server-Only)` : `Cleared Session ${provider.toUpperCase()} API Key`,
+        detail: `Credential updated cleanly in isolated server store (masked).`
+      });
+      await writeWorkspace(mode, state, ownerKey);
+      res.json(summary);
+    } catch (err) {
+      res.status(400).json({ error: err.message || "Could not update footage API key." });
+    }
+  });
+  app.post("/api/footage/credentials/test", async (req, res) => {
+    try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      const ownerKey = resolveAccountOwnerKey(authUser, resolveSessionId(req));
+      const provider = req.body?.provider;
+      if (provider !== "pexels" && provider !== "pixabay") {
+        return res.status(400).json({ error: 'Provider must be "pexels" or "pixabay".' });
+      }
+      const candidateRaw = typeof req.body?.apiKey === "string" ? req.body.apiKey.trim() : "";
+      let keyToTest = candidateRaw;
+      if (!keyToTest) {
+        const resolved = await resolveFootageApiKey(provider, ownerKey);
+        keyToTest = resolved.apiKey || "";
+      }
+      if (!keyToTest) {
+        return res.status(400).json({
+          error: `No ${provider} API key saved in this account/session or server environment.`
+        });
+      }
+      const testRes = await testFootageProviderApiKey({
+        provider,
+        apiKey: keyToTest
+      });
+      const summary = await recordFootageCredentialTestResult({
+        sessionId: ownerKey,
+        provider,
+        ok: testRes.ok,
+        message: testRes.message
+      });
+      res.json({
+        ok: testRes.ok,
+        message: testRes.message,
+        credentials: summary
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Footage API test failed." });
+    }
+  });
+  app.get("/api/footage/cache", async (_req, res) => {
+    try {
+      const clips = await listCachedFootageMetadata();
+      res.json({ clips });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+  app.delete("/api/footage/cache/:clipId", async (req, res) => {
+    try {
+      const safeId = req.params.clipId.replace(/[^a-zA-Z0-9_-]/g, "_");
+      const deleted = await deleteCachedFootageClip(safeId);
+      if (!deleted) return res.status(404).json({ error: "Cached clip not found." });
+      res.json({ ok: true, clipId: safeId });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+  app.post("/api/studio/plan-documentary", async (req, res) => {
+    try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      const ownerKey = resolveAccountOwnerKey(authUser, resolveSessionId(req));
+      const {
+        title,
+        scriptText,
+        language,
+        targetDurationSec,
+        aspectRatio,
+        avatarPlacement,
+        genre,
+        writingStyle
+      } = req.body;
+      const words = String(scriptText || "").trim().split(/\s+/).filter(Boolean).length;
+      const dur = Math.max(20, Math.min(120, Number(targetDurationSec) || Math.round(words / 2.2) || 32));
+      const pexels = await resolveFootageApiKey("pexels", ownerKey);
+      const pixabay = await resolveFootageApiKey("pixabay", ownerKey);
+      const personalGemini = await resolvePersonalGeminiApiKey(ownerKey);
+      const plan = await planDocumentaryProduction({
+        title: (title || "TwinCatch Documentary").trim(),
+        scriptText: (scriptText || title || "").trim(),
+        language: language || "English",
+        totalDurationSec: dur,
+        aspectRatio: aspectRatio || "9:16",
+        avatarPlacement: avatarPlacement || "no_avatar",
+        genre,
+        writingStyle,
+        pexelsApiKey: pexels.apiKey,
+        pixabayApiKey: pixabay.apiKey,
+        geminiApiKey: personalGemini.apiKey
+      });
+      res.json(plan);
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Documentary planning failed." });
+    }
+  });
+  app.post("/api/studio/swap-scene-clip", async (req, res) => {
+    try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      const ownerKey = resolveAccountOwnerKey(authUser, resolveSessionId(req));
+      const { query, aspectRatio, targetDurationSec, excludeClipIds } = req.body;
+      if (!query?.trim()) {
+        return res.status(400).json({ error: "Search query is required to swap scene footage." });
+      }
+      const pexels = await resolveFootageApiKey("pexels", ownerKey);
+      const pixabay = await resolveFootageApiKey("pixabay", ownerKey);
+      const swapped = await swapDocumentarySceneClip({
+        query: query.trim(),
+        aspectRatio: aspectRatio || "9:16",
+        targetDurationSec: Number(targetDurationSec) || 3.5,
+        excludeClipIds: Array.isArray(excludeClipIds) ? excludeClipIds : [],
+        pexelsApiKey: pexels.apiKey,
+        pixabayApiKey: pixabay.apiKey
+      });
+      res.json(swapped);
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Could not swap scene clip." });
+    }
+  });
+  app.post("/api/studio/render-documentary", async (req, res) => {
+    try {
+      const mode = resolveMode(req);
+      const authUser = await resolveAuthenticatedAccount(req);
+      const ownerKey = resolveAccountOwnerKey(authUser, resolveSessionId(req));
+      const state = await readWorkspace(mode, ownerKey);
+      const body = req.body;
+      const avatarPlacement = body.avatarPlacement || "no_avatar";
+      if (avatarPlacement !== "no_avatar" && !state.twin.consent.attested) {
+        return res.status(403).json({
+          error: 'Biometric likeness consent must be attested in My Digital Twin to overlay your avatar, or keep Avatar Placement set to "No Avatar (Faceless Documentary)".'
+        });
+      }
+      const voiceProvider = body.voiceProvider || "free_hindi_neural";
+      if (voiceProvider === "elevenlabs_webhook") {
+        const elConn = state.integrations.find((i) => i.id === "elevenlabs_webhook");
+        if (!elConn?.endpointUrl || !elConn?.apiToken) {
+          return res.status(400).json({
+            error: "ElevenLabs Personal Voice Clone requires your own URL and API key in Integrations."
+          });
+        }
+      }
+      const jobId = `vid_${crypto6.randomUUID().slice(0, 8)}`;
+      updateJobProgress(jobId, "planning_scenes", "Initializing documentary production pipeline");
+      void (async () => {
+        const startMs = Date.now();
+        try {
+          const pexelsKey = await resolveFootageApiKey("pexels", ownerKey);
+          const pixabayKey = await resolveFootageApiKey("pixabay", ownerKey);
+          const personalGemini = await resolvePersonalGeminiApiKey(ownerKey);
+          const aspectRatio = body.aspectRatio || "9:16";
+          const language = body.language || state.twin.personality.primaryLanguage || "English";
+          const title = (body.title || "TwinCatch Documentary").trim();
+          const spokenText = (body.scriptText || title).trim();
+          const words = spokenText.split(/\s+/).filter(Boolean).length;
+          const estDur = Math.max(
+            20,
+            Math.min(120, Number(body.targetDurationSec) || Math.round(words / 2.2) || 32)
+          );
+          let scenes = Array.isArray(body.plannedScenes) ? body.plannedScenes : [];
+          if (!scenes.length) {
+            updateJobProgress(
+              jobId,
+              "searching_footage",
+              "Planning scenes and searching Pexels & Pixabay footage"
+            );
+            const plan = await planDocumentaryProduction({
+              title,
+              scriptText: spokenText,
+              language,
+              totalDurationSec: estDur,
+              aspectRatio,
+              avatarPlacement,
+              genre: body.genre,
+              writingStyle: body.writingStyle,
+              pexelsApiKey: pexelsKey.apiKey,
+              pixabayApiKey: pixabayKey.apiKey,
+              geminiApiKey: personalGemini.apiKey
+            });
+            scenes = plan.scenes;
+          }
+          updateJobProgress(jobId, "generating_voiceover", "Synthesizing documentary narration audio");
+          let audioPath = resolveAudioDiskPath(body.auditionAudioUrl);
+          if (audioPath) {
+            try {
+              await fs10.access(audioPath);
+            } catch {
+              audioPath = void 0;
+            }
+          }
+          let actualVoiceCost = 0;
+          let usedByoGeminiAudio = false;
+          if (!audioPath && spokenText) {
+            const wavName = `doc_voice_${Date.now()}_${crypto6.randomUUID().slice(0, 4)}.wav`;
+            const wavOut = path10.join(AUDIO_DIR, wavName);
+            const persona = state.twin.personality;
+            if (voiceProvider === "free_hindi_neural") {
+              try {
+                await synthesizeEdgeNeuralSpeechWav({
+                  text: spokenText.slice(0, 2200),
+                  voiceIdentity: body.voiceIdentity || persona.preferredVoiceId || "en-US-AndrewMultilingualNeural",
+                  language,
+                  speakingSpeed: Number(body.speakingSpeed) || persona.voicePace || 1.04,
+                  prosodyPreset: persona.voiceProsodyPreset || "warm_storyteller",
+                  pitchWarmth: persona.voicePitchWarmth || "warm",
+                  naturalPauses: persona.naturalPausesEnabled !== false,
+                  outputWavPath: wavOut
+                });
+                audioPath = wavOut;
+              } catch {
+                const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
+                if (!q.ok) throw new Error(q.error);
+                await synthesizeGeminiSpeechWav({
+                  text: spokenText.slice(0, 900),
+                  provider: "gemini_lite_tts",
+                  voiceIdentity: "Charon",
+                  language,
+                  emotion: body.emotion || "Documentary Editorial",
+                  outputWavPath: wavOut,
+                  geminiApiKey: personalGemini.apiKey
+                });
+                usedByoGeminiAudio = personalGemini.isPersonalByo;
+                audioPath = wavOut;
+              }
+            } else if (voiceProvider === "gemini_flash_tts" || voiceProvider === "gemini_lite_tts") {
+              const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
+              if (!q.ok) throw new Error(q.error);
+              await synthesizeGeminiSpeechWav({
+                text: spokenText.slice(0, 900),
+                provider: voiceProvider,
+                voiceIdentity: body.voiceIdentity || "Charon",
+                language,
+                emotion: body.emotion || "Documentary Editorial",
+                outputWavPath: wavOut,
+                geminiApiKey: personalGemini.apiKey
+              });
+              usedByoGeminiAudio = personalGemini.isPersonalByo;
+              audioPath = wavOut;
+            } else {
+              await synthesizeAmbientStudioWav({
+                durationSec: estDur,
+                outputWavPath: wavOut
+              });
+              audioPath = wavOut;
+            }
+          }
+          if (audioPath) {
+            const audioDur = await getMediaDurationSec(audioPath);
+            if (audioDur >= 3) {
+              scenes = rescaleScenesToAudioDuration(scenes, Math.max(audioDur, estDur * 0.85));
+            }
+          }
+          updateJobProgress(
+            jobId,
+            "downloading_clips",
+            `Downloading & validating ${scenes.filter((s) => s.selectedClip).length}/${scenes.length} stock video clips`
+          );
+          const clipDiskPaths = await Promise.all(
+            scenes.map(async (scene) => {
+              if (!scene.selectedClip) return void 0;
+              try {
+                const dl = await downloadAndCacheFootageClip({
+                  candidate: scene.selectedClip
+                });
+                scene.selectedClip.cachedDiskPath = dl.filePath;
+                scene.selectedClip.localStreamUrl = dl.localStreamUrl;
+                return dl.filePath;
+              } catch {
+                scene.usedFallback = true;
+                scene.fallbackReason = "Clip download failed FFprobe verification; used controlled fallback.";
+                return void 0;
+              }
+            })
+          );
+          let portraitDiskPath;
+          if (avatarPlacement !== "no_avatar") {
+            const faceAsset = state.twin.faceAssets.find((f) => f.id === body.portraitAssetId) || state.twin.faceAssets.find((f) => !/\.(mp4|mov|webm)$/i.test(f.url));
+            portraitDiskPath = resolvePortraitDiskPath(faceAsset?.url);
+          }
+          const outVideoName = `${jobId}.mp4`;
+          const outThumbName = `${jobId}.jpg`;
+          const outVideoPath = path10.join(VIDEOS_DIR, outVideoName);
+          const outThumbPath = path10.join(COVERS_DIR, outThumbName);
+          const rendered = await renderDocumentaryVideoFFmpeg({
+            scenes,
+            clipDiskPaths,
+            portraitDiskPath,
+            audioPath,
+            aspectRatio,
+            colorGrade: body.colorGrade || "teal_amber_cinema",
+            subtitlesEnabled: body.subtitlesEnabled !== false,
+            captionStyle: body.captionStyle || "ass_word_highlight",
+            musicMood: body.musicMood || "warm_investigative",
+            aiDisclosureWatermark: body.aiDisclosureWatermark !== false,
+            watermarkText: state.settings.watermarkText,
+            outputVideoPath: outVideoPath,
+            outputThumbPath: outThumbPath,
+            onStage: (stage, detail) => updateJobProgress(jobId, stage, detail)
+          });
+          if (!rendered.quality.passed) {
+            throw new Error(`Post-render quality validation failed: ${rendered.quality.notes}`);
+          }
+          const providersUsed = Array.from(
+            new Set(
+              scenes.map(
+                (s) => s.selectedClip && !s.usedFallback ? s.selectedClip.provider : "local_fallback"
+              )
+            )
+          );
+          const processingMs = Date.now() - startMs;
+          const job = {
+            id: jobId,
+            title,
+            scriptId: body.scriptId,
+            trendTopic: body.trendTopic || title,
+            qualityTier: body.qualityTier || "local_free",
+            voiceProvider,
+            voiceIdentity: body.voiceIdentity || "en-US-AndrewMultilingualNeural",
+            visualProvider: "ffmpeg_documentary",
+            aspectRatio,
+            format: body.format || "Educational",
+            language,
+            emotion: body.emotion || "Documentary Editorial",
+            framing: "Medium Editorial",
+            backgroundStyle: "Documentary Real Footage",
+            presenterMode: avatarPlacement === "no_avatar" ? "faceless_broll" : "twin_owner",
+            productionStyle: "story_cinema",
+            colorGrade: body.colorGrade || "teal_amber_cinema",
+            wardrobeNote: "Documentary",
+            speakingSpeed: Number(body.speakingSpeed) || 1.04,
+            voiceIntensity: "Balanced",
+            subtitlesEnabled: body.subtitlesEnabled !== false,
+            aiDisclosureWatermark: body.aiDisclosureWatermark !== false,
+            estimatedCostUsd: actualVoiceCost,
+            actualCostUsd: actualVoiceCost,
+            approvedPaidCharge: false,
+            costBilledTo: usedByoGeminiAudio ? "user_byo_gemini" : "free",
+            durationSec: rendered.durationSec,
+            processingMs,
+            status: "completed",
+            reviewStatus: "pending",
+            videoUrl: `/api/media/videos/${outVideoName}`,
+            thumbnailUrl: `/api/media/covers/${outThumbName}`,
+            audioUrl: audioPath ? `/api/media/audio/${path10.basename(audioPath)}` : void 0,
+            provenanceNote: `Documentary Engine \xB7 ${rendered.realFootageSceneCount}/${scenes.length} Real Stock Clips (${providersUsed.join(", ")}) \xB7 ASS Captions ($0.00)`,
+            qualityValidation: rendered.quality,
+            documentarySummary: {
+              sceneCount: scenes.length,
+              realFootageSceneCount: rendered.realFootageSceneCount,
+              fallbackSceneCount: rendered.fallbackSceneCount,
+              avatarPlacement,
+              musicMood: body.musicMood || "warm_investigative",
+              captionStyle: body.captionStyle || "ass_word_highlight",
+              providersUsed
+            },
+            createdAt: (/* @__PURE__ */ new Date()).toISOString()
+          };
+          const latestState = await readWorkspace(mode, ownerKey);
+          latestState.videos.unshift(job);
+          appendAuditLog(latestState, {
+            actor: latestState.twin.personality.creatorName || authUser?.displayName || "Creator",
+            category: "render",
+            action: `Rendered Documentary ${aspectRatio} MP4`,
+            detail: `${title} \xB7 ${rendered.realFootageSceneCount}/${scenes.length} moving clips \xB7 ${rendered.durationSec}s \xB7 ${rendered.quality.notes}`,
+            costImpactUsd: actualVoiceCost
+          });
+          const savedWorkspace = await writeWorkspace(mode, latestState, ownerKey);
+          updateJobProgress(jobId, "completed", "Documentary MP4 ready for playback", {
+            video: job,
+            workspace: savedWorkspace
+          });
+        } catch (err) {
+          updateJobProgress(jobId, "failed", err?.message || "Documentary render failed", {
+            error: err?.message || "Documentary render failed"
+          });
+        }
+      })();
+      res.status(202).json({
+        jobId,
+        progress: ACTIVE_RENDER_JOBS.get(jobId)
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Could not start documentary render." });
+    }
+  });
+  app.get("/api/studio/render-jobs/:jobId", (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const job = ACTIVE_RENDER_JOBS.get(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: "Render job not found or expired." });
+    }
+    res.json(job);
+  });
+}
+
+// server.ts
+function resolveMode2(req) {
+  const header = req.headers["x-workspace-mode"];
+  const q = req.query.mode;
+  if (header === "demo" || q === "demo") return "demo";
+  return "live";
+}
+function applyAccountStateToWorkspace(state, personalGemini) {
+  const effectiveGeminiOk = isGeminiConfigured(personalGemini.apiKey);
+  state.capabilities.geminiConfigured = effectiveGeminiOk;
+  const geminiInt = state.integrations.find((i) => i.id === "gemini_intelligence");
+  if (geminiInt) {
+    geminiInt.configured = effectiveGeminiOk;
+    geminiInt.status = effectiveGeminiOk ? "connected" : "unconfigured";
+    geminiInt.notes = personalGemini.isPersonalByo ? `Using your personal Gemini key (${personalGemini.maskedKey}) from Account Vault ($0.00 developer cost).` : geminiInt.notes;
+  }
+  const veoInt = state.integrations.find((i) => i.id === "gemini_omni_veo");
+  if (veoInt) {
+    const unlockedByHost = isPaidVeoFlagEnabled();
+    veoInt.configured = personalGemini.isPersonalByo || effectiveGeminiOk && unlockedByHost;
+    veoInt.status = personalGemini.isPersonalByo || effectiveGeminiOk && unlockedByHost ? "connected" : "unconfigured";
+    veoInt.notes = personalGemini.isPersonalByo ? `Unlocked with your personal Gemini API key (${personalGemini.maskedKey}). Veo renders bill strictly to your own Google API account ($0.00 developer bill).` : unlockedByHost ? "Host-unlocked for owner key." : "LOCKED by Developer Zero-Bill Shield ($0.00 risk). Sign in and add your own Gemini API key in Account Vault, or use Free Documentary FFmpeg / Canvas ($0.00).";
+  }
+  return state;
+}
+async function readReqWorkspace(req) {
+  const mode = resolveMode2(req);
+  const sessionId = resolveSessionId(req);
+  const authUser = await resolveAuthenticatedAccount(req);
+  const ownerKey = resolveAccountOwnerKey(authUser, sessionId);
+  const personalGemini = await resolvePersonalGeminiApiKey(ownerKey);
+  const state = await readWorkspace(mode, ownerKey);
+  state.capabilities.billingProtection = await getBillingProtectionStatus({
+    req,
+    sessionId,
+    authenticatedUser: authUser,
+    hasPersonalGeminiKey: personalGemini.isPersonalByo,
+    personalGeminiMaskedKey: personalGemini.maskedKey
+  });
+  applyAccountStateToWorkspace(state, personalGemini);
+  return { mode, sessionId, ownerKey, authUser, personalGemini, state };
+}
+async function writeReqWorkspace(req, state) {
+  const mode = resolveMode2(req);
+  const sessionId = resolveSessionId(req);
+  const authUser = await resolveAuthenticatedAccount(req);
+  const ownerKey = resolveAccountOwnerKey(authUser, sessionId);
+  const personalGemini = await resolvePersonalGeminiApiKey(ownerKey);
+  const saved = await writeWorkspace(mode, state, ownerKey);
+  saved.capabilities.billingProtection = await getBillingProtectionStatus({
+    req,
+    sessionId,
+    authenticatedUser: authUser,
+    hasPersonalGeminiKey: personalGemini.isPersonalByo,
+    personalGeminiMaskedKey: personalGemini.maskedKey
+  });
+  applyAccountStateToWorkspace(saved, personalGemini);
+  return saved;
+}
 function safeFilename(original) {
-  const ext = path5.extname(original).replace(/[^a-zA-Z0-9.]/g, "") || ".bin";
-  return `${Date.now()}_${crypto3.randomUUID().slice(0, 6)}${ext}`;
+  const ext = path11.extname(original).replace(/[^a-zA-Z0-9.]/g, "") || ".bin";
+  return `${Date.now()}_${crypto7.randomUUID().slice(0, 6)}${ext}`;
 }
 function resolveLocalAssetPath(mediaUrl) {
   if (!mediaUrl) return null;
   if (mediaUrl.startsWith("/api/media/demo/")) {
-    return path5.join(DEMO_ASSETS_DIR, path5.basename(mediaUrl));
+    return path11.join(DEMO_ASSETS_DIR, path11.basename(mediaUrl));
   }
   if (mediaUrl.startsWith("/api/media/uploads/")) {
-    return path5.join(UPLOADS_DIR, path5.basename(mediaUrl));
+    return path11.join(UPLOADS_DIR, path11.basename(mediaUrl));
   }
   if (mediaUrl.startsWith("/api/media/audio/")) {
-    return path5.join(AUDIO_DIR, path5.basename(mediaUrl));
+    return path11.join(AUDIO_DIR, path11.basename(mediaUrl));
   }
   if (mediaUrl.startsWith("/api/media/videos/")) {
-    return path5.join(VIDEOS_DIR, path5.basename(mediaUrl));
+    return path11.join(VIDEOS_DIR, path11.basename(mediaUrl));
   }
   return null;
 }
-function estimateJobCost(state, qualityTier, voiceProvider, visualProvider, durationSec) {
+function estimateJobCost(state, qualityTier, voiceProvider, visualProvider, durationSec, veoGate) {
   const mins = Math.max(0.5, durationSec / 60);
   let voiceRate = 0;
-  if (voiceProvider === "gemini_lite_tts") voiceRate = 0.015;
-  else if (voiceProvider === "gemini_flash_tts") voiceRate = 0.03;
-  else if (voiceProvider === "elevenlabs_webhook") voiceRate = 0.18;
+  if (voiceProvider === "elevenlabs_webhook") voiceRate = 0.18;
   let visualRate = 0;
   if (visualProvider === "gemini_omni_veo") visualRate = 0.45;
   else if (visualProvider === "liveportrait_webhook") visualRate = 0.14;
   else if (visualProvider === "heygen_webhook") visualRate = 0.6;
+  else if (visualProvider === "custom_paid_video_webhook") visualRate = 0.25;
   const estimatedVoiceUsd = Number((voiceRate * mins).toFixed(4));
   const estimatedVisualUsd = Number((visualRate * mins).toFixed(4));
   const estimatedTotalUsd = Number((estimatedVoiceUsd + estimatedVisualUsd).toFixed(4));
-  const isFreeVisual = visualProvider === "free_canvas_animator" || visualProvider === "ffmpeg_local" || visualProvider === "free_hf_space";
+  const isFreeVisual = visualProvider === "ffmpeg_documentary" || visualProvider === "free_canvas_animator" || visualProvider === "ffmpeg_local" || visualProvider === "free_hf_space";
+  const isByoPaidProvider = voiceProvider === "elevenlabs_webhook" || visualProvider === "liveportrait_webhook" || visualProvider === "heygen_webhook" || visualProvider === "custom_paid_video_webhook";
+  const paidVeoBlockedByServer = visualProvider === "gemini_omni_veo" && veoGate ? !veoGate.allowed : false;
+  const billingResponsibility = paidVeoBlockedByServer ? "blocked_developer_shield" : visualProvider === "gemini_omni_veo" ? veoGate?.billedTo === "owner" ? "owner_authorized" : "user_byo_gemini" : isByoPaidProvider ? "tester_byo_provider" : "free_zero_cost";
   const requiresExplicitPaidApproval = qualityTier === "premium" || !isFreeVisual || voiceProvider === "elevenlabs_webhook" || state.settings.requireExplicitPaidApproval && estimatedTotalUsd > 0;
-  let qualityAdvisory = "Balanced Mode uses expressive Gemini 3.8 TTS voice audition combined with Multi-Scene FFmpeg Motion Director (>=30s).";
+  let qualityAdvisory = "Gemini 3.8 TTS (Free Tier Eligible) paired with Cinema Multi-Scene FFmpeg Motion Director (>=30s).";
   let recommendedUpgradeTier;
   let recommendedUpgradeReason;
-  if (qualityTier === "local_free") {
-    const freeVoiceLabel = voiceProvider === "free_hindi_neural" ? "Free Natural Hindi / Indian Neural Voice ($0.00)" : "Free Studio Audio ($0.00)";
-    qualityAdvisory = visualProvider === "free_canvas_animator" ? `${freeVoiceLabel} + Free Live Motion Animator active \u2014 30fps facial crossfades, camera cuts, waveform, and >=30s captions at $0.00 cost.` : visualProvider === "free_hf_space" ? `${freeVoiceLabel} + Hugging Face ZeroGPU Space adapter selected. Ensure your Gradio Space URL is connected in Integrations.` : `${freeVoiceLabel} + 6-Shot FFmpeg Motion Director active \u2014 renders minimum 30s dynamic camera cuts, xfade transitions, waveform, and subtitles at $0.00 cost.`;
+  if (paidVeoBlockedByServer) {
+    qualityAdvisory = veoGate?.reason || "Zero-Bill Shield Active ($0.00 developer cost). Sign in with your Email Account and add your own Gemini API key in Account Vault, or use Free Documentary FFmpeg / Canvas ($0.00).";
+  } else if (visualProvider === "gemini_omni_veo" && veoGate?.billedTo === "user_byo_gemini") {
+    qualityAdvisory = "Personal Gemini API Key active: Gemini Omni / Veo runs directly against YOUR Google Gemini account ($0.00 developer bill).";
+  } else if (isByoPaidProvider) {
+    qualityAdvisory = "Bring-Your-Own Paid API active: calls authenticate with YOUR token in Integrations so your own provider account gets billed directly ($0.00 developer cost).";
+  } else if (visualProvider === "ffmpeg_documentary") {
+    qualityAdvisory = "Real Documentary B-Roll Engine active: Pexels + Pixabay moving MP4 footage, dynamic multi-clip pacing, highlighted ASS captions, and ducked ambient bed at $0.00 cost.";
+  } else if (qualityTier === "local_free") {
+    const freeVoiceLabel = voiceProvider === "free_hindi_neural" ? "Free Natural Hindi / Indian Neural Voice ($0.00)" : voiceProvider === "gemini_lite_tts" || voiceProvider === "gemini_flash_tts" ? "Free-Tier Gemini 3.8 Speech Persona ($0.00)" : "Free Studio Audio ($0.00)";
+    qualityAdvisory = visualProvider === "free_canvas_animator" ? `${freeVoiceLabel} + Cinema Canvas Director active \u2014 layered DoF frames, shooting angles, LUT grading, waveform, and >=30s captions at $0.00 cost.` : visualProvider === "free_hf_space" ? `${freeVoiceLabel} + Hugging Face ZeroGPU Space adapter selected. Ensure your Gradio Space URL is connected in Integrations.` : `${freeVoiceLabel} + 6-Shot FFmpeg Cinema Director active \u2014 renders minimum 30s multi-angle cuts, LUT color grades, xfade transitions, and subtitles at $0.00 cost.`;
   } else if (qualityTier === "balanced" && isFreeVisual) {
-    qualityAdvisory = "Balanced Mode pairs expressive Gemini 3.8 TTS voiceover with multi-scene motion cuts (>=30s) and audio-reactive studio animation. Upgrade to Premium Realism for generative Veo 3D head motion.";
-    recommendedUpgradeTier = "premium";
-    recommendedUpgradeReason = "Upgrade to Premium Realism (Gemini Omni / Veo or LivePortrait) when photorealistic 3D generative facial motion is required.";
+    qualityAdvisory = "Balanced Mode pairs expressive Gemini 3.8 TTS voiceover (Free-Tier Gemini API Eligible) with multi-angle cinema cuts (>=30s) at $0.00 cost.";
   } else if (qualityTier === "premium") {
     qualityAdvisory = "Premium Realism Mode pairs photorealistic generative/neural motion with local FFmpeg audio muxing, captions, and provenance watermarking.";
   }
@@ -2944,8 +6902,60 @@ function estimateJobCost(state, qualityTier, voiceProvider, visualProvider, dura
     estimatedProcessingSec: visualProvider === "gemini_omni_veo" ? 45 : 5,
     qualityAdvisory,
     recommendedUpgradeTier,
-    recommendedUpgradeReason
+    recommendedUpgradeReason,
+    paidVeoBlockedByServer,
+    billingResponsibility,
+    blockReason: paidVeoBlockedByServer ? veoGate?.reason : void 0
   };
+}
+function buildHttpNodeRequestConfig(connector) {
+  let url = (connector.endpointUrl || "").trim();
+  const headers = {
+    "Content-Type": "application/json"
+  };
+  if (connector.customHeadersJson?.trim()) {
+    try {
+      const parsed = JSON.parse(connector.customHeadersJson);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (k.trim() && v !== void 0 && v !== null) {
+            headers[k.trim()] = String(v);
+          }
+        }
+      }
+    } catch {
+    }
+  }
+  const token = (connector.apiToken || "").trim();
+  const authType = connector.authType || "bearer";
+  const authHeaderName = (connector.authHeaderName || "Authorization").trim() || "Authorization";
+  if (token) {
+    if (authType === "bearer") {
+      headers[authHeaderName] = token.toLowerCase().startsWith("bearer ") ? token : `Bearer ${token}`;
+    } else if (authType === "header_key") {
+      headers[authHeaderName] = token;
+    } else if (authType === "basic") {
+      headers[authHeaderName] = token.toLowerCase().startsWith("basic ") ? token : `Basic ${Buffer.from(token).toString("base64")}`;
+    } else if (authType === "query_token" && url) {
+      const sep = url.includes("?") ? "&" : "?";
+      url = `${url}${sep}${encodeURIComponent(authHeaderName)}=${encodeURIComponent(token)}`;
+    }
+  }
+  return {
+    url,
+    headers,
+    method: connector.httpMethod || "POST"
+  };
+}
+function renderHttpNodePayload(templateJson, vars) {
+  const raw = (templateJson || "").trim();
+  if (!raw) {
+    return JSON.stringify(vars);
+  }
+  return raw.replace(/\{\{(\w+)\}\}/g, (_match, key) => {
+    const val = vars[key] ?? "";
+    return val.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
+  });
 }
 function scoreNicheRelevance(text, niche) {
   const cleanText = text.toLowerCase();
@@ -2958,10 +6968,69 @@ function scoreNicheRelevance(text, niche) {
   }
   return Math.min(98, Math.max(58, 60 + hits * 7));
 }
+async function dispatchExternalPaidVideoWorker(params) {
+  const { url, headers, method } = buildHttpNodeRequestConfig(params.connector);
+  if (!url) {
+    throw new Error(`${params.connector.name} endpoint URL is missing in Integrations.`);
+  }
+  const hasAuthHeader = Object.keys(headers).some(
+    (k) => k.toLowerCase() !== "content-type"
+  );
+  const hasQueryToken = url.includes("=") && Boolean(params.connector.apiToken?.trim());
+  if (!params.connector.apiToken?.trim() && !hasAuthHeader && !hasQueryToken) {
+    throw new Error(
+      `${params.connector.name} requires YOUR own API Token / Authorization key in Integrations so the provider bills your account ($0.00 developer bill).`
+    );
+  }
+  const bodyStr = method === "GET" ? void 0 : params.connector.payloadTemplateJson?.trim() ? renderHttpNodePayload(params.connector.payloadTemplateJson, params.vars) : JSON.stringify(params.defaultPayload);
+  const resp = await fetch(url, {
+    method,
+    headers,
+    body: bodyStr,
+    signal: AbortSignal.timeout(45e3)
+  });
+  if (!resp.ok) {
+    const errText = (await resp.text().catch(() => "")).slice(0, 220);
+    throw new Error(
+      `${params.connector.name} returned HTTP ${resp.status}${errText ? `: ${errText}` : ""}. Verify your token and billing balance with that provider.`
+    );
+  }
+  const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+  if (contentType.includes("video/") || contentType.includes("application/octet-stream")) {
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.byteLength < 1024) {
+      throw new Error(`${params.connector.name} returned an empty video payload.`);
+    }
+    await fs11.writeFile(params.outputRawMp4Path, buf);
+    return;
+  }
+  const data = await resp.json().catch(() => null);
+  const remoteVideoUrl = data?.videoUrl || data?.video_url || data?.url || data?.data?.video_url || data?.result?.url || (Array.isArray(data?.output) ? data.output[0] : void 0);
+  if (!remoteVideoUrl || typeof remoteVideoUrl !== "string") {
+    throw new Error(
+      `${params.connector.name} responded HTTP ${resp.status}, but no MP4 stream or videoUrl/video_url JSON field was returned.`
+    );
+  }
+  const dlResp = await fetch(remoteVideoUrl, { signal: AbortSignal.timeout(3e4) });
+  if (!dlResp.ok) {
+    throw new Error(`Failed to download rendered video from ${params.connector.name} (HTTP ${dlResp.status}).`);
+  }
+  const vidBuf = Buffer.from(await dlResp.arrayBuffer());
+  if (vidBuf.byteLength < 1024) {
+    throw new Error(`${params.connector.name} returned an invalid video URL payload.`);
+  }
+  await fs11.writeFile(params.outputRawMp4Path, vidBuf);
+}
 async function startServer() {
   await ensureInitialized();
-  const app = express();
-  app.use(express.json({ limit: "25mb" }));
+  const app = express2();
+  app.use(express2.json({ limit: "25mb" }));
+  app.use("/api", (req, res, next) => {
+    if (!verifyCookieMutationCsrf(req)) {
+      return res.status(403).json({ error: "Cross-site mutation blocked by CSRF verification." });
+    }
+    next();
+  });
   const upload = multer({
     storage: multer.diskStorage({
       destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
@@ -2969,20 +7038,233 @@ async function startServer() {
     }),
     limits: { fileSize: 50 * 1024 * 1024 }
   });
-  await fs5.mkdir(SCENE_CACHE_DIR, { recursive: true });
-  app.use("/api/media/uploads", express.static(UPLOADS_DIR));
-  app.use("/api/media/audio", express.static(AUDIO_DIR));
-  app.use("/api/media/videos", express.static(VIDEOS_DIR));
-  app.use("/api/media/covers", express.static(COVERS_DIR));
-  app.use("/api/media/demo", express.static(DEMO_ASSETS_DIR));
-  app.use("/api/media/scenes", express.static(SCENE_CACHE_DIR));
+  await fs11.mkdir(SCENE_CACHE_DIR, { recursive: true });
+  app.use("/api/media/uploads", express2.static(UPLOADS_DIR));
+  app.use("/api/media/audio", express2.static(AUDIO_DIR));
+  app.use("/api/media/videos", express2.static(VIDEOS_DIR));
+  app.use("/api/media/covers", express2.static(COVERS_DIR));
+  app.use("/api/media/demo", express2.static(DEMO_ASSETS_DIR));
+  app.use("/api/media/scenes", express2.static(SCENE_CACHE_DIR));
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true, status: "ready", uptimeSec: Math.round(process.uptime()) });
   });
+  app.get("/api/billing/status", async (req, res) => {
+    try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      const sessionId = resolveSessionId(req);
+      const ownerKey = resolveAccountOwnerKey(authUser, sessionId);
+      const personalGemini = await resolvePersonalGeminiApiKey(ownerKey);
+      res.json(
+        await getBillingProtectionStatus({
+          req,
+          sessionId,
+          authenticatedUser: authUser,
+          hasPersonalGeminiKey: personalGemini.isPersonalByo,
+          personalGeminiMaskedKey: personalGemini.maskedKey
+        })
+      );
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+  app.get("/api/auth/me", async (req, res) => {
+    try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      const { token } = extractAuthTokenFromRequest(req);
+      res.json({
+        authenticated: Boolean(authUser),
+        user: authUser,
+        bearerToken: authUser ? token : null
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Failed to inspect auth session." });
+    }
+  });
+  app.post("/api/auth/register", async (req, res) => {
+    try {
+      const { email, password, displayName } = req.body || {};
+      const user = await registerEmailAccount({
+        email: String(email || ""),
+        password: String(password || ""),
+        displayName: typeof displayName === "string" ? displayName : void 0
+      });
+      const { token } = await issueAuthSessionToken(user.id);
+      setAuthSessionCookie(res, req, token);
+      const mode = resolveMode2(req);
+      const liveState = await readWorkspace("live", user.id);
+      liveState.settings.creatorEmail = user.email;
+      if (!liveState.twin.personality.creatorName) {
+        liveState.twin.personality.creatorName = user.displayName;
+      }
+      appendAuditLog(liveState, {
+        actor: user.displayName,
+        category: "security",
+        action: "Email Account Created ($0.00 Free Store)",
+        detail: `Registered ${user.email} with isolated workspace & personal API Key Vault.`
+      });
+      await writeWorkspace("live", liveState, user.id);
+      const activeState = mode === "live" ? liveState : await readWorkspace("demo", user.id);
+      const sessionId = resolveSessionId(req);
+      const personalGemini = await resolvePersonalGeminiApiKey(user.id);
+      activeState.capabilities.billingProtection = await getBillingProtectionStatus({
+        req,
+        sessionId,
+        authenticatedUser: user,
+        hasPersonalGeminiKey: personalGemini.isPersonalByo,
+        personalGeminiMaskedKey: personalGemini.maskedKey
+      });
+      applyAccountStateToWorkspace(activeState, personalGemini);
+      res.status(201).json({ user, token, workspace: activeState });
+    } catch (err) {
+      res.status(err?.status || 400).json({ error: err.message || "Registration failed." });
+    }
+  });
+  app.post("/api/auth/login", async (req, res) => {
+    try {
+      const { email, password } = req.body || {};
+      const user = await authenticateEmailAccount({
+        email: String(email || ""),
+        password: String(password || "")
+      });
+      const { token } = await issueAuthSessionToken(user.id);
+      setAuthSessionCookie(res, req, token);
+      const mode = resolveMode2(req);
+      const sessionId = resolveSessionId(req);
+      const personalGemini = await resolvePersonalGeminiApiKey(user.id);
+      const workspace = await readWorkspace(mode, user.id);
+      workspace.settings.creatorEmail = user.email;
+      workspace.capabilities.billingProtection = await getBillingProtectionStatus({
+        req,
+        sessionId,
+        authenticatedUser: user,
+        hasPersonalGeminiKey: personalGemini.isPersonalByo,
+        personalGeminiMaskedKey: personalGemini.maskedKey
+      });
+      applyAccountStateToWorkspace(workspace, personalGemini);
+      res.json({ user, token, workspace });
+    } catch (err) {
+      res.status(err?.status || 401).json({ error: err.message || "Sign in failed." });
+    }
+  });
+  app.post("/api/auth/logout", async (req, res) => {
+    try {
+      const { token } = extractAuthTokenFromRequest(req);
+      await revokeAuthSessionToken(token);
+      clearAuthSessionCookie(res, req);
+      const mode = resolveMode2(req);
+      const sessionId = resolveSessionId(req);
+      const personalGemini = await resolvePersonalGeminiApiKey(sessionId);
+      const workspace = await readWorkspace(mode, sessionId);
+      workspace.capabilities.billingProtection = await getBillingProtectionStatus({
+        req,
+        sessionId,
+        authenticatedUser: null,
+        hasPersonalGeminiKey: personalGemini.isPersonalByo,
+        personalGeminiMaskedKey: personalGemini.maskedKey
+      });
+      applyAccountStateToWorkspace(workspace, personalGemini);
+      res.json({ ok: true, workspace });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Logout failed." });
+    }
+  });
+  app.get("/api/account/vault", async (req, res) => {
+    try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      const ownerKey = resolveAccountOwnerKey(authUser, resolveSessionId(req));
+      const [gemini, footage] = await Promise.all([
+        getPersonalGeminiCredentialStatus(ownerKey),
+        getFootageCredentialsSummary(ownerKey)
+      ]);
+      const vault = {
+        signedIn: Boolean(authUser),
+        account: authUser,
+        gemini,
+        footage
+      };
+      res.json(vault);
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Failed to read Account Vault." });
+    }
+  });
+  app.put("/api/account/vault/gemini", async (req, res) => {
+    try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      if (!authUser) {
+        return res.status(401).json({
+          error: "Sign in with an email account first to save your personal Gemini API key."
+        });
+      }
+      const apiKey = String(req.body?.apiKey || "");
+      const geminiStatus = await setPersonalGeminiApiKey({
+        ownerKey: authUser.id,
+        apiKey
+      });
+      const mode = resolveMode2(req);
+      const sessionId = resolveSessionId(req);
+      const personalGemini = await resolvePersonalGeminiApiKey(authUser.id);
+      const state = await readWorkspace(mode, authUser.id);
+      appendAuditLog(state, {
+        actor: authUser.displayName,
+        category: "security",
+        action: apiKey.trim() ? "Saved Personal Gemini API Key (Account Vault)" : "Cleared Personal Gemini API Key",
+        detail: apiKey.trim() ? `Masked key ${geminiStatus.maskedKey} stored server-only. Veo & Gemini features bill your own key.` : "Reverted to free-tier protected preview defaults."
+      });
+      const savedWorkspace = await writeWorkspace(mode, state, authUser.id);
+      savedWorkspace.capabilities.billingProtection = await getBillingProtectionStatus({
+        req,
+        sessionId,
+        authenticatedUser: authUser,
+        hasPersonalGeminiKey: personalGemini.isPersonalByo,
+        personalGeminiMaskedKey: personalGemini.maskedKey
+      });
+      applyAccountStateToWorkspace(savedWorkspace, personalGemini);
+      const vault = {
+        signedIn: true,
+        account: authUser,
+        gemini: geminiStatus,
+        footage: await getFootageCredentialsSummary(authUser.id)
+      };
+      res.json({ vault, workspace: savedWorkspace });
+    } catch (err) {
+      res.status(400).json({ error: err.message || "Could not update personal Gemini API key." });
+    }
+  });
+  app.post("/api/account/vault/gemini/test", async (req, res) => {
+    try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      if (!authUser) {
+        return res.status(401).json({
+          error: "Sign in with an email account first to test and verify your personal Gemini key."
+        });
+      }
+      const pendingRaw = typeof req.body?.apiKey === "string" ? req.body.apiKey.trim() : "";
+      let keyToTest = pendingRaw;
+      if (!keyToTest) {
+        const stored = await resolvePersonalGeminiApiKey(authUser.id);
+        keyToTest = stored.apiKey || "";
+      }
+      if (!keyToTest) {
+        return res.status(400).json({ error: "Enter or save a personal Gemini API key before testing." });
+      }
+      const result = await testGeminiApiKey(keyToTest);
+      const geminiStatus = await recordPersonalGeminiTestResult({
+        ownerKey: authUser.id,
+        ok: result.ok,
+        message: result.message
+      });
+      res.json({
+        ok: result.ok,
+        message: result.message,
+        gemini: geminiStatus
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Personal Gemini API key check failed." });
+    }
+  });
   app.get("/api/workspace", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       res.json(state);
     } catch (err) {
       res.status(500).json({ error: err.message || "Failed to load workspace." });
@@ -2990,13 +7272,12 @@ async function startServer() {
   });
   app.post("/api/twin/upload-face", upload.single("file"), async (req, res) => {
     try {
-      const mode = resolveMode(req);
       if (!req.file) return res.status(400).json({ error: "No image or video file received." });
       const category = req.body.category || "front";
       const label = String(req.body.label || req.file.originalname);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       state.twin.faceAssets.unshift({
-        id: `face_${crypto3.randomUUID().slice(0, 8)}`,
+        id: `face_${crypto7.randomUUID().slice(0, 8)}`,
         category,
         label,
         url: `/api/media/uploads/${req.file.filename}`,
@@ -3011,7 +7292,7 @@ async function startServer() {
         action: "Face Reference Added",
         detail: `${label} (${category}) uploaded to local identity vault.`
       });
-      const saved = await writeWorkspace(mode, state);
+      const saved = await writeReqWorkspace(req, state);
       res.json(saved);
     } catch (err) {
       res.status(500).json({ error: err.message || "Face upload failed." });
@@ -3019,12 +7300,11 @@ async function startServer() {
   });
   app.delete("/api/twin/face/:id", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const target = state.twin.faceAssets.find((f) => f.id === req.params.id);
       state.twin.faceAssets = state.twin.faceAssets.filter((f) => f.id !== req.params.id);
       if (target && target.url.startsWith("/api/media/uploads/")) {
-        await fs5.unlink(path5.join(UPLOADS_DIR, path5.basename(target.url))).catch(() => {
+        await fs11.unlink(path11.join(UPLOADS_DIR, path11.basename(target.url))).catch(() => {
         });
       }
       appendAuditLog(state, {
@@ -3033,23 +7313,22 @@ async function startServer() {
         action: "Face Reference Removed",
         detail: `Removed face reference ${target?.label || req.params.id}.`
       });
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/twin/upload-voice", upload.single("file"), async (req, res) => {
     try {
-      const mode = resolveMode(req);
       if (!req.file) return res.status(400).json({ error: "No audio recording received." });
       const label = String(req.body.label || req.file.originalname || "Voice Sample");
       const language = req.body.language || "English";
       const emotion = req.body.emotion || "Conversational";
-      const diskPath = path5.join(UPLOADS_DIR, req.file.filename);
+      const diskPath = path11.join(UPLOADS_DIR, req.file.filename);
       const durationSec = await getMediaDurationSec(diskPath);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       state.twin.voiceSamples.unshift({
-        id: `voice_${crypto3.randomUUID().slice(0, 8)}`,
+        id: `voice_${crypto7.randomUUID().slice(0, 8)}`,
         label,
         language,
         emotion,
@@ -3067,25 +7346,29 @@ async function startServer() {
         action: "Voice Sample Added",
         detail: `${label} (${language} \xB7 ${emotion}) saved.`
       });
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message || "Voice upload failed." });
     }
   });
   app.post("/api/twin/transcribe-voice/:id", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const sample = state.twin.voiceSamples.find((v) => v.id === req.params.id);
       if (!sample) return res.status(404).json({ error: "Voice sample not found." });
       const localPath = resolveLocalAssetPath(sample.url);
       if (!localPath) {
         return res.status(400).json({ error: "This sample has no audio file on disk to transcribe." });
       }
+      if (isGeminiConfigured(personalGemini.apiKey)) {
+        const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
+        if (!q.ok) return res.status(429).json({ error: q.error });
+      }
       const transcript = await transcribeUploadedAudio({
         audioFilePath: localPath,
         mimeType: sample.mimeType,
-        languageHint: sample.language
+        languageHint: sample.language,
+        geminiApiKey: personalGemini.apiKey
       });
       sample.transcript = transcript || "(No clear speech detected)";
       sample.verified = Boolean(transcript && transcript.trim().length > 2);
@@ -3095,30 +7378,51 @@ async function startServer() {
         action: "Voice Sample Verified",
         detail: `Transcribed "${sample.label}" via Gemini 3.5 Transcribe.`
       });
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message || "Voice transcription failed." });
     }
   });
+  app.post("/api/twin/verify-voice/:id", async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const sample = state.twin.voiceSamples.find((v) => v.id === req.params.id);
+      if (!sample) return res.status(404).json({ error: "Voice sample not found." });
+      const manualTranscript = String(req.body?.transcript || "").trim();
+      if (manualTranscript) {
+        sample.transcript = manualTranscript;
+      } else if (!sample.transcript) {
+        sample.transcript = `Verified studio voice reference (${sample.language} \xB7 ${sample.emotion})`;
+      }
+      sample.verified = true;
+      appendAuditLog(state, {
+        actor: state.twin.personality.creatorName || "Creator",
+        category: "identity",
+        action: "Voice Sample Verified",
+        detail: `Creator verified "${sample.label}" (${sample.language}).`
+      });
+      res.json(await writeReqWorkspace(req, state));
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Voice verification failed." });
+    }
+  });
   app.delete("/api/twin/voice/:id", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const target = state.twin.voiceSamples.find((v) => v.id === req.params.id);
       state.twin.voiceSamples = state.twin.voiceSamples.filter((v) => v.id !== req.params.id);
       if (target && target.url.startsWith("/api/media/uploads/")) {
-        await fs5.unlink(path5.join(UPLOADS_DIR, path5.basename(target.url))).catch(() => {
+        await fs11.unlink(path11.join(UPLOADS_DIR, path11.basename(target.url))).catch(() => {
         });
       }
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.put("/api/twin/personality", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       state.twin.personality = {
         ...state.twin.personality,
         ...req.body
@@ -3129,15 +7433,14 @@ async function startServer() {
         action: "Personality Profile Updated",
         detail: `Updated speaking persona for ${state.twin.personality.creatorName || "creator"} (${state.twin.personality.primaryLanguage}).`
       });
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/twin/consent", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const { ownerFullName, likenessUsageScope, requireAiDisclosure, attested } = req.body;
       state.twin.consent = {
         attested: Boolean(attested),
@@ -3154,15 +7457,14 @@ async function startServer() {
         action: attested ? "Biometric Likeness Consent Signed" : "Consent Revoked",
         detail: `Owner: ${ownerFullName || "Unspecified"} \xB7 AI Disclosure: ${requireAiDisclosure ? "Required" : "Optional"}`
       });
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/trends/refresh", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "@_" });
       const fetchedItems = [];
       const feedErrors = [];
@@ -3193,7 +7495,7 @@ async function startServer() {
               const pubDate = entry.pubDate || entry.published || entry.updated || (/* @__PURE__ */ new Date()).toISOString();
               const rel = scoreNicheRelevance(`${title} ${desc}`, state.twin.personality.niche);
               fetchedItems.push({
-                id: `trend_${crypto3.createHash("md5").update(title).digest("hex").slice(0, 10)}`,
+                id: `trend_${crypto7.createHash("md5").update(title).digest("hex").slice(0, 10)}`,
                 topic: title,
                 platform: "RSS / News",
                 category: feed.defaultCategory,
@@ -3226,7 +7528,7 @@ async function startServer() {
         action: "Live RSS Sync Completed",
         detail: `Imported ${fetchedItems.length} live feed articles across ${enabledFeeds.length} sources.`
       });
-      const saved = await writeWorkspace(mode, state);
+      const saved = await writeReqWorkspace(req, state);
       res.json({ workspace: saved, fetchedCount: fetchedItems.length, feedErrors });
     } catch (err) {
       res.status(500).json({ error: err.message || "Failed to refresh RSS feeds." });
@@ -3234,8 +7536,7 @@ async function startServer() {
   });
   app.post("/api/trends/import", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const { topic, platform, category, sourceUrl, summary, views, engagementRate } = req.body;
       if (!topic || !String(topic).trim()) {
         return res.status(400).json({ error: "Trend topic is required." });
@@ -3243,7 +7544,7 @@ async function startServer() {
       const rel = scoreNicheRelevance(`${topic} ${summary || ""}`, state.twin.personality.niche);
       const hasMetrics = Boolean(views && String(views).trim() || engagementRate && String(engagementRate).trim());
       const item = {
-        id: `trend_${crypto3.randomUUID().slice(0, 8)}`,
+        id: `trend_${crypto7.randomUUID().slice(0, 8)}`,
         topic: String(topic).trim(),
         platform: platform || "Manual",
         category: category || "Rising",
@@ -3271,30 +7572,34 @@ async function startServer() {
         action: "Trend Imported Manually",
         detail: `${item.topic} (${item.platform} \xB7 ${item.category})`
       });
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/intelligence/fetch-online", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const { genre, query, language, alsoImportToRadar } = req.body;
       const targetGenre = genre || "Knowledge";
       const targetLang = language || state.twin.personality.primaryLanguage || "Hindi";
+      if (isGeminiConfigured(personalGemini.apiKey)) {
+        const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
+        if (!q.ok) return res.status(429).json({ error: q.error });
+      }
       const { ideas, groundingSources } = await fetchOnlineViralIdeas({
         genre: targetGenre,
         query: query ? String(query) : void 0,
         language: targetLang,
-        personality: state.twin.personality
+        personality: state.twin.personality,
+        geminiApiKey: personalGemini.apiKey
       });
       const existing = Array.isArray(state.onlineIdeas) ? state.onlineIdeas : [];
       state.onlineIdeas = [...ideas, ...existing].slice(0, 30);
       if (alsoImportToRadar) {
         const mappedCat = targetGenre === "Comedy" ? "Comedy" : targetGenre === "Science" ? "Science" : targetGenre === "Knowledge" || targetGenre === "History & Facts" ? "Knowledge" : targetGenre === "Tech & AI" ? "Technology" : targetGenre === "Business & Finance" ? "Business" : "Viral";
         for (const idea of ideas.slice(0, 4)) {
-          const id = `trend_${crypto3.createHash("md5").update(idea.title).digest("hex").slice(0, 10)}`;
+          const id = `trend_${crypto7.createHash("md5").update(idea.title).digest("hex").slice(0, 10)}`;
           if (!state.trends.some((t) => t.id === id)) {
             state.trends.unshift({
               id,
@@ -3322,7 +7627,7 @@ async function startServer() {
         action: `Fetched Online Viral Ideas (${targetGenre})`,
         detail: `Discovered ${ideas.length} grounded ${targetGenre} ideas (${groundingSources.length} web sources).`
       });
-      const saved = await writeWorkspace(mode, state);
+      const saved = await writeReqWorkspace(req, state);
       res.json({ workspace: saved, ideas, groundingSources });
     } catch (err) {
       res.status(500).json({ error: err.message || "Failed to fetch online viral ideas." });
@@ -3330,8 +7635,7 @@ async function startServer() {
   });
   app.post("/api/intelligence/create-blank", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const { title, trendTopic, genre, writingStyle, language, hook3s, body, cta } = req.body;
       const lang = language || state.twin.personality.primaryLanguage || "Hindi";
       const topicTitle = String(title || trendTopic || "").trim() || `Custom ${genre || "Creator"} Script`;
@@ -3342,7 +7646,7 @@ async function startServer() {
       const varId = `var_${Date.now()}_0`;
       const now = (/* @__PURE__ */ new Date()).toISOString();
       const pack = {
-        id: `scr_${crypto3.randomUUID().slice(0, 8)}`,
+        id: `scr_${crypto7.randomUUID().slice(0, 8)}`,
         trendTopic: topicTitle,
         genre: genre || "Knowledge",
         writingStyle: writingStyle || "Viral Hook & Curiosity",
@@ -3374,7 +7678,7 @@ async function startServer() {
         action: "Created Custom Script Draft",
         detail: `${topicTitle} (${pack.genre} \xB7 ${lang})`
       });
-      const saved = await writeWorkspace(mode, state);
+      const saved = await writeReqWorkspace(req, state);
       res.json({ workspace: saved, scriptId: pack.id });
     } catch (err) {
       res.status(500).json({ error: err.message || "Failed to create blank script." });
@@ -3382,8 +7686,7 @@ async function startServer() {
   });
   app.post("/api/intelligence/generate", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const {
         trendId,
         trendTopic,
@@ -3395,6 +7698,10 @@ async function startServer() {
         sourceUrl
       } = req.body;
       if (!trendTopic) return res.status(400).json({ error: "A trend topic or prompt is required." });
+      if (isGeminiConfigured(personalGemini.apiKey)) {
+        const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
+        if (!q.ok) return res.status(429).json({ error: q.error });
+      }
       const result = await generateIntelligenceScripts({
         trendTopic: String(trendTopic),
         trendSummary: String(trendSummary || trendTopic),
@@ -3403,10 +7710,11 @@ async function startServer() {
         targetDurationSec: Math.max(MIN_VIDEO_DURATION_SEC, Number(targetDurationSec) || 35),
         genre,
         writingStyle,
-        sourceUrl
+        sourceUrl,
+        geminiApiKey: personalGemini.apiKey
       });
       const pack = {
-        id: `scr_${crypto3.randomUUID().slice(0, 8)}`,
+        id: `scr_${crypto7.randomUUID().slice(0, 8)}`,
         trendId: trendId || void 0,
         ...result,
         approvalStatus: "draft",
@@ -3420,7 +7728,7 @@ async function startServer() {
         action: `Generated ${pack.variants.length} ${pack.genre || "Viral"} Scripts`,
         detail: `${pack.trendTopic.slice(0, 56)} (${pack.language})`
       });
-      const saved = await writeWorkspace(mode, state);
+      const saved = await writeReqWorkspace(req, state);
       res.json({ workspace: saved, scriptId: pack.id });
     } catch (err) {
       res.status(500).json({ error: err.message || "Script generation failed." });
@@ -3428,13 +7736,16 @@ async function startServer() {
   });
   app.post("/api/intelligence/:id/rewrite", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const pack = state.scripts.find((s) => s.id === req.params.id);
       if (!pack) return res.status(404).json({ error: "Script pack not found." });
       const { variantId, action } = req.body;
       const targetVar = pack.variants.find((v) => v.id === variantId) || pack.variants.find((v) => v.id === pack.selectedVariantId) || pack.variants[0];
       if (!targetVar) return res.status(404).json({ error: "Script variant not found." });
+      if (isGeminiConfigured(personalGemini.apiKey)) {
+        const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
+        if (!q.ok) return res.status(429).json({ error: q.error });
+      }
       const rewritten = await rewriteScriptVariant({
         hook3s: targetVar.hook3s,
         body: targetVar.body,
@@ -3443,7 +7754,8 @@ async function startServer() {
         genre: pack.genre,
         writingStyle: pack.writingStyle,
         language: pack.language,
-        personality: state.twin.personality
+        personality: state.twin.personality,
+        geminiApiKey: personalGemini.apiKey
       });
       targetVar.hook3s = rewritten.hook3s;
       targetVar.body = rewritten.body;
@@ -3460,7 +7772,7 @@ async function startServer() {
         action: `Script Rewritten (${action})`,
         detail: `${pack.trendTopic.slice(0, 54)} (${rewritten.wordCount} words)`
       });
-      const saved = await writeWorkspace(mode, state);
+      const saved = await writeReqWorkspace(req, state);
       res.json({ workspace: saved, action });
     } catch (err) {
       res.status(500).json({ error: err.message || "Script rewrite failed." });
@@ -3468,8 +7780,7 @@ async function startServer() {
   });
   app.put("/api/intelligence/:id", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const idx = state.scripts.findIndex((s) => s.id === req.params.id);
       if (idx === -1) return res.status(404).json({ error: "Script pack not found." });
       state.scripts[idx] = {
@@ -3485,15 +7796,14 @@ async function startServer() {
           detail: state.scripts[idx].trendTopic.slice(0, 72)
         });
       }
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/voice/audition", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const {
         text,
         provider,
@@ -3503,13 +7813,14 @@ async function startServer() {
         speakingSpeed,
         prosodyPreset,
         pitchWarmth,
-        naturalPauses
+        naturalPauses,
+        productionStyle
       } = req.body;
       if (!text || !text.trim()) {
         return res.status(400).json({ error: "Audition script text is required." });
       }
-      const filename = `audition_${Date.now()}_${crypto3.randomUUID().slice(0, 5)}.wav`;
-      const outPath = path5.join(AUDIO_DIR, filename);
+      const filename = `audition_${Date.now()}_${crypto7.randomUUID().slice(0, 5)}.wav`;
+      const outPath = path11.join(AUDIO_DIR, filename);
       let actualTtsModel = "";
       let resolvedProvider = provider;
       let resolvedVoiceLabel = voiceIdentity || "en-US-AndrewMultilingualNeural";
@@ -3517,26 +7828,36 @@ async function startServer() {
       if (provider === "free_hindi_neural") {
         try {
           const persona = state.twin.personality;
+          const isComedy = productionStyle === "comedy_skit";
+          const effectiveSpeed = isComedy ? Math.max(1.12, Number(speakingSpeed) || persona.voicePace || 1.14) : Number(speakingSpeed) || persona.voicePace || 1.08;
+          const effectivePreset = prosodyPreset || (isComedy ? "lively_creator" : persona.voiceProsodyPreset || "friendly_explainer");
           const edgeRes = await synthesizeEdgeNeuralSpeechWav({
             text: text.slice(0, 2200),
             voiceIdentity: voiceIdentity || persona.preferredVoiceId || "en-US-AndrewMultilingualNeural",
             language: language || "Hindi",
-            speakingSpeed: Number(speakingSpeed) || persona.voicePace || 0.95,
-            prosodyPreset: prosodyPreset || persona.voiceProsodyPreset || "warm_storyteller",
-            pitchWarmth: pitchWarmth || persona.voicePitchWarmth || "warm",
+            speakingSpeed: effectiveSpeed,
+            prosodyPreset: effectivePreset,
+            pitchWarmth: pitchWarmth || (isComedy ? "bright" : persona.voicePitchWarmth || "warm"),
             naturalPauses: typeof naturalPauses === "boolean" ? naturalPauses : persona.naturalPausesEnabled !== false,
             outputWavPath: outPath
           });
           actualTtsModel = edgeRes.voiceUsed;
           resolvedVoiceLabel = `${edgeRes.voiceUsed} (Free Conversational Hindi Neural)`;
         } catch (edgeErr) {
+          const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
+          if (!q.ok) {
+            return res.status(429).json({
+              error: `Free Edge TTS stream temporarily unreachable (${edgeErr.message || "network"}) and ${q.error}`
+            });
+          }
           const ttsResult = await synthesizeGeminiSpeechWav({
             text: text.slice(0, 900),
             provider: "gemini_lite_tts",
             voiceIdentity: "Charon",
             language: language || "Hindi",
             emotion: emotion || "Conversational Editorial",
-            outputWavPath: outPath
+            outputWavPath: outPath,
+            geminiApiKey: personalGemini.apiKey
           });
           resolvedProvider = "gemini_lite_tts";
           actualTtsModel = ttsResult.modelUsed;
@@ -3566,46 +7887,60 @@ async function startServer() {
           });
         }
         const buf = Buffer.from(await resp.arrayBuffer());
-        await fs5.writeFile(outPath, buf);
+        await fs11.writeFile(outPath, buf);
         resolvedVoiceLabel = `${voiceIdentity || "Kokoro Local"} (Self-Hosted)`;
       } else if (provider === "elevenlabs_webhook") {
         const connector = state.integrations.find((i) => i.id === "elevenlabs_webhook");
         if (!connector?.endpointUrl) {
           return res.status(400).json({
-            error: "ElevenLabs Personal Voice Clone connector is unconfigured. Configure its webhook URL in Integrations before auditioning."
+            error: "ElevenLabs Personal Voice Clone connector requires YOUR endpoint URL and API key in Integrations so ElevenLabs bills your account ($0.00 developer bill)."
           });
         }
-        const resp = await fetch(connector.endpointUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text, voiceIdentity, language, emotion })
+        const { url, headers, method } = buildHttpNodeRequestConfig(connector);
+        const resp = await fetch(url, {
+          method: method === "GET" ? "POST" : method,
+          headers,
+          body: JSON.stringify({
+            text,
+            model_id: "eleven_multilingual_v2",
+            voiceIdentity,
+            language,
+            emotion
+          }),
+          signal: AbortSignal.timeout(25e3)
         });
         if (!resp.ok) {
+          const errText = (await resp.text().catch(() => "")).slice(0, 180);
           return res.status(502).json({
-            error: `ElevenLabs webhook returned HTTP ${resp.status}.`
+            error: `ElevenLabs webhook returned HTTP ${resp.status}${errText ? `: ${errText}` : ""}. Verify your personal API token in Integrations.`
           });
         }
         const buf = Buffer.from(await resp.arrayBuffer());
-        await fs5.writeFile(outPath, buf);
-        resolvedVoiceLabel = voiceIdentity || "Authorized Cloned Voice";
+        await fs11.writeFile(outPath, buf);
+        resolvedVoiceLabel = `${voiceIdentity || "Authorized Cloned Voice"} (Your Token)`;
       } else {
+        const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
+        if (!q.ok) {
+          return res.status(429).json({ error: q.error });
+        }
         const ttsResult = await synthesizeGeminiSpeechWav({
           text: text.slice(0, 900),
           provider,
           voiceIdentity: voiceIdentity || "Charon",
           language: language || "English",
           emotion: emotion || "Conversational Editorial",
-          outputWavPath: outPath
+          outputWavPath: outPath,
+          geminiApiKey: personalGemini.apiKey
         });
         actualTtsModel = ttsResult.modelUsed;
-        resolvedVoiceLabel = `${voiceIdentity || "Charon"} (Studio Preset \u2014 Non-Cloned)`;
-        fallbackNotice = `${actualTtsModel ? `Synthesized via ${actualTtsModel}. ` : ""}Using Gemini studio voice persona (not a personal voice clone). Configure ElevenLabs in Integrations for personal cloning.`;
+        resolvedVoiceLabel = `${voiceIdentity || "Charon"} (${personalGemini.isPersonalByo ? "Your Gemini Key" : "Studio Preset \u2014 Non-Cloned"})`;
+        fallbackNotice = `${actualTtsModel ? `Synthesized via ${actualTtsModel}. ` : ""}${personalGemini.isPersonalByo ? "Billed strictly to your own Gemini API key." : "Using Gemini studio voice persona (not a personal voice clone). Configure ElevenLabs or your own Gemini key in Integrations."}`;
       }
       const durationSec = await getMediaDurationSec(outPath) || Math.max(3, Math.round(text.split(/\s+/).length / 2.3));
-      const estCost = resolvedProvider === "free_hindi_neural" || resolvedProvider === "kokoro_local" || resolvedProvider === "piper_local" || resolvedProvider === "ambient_studio" ? 0 : resolvedProvider === "elevenlabs_webhook" ? Number((durationSec / 60 * 0.18).toFixed(4)) : resolvedProvider === "gemini_flash_tts" ? Number((durationSec / 60 * 0.03).toFixed(4)) : Number((durationSec / 60 * 0.015).toFixed(4));
-      const providerLabel = resolvedProvider === "free_hindi_neural" ? "Free Natural Hindi / Indian Neural Voice" : resolvedProvider === "ambient_studio" ? "Free Studio Rhythm Bed" : actualTtsModel === "gemini-2.5-flash-preview-tts" ? "Gemini 2.5 Flash Preview TTS" : resolvedProvider === "gemini_flash_tts" ? "Gemini 3.8 Flash TTS" : resolvedProvider === "gemini_lite_tts" ? "Gemini 3.8 Flash Lite TTS" : resolvedProvider === "elevenlabs_webhook" ? "ElevenLabs Personal Clone" : "Local Kokoro / Piper";
+      const estCost = resolvedProvider === "elevenlabs_webhook" ? Number((durationSec / 60 * 0.18).toFixed(4)) : 0;
+      const providerLabel = resolvedProvider === "free_hindi_neural" ? "Free Natural Hindi / Indian Neural Voice" : resolvedProvider === "ambient_studio" ? "Free Studio Rhythm Bed" : actualTtsModel === "gemini-2.5-flash-preview-tts" ? "Gemini 2.5 Flash Preview TTS" : resolvedProvider === "gemini_flash_tts" ? "Gemini 3.8 Flash TTS" : resolvedProvider === "gemini_lite_tts" ? "Gemini 3.8 Flash Lite TTS" : resolvedProvider === "elevenlabs_webhook" ? "ElevenLabs Personal Clone (Your Token)" : "Local Kokoro / Piper";
       const audition = {
-        id: `aud_${crypto3.randomUUID().slice(0, 8)}`,
+        id: `aud_${crypto7.randomUUID().slice(0, 8)}`,
         provider: resolvedProvider,
         providerLabel,
         voiceIdentity: resolvedVoiceLabel,
@@ -3628,7 +7963,7 @@ async function startServer() {
         detail: `${durationSec}s WAV synthesized (${audition.voiceIdentity})`,
         costImpactUsd: estCost
       });
-      const saved = await writeWorkspace(mode, state);
+      const saved = await writeReqWorkspace(req, state);
       res.json({ workspace: saved, audition });
     } catch (err) {
       res.status(500).json({ error: err.message || "Voice audition failed." });
@@ -3636,47 +7971,96 @@ async function startServer() {
   });
   app.post("/api/studio/estimate", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { personalGemini, state } = await readReqWorkspace(req);
       const { qualityTier, voiceProvider, visualProvider, durationSec } = req.body;
-      const estimate = estimateJobCost(
-        state,
-        qualityTier || "balanced",
-        voiceProvider || "free_hindi_neural",
-        visualProvider || "ffmpeg_local",
-        Math.max(MIN_VIDEO_DURATION_SEC, Number(durationSec) || MIN_VIDEO_DURATION_SEC)
-      );
+      const safeDur = Math.max(MIN_VIDEO_DURATION_SEC, Number(durationSec) || MIN_VIDEO_DURATION_SEC);
+      const qTier = qualityTier || "local_free";
+      const vProv = voiceProvider || "free_hindi_neural";
+      const visProv = visualProvider || "ffmpeg_local";
+      const veoGate = visProv === "gemini_omni_veo" ? await evaluatePaidVeoAccess({
+        req,
+        hasPersonalGeminiKey: personalGemini.isPersonalByo
+      }) : void 0;
+      const estimate = estimateJobCost(state, qTier, vProv, visProv, safeDur, veoGate);
       res.json(estimate);
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
+  app.get("/api/studio/prompt-library", (_req, res) => {
+    res.json({ templates: VISUAL_PROMPT_LIBRARY });
+  });
   app.post("/api/studio/plan-visuals", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
-      const { title, scriptText, language, backgroundStyle, presenterMode, voiceIdentity, portraitAssetId } = req.body;
+      const { mode, ownerKey, personalGemini, state } = await readReqWorkspace(req);
+      const {
+        title,
+        scriptText,
+        language,
+        format,
+        genre,
+        writingStyle,
+        emotion,
+        backgroundStyle,
+        presenterMode,
+        productionStyle,
+        shootingAngle,
+        voiceIdentity,
+        portraitAssetId,
+        beatTemplateOverrides
+      } = req.body;
+      const normalizedOverrides = {};
+      if (beatTemplateOverrides && typeof beatTemplateOverrides === "object") {
+        for (const [k, v] of Object.entries(beatTemplateOverrides)) {
+          const num = Number(k);
+          if (Number.isInteger(num) && num >= 0 && num < 6 && typeof v === "string" && v.trim()) {
+            normalizedOverrides[num] = v.trim();
+          }
+        }
+      }
       const imageAssets = state.twin.faceAssets.filter((f) => !/\.(mp4|mov|webm)$/i.test(f.url)).map((f) => ({
         id: f.id,
         url: f.url,
         diskPath: resolveLocalAssetPath(f.url) || void 0
       }));
+      let allowGeminiVision = false;
+      if (isGeminiConfigured(personalGemini.apiKey)) {
+        if (personalGemini.isPersonalByo) {
+          allowGeminiVision = true;
+        } else {
+          const q = await inspectFreeGeminiQuota(req, ownerKey);
+          if (q.hourlyRemaining > 0 && q.dailyRemaining > 0) {
+            allowGeminiVision = true;
+            await consumeFreeGeminiQuota(req, ownerKey, 1, false);
+          }
+        }
+      }
       const planned = await planAndFetchScriptVisuals({
         title: String(title || "TwinForge Studio Production"),
         scriptText: String(scriptText || title || ""),
         language: language || state.twin.personality.primaryLanguage,
+        format,
+        genre,
+        writingStyle,
+        emotion,
         backgroundStyle: backgroundStyle || "Auto-Match Script Theme",
         presenterMode: presenterMode || "auto_match",
+        productionStyle: productionStyle || "auto_genre",
+        shootingAngle: shootingAngle || "auto_director",
         voiceIdentity: voiceIdentity || state.twin.personality.preferredVoiceId,
         mode,
-        twinFaceImageAssets: imageAssets,
-        preferredPortraitId: portraitAssetId
+        twinFaceImageAssets: allowGeminiVision ? imageAssets : [],
+        preferredPortraitId: portraitAssetId,
+        beatTemplateOverrides: normalizedOverrides,
+        geminiApiKey: personalGemini.apiKey
       });
       res.json({
         beats: planned.beats,
         presenterModeResolved: planned.presenter.presenterModeResolved,
         presenterLabel: planned.presenter.presenterLabel,
-        presenterImageUrls: planned.presenter.presenterImageUrls
+        presenterImageUrls: planned.presenter.presenterImageUrls,
+        productionStyleResolved: planned.productionStyleResolved,
+        visionAnalysisUsed: planned.visionAnalysisUsed
       });
     } catch (err) {
       res.status(500).json({ error: err.message || "Visual planning failed." });
@@ -3684,8 +8068,7 @@ async function startServer() {
   });
   app.post("/api/studio/render", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { mode, ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const {
         title,
         scriptId,
@@ -3721,28 +8104,74 @@ async function startServer() {
         MIN_VIDEO_DURATION_SEC,
         Math.min(120, Math.round(Number(targetDurationSec) || Math.round(words / 2.2) || MIN_VIDEO_DURATION_SEC))
       );
-      const costEst = estimateJobCost(state, qualityTier, voiceProvider, visualProvider, estSec);
+      const veoGate = visualProvider === "gemini_omni_veo" ? await evaluatePaidVeoAccess({
+        req,
+        hasPersonalGeminiKey: personalGemini.isPersonalByo
+      }) : void 0;
+      const costEst = estimateJobCost(state, qualityTier, voiceProvider, visualProvider, estSec, veoGate);
+      if (visualProvider === "gemini_omni_veo" && (!veoGate || !veoGate.allowed)) {
+        return res.status(403).json({
+          error: veoGate?.reason || "Developer Zero-Bill Shield is ACTIVE: Server-hosted Gemini Omni / Veo is locked ($0.00 developer risk).",
+          code: "PAID_VEO_LOCKED_ZERO_DEV_BILL",
+          estimate: costEst
+        });
+      }
       if (costEst.requiresExplicitPaidApproval && !approvedPaidCharge) {
         return res.status(402).json({
           error: "Explicit user cost authorization required before executing this render.",
           estimate: costEst
         });
       }
+      let externalPaidConnector;
+      if (visualProvider === "liveportrait_webhook" || visualProvider === "heygen_webhook" || visualProvider === "custom_paid_video_webhook") {
+        const lookupId = visualProvider === "custom_paid_video_webhook" ? "custom_paid_video_webhook" : "liveportrait_heygen";
+        externalPaidConnector = state.integrations.find((i) => i.id === lookupId);
+        if (!externalPaidConnector?.endpointUrl) {
+          return res.status(400).json({
+            error: `${visualProvider === "custom_paid_video_webhook" ? "Custom Paid Video API" : "External LivePortrait/HeyGen"} endpoint URL and YOUR API token must be configured in Integrations so you pay your own provider bill ($0.00 developer bill).`
+          });
+        }
+        const cfg = buildHttpNodeRequestConfig(externalPaidConnector);
+        const hasAuth = Boolean(externalPaidConnector.apiToken?.trim()) || Object.keys(cfg.headers).some((k) => k.toLowerCase() !== "content-type");
+        if (!hasAuth) {
+          return res.status(400).json({
+            error: `${externalPaidConnector.name} requires YOUR own API Token / Authorization key in Integrations before rendering ($0.00 developer cost).`
+          });
+        }
+      }
       const twinFaceImgAssets = state.twin.faceAssets.filter((f) => !/\.(mp4|mov|webm)$/i.test(f.url)).map((f) => ({
         id: f.id,
         url: f.url,
         diskPath: resolveLocalAssetPath(f.url) || void 0
       }));
+      const rawOverrides = req.body.beatTemplateOverrides;
+      const normalizedRenderOverrides = {};
+      if (rawOverrides && typeof rawOverrides === "object") {
+        for (const [k, v] of Object.entries(rawOverrides)) {
+          const num = Number(k);
+          if (Number.isInteger(num) && num >= 0 && num < 6 && typeof v === "string" && v.trim()) {
+            normalizedRenderOverrides[num] = v.trim();
+          }
+        }
+      }
       const plannedVisuals = await planAndFetchScriptVisuals({
         title: title || "TwinForge Studio Production",
         scriptText: scriptText || title || "",
         language: language || state.twin.personality.primaryLanguage,
+        format: format || "Talking-Head",
+        genre: req.body.genre,
+        writingStyle: req.body.writingStyle,
+        emotion,
         backgroundStyle: backgroundStyle || "Auto-Match Script Theme",
         presenterMode: req.body.presenterMode || "auto_match",
+        productionStyle: req.body.productionStyle || "auto_genre",
+        shootingAngle: req.body.shootingAngle || "auto_director",
         voiceIdentity: voiceIdentity || state.twin.personality.preferredVoiceId,
         mode,
         twinFaceImageAssets: twinFaceImgAssets,
-        preferredPortraitId: portraitAssetId
+        preferredPortraitId: portraitAssetId,
+        beatTemplateOverrides: normalizedRenderOverrides,
+        geminiApiKey: personalGemini.apiKey
       });
       const chosenAsset = state.twin.faceAssets.find((f) => f.id === portraitAssetId) || state.twin.faceAssets[0];
       const portraitPath = plannedVisuals.presenter.presenterDiskPaths[0] || resolveLocalAssetPath(chosenAsset?.url) || plannedVisuals.beatDiskPaths.find((p) => Boolean(p));
@@ -3757,66 +8186,108 @@ async function startServer() {
       if (!audioPath && (scriptText?.trim() || title?.trim())) {
         const spokenText = (scriptText || title).trim();
         if (voiceProvider === "free_hindi_neural") {
-          const wavName = `render_hindi_${Date.now()}_${crypto3.randomUUID().slice(0, 4)}.wav`;
-          const wavOut = path5.join(AUDIO_DIR, wavName);
+          const wavName = `render_hindi_${Date.now()}_${crypto7.randomUUID().slice(0, 4)}.wav`;
+          const wavOut = path11.join(AUDIO_DIR, wavName);
           const persona = state.twin.personality;
+          const isComedy = plannedVisuals.productionStyleResolved === "comedy_skit";
+          const effectiveSpeed = isComedy ? Math.max(1.12, Number(speakingSpeed) || persona.voicePace || 1.14) : Number(speakingSpeed) || persona.voicePace || 1.08;
+          const effectivePreset = req.body.prosodyPreset || (isComedy ? "lively_creator" : persona.voiceProsodyPreset || "friendly_explainer");
           try {
             await synthesizeEdgeNeuralSpeechWav({
               text: spokenText.slice(0, 2200),
               voiceIdentity: voiceIdentity || persona.preferredVoiceId || "en-US-AndrewMultilingualNeural",
               language: language || "Hindi",
-              speakingSpeed: Number(speakingSpeed) || persona.voicePace || 0.95,
-              prosodyPreset: req.body.prosodyPreset || persona.voiceProsodyPreset || "warm_storyteller",
-              pitchWarmth: req.body.pitchWarmth || persona.voicePitchWarmth || "warm",
+              speakingSpeed: effectiveSpeed,
+              prosodyPreset: effectivePreset,
+              pitchWarmth: req.body.pitchWarmth || (isComedy ? "bright" : persona.voicePitchWarmth || "warm"),
               naturalPauses: typeof req.body.naturalPauses === "boolean" ? req.body.naturalPauses : persona.naturalPausesEnabled !== false,
               outputWavPath: wavOut
             });
             audioPath = wavOut;
             actualVoiceCost = 0;
           } catch {
+            const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
+            if (!q.ok) return res.status(429).json({ error: q.error });
             await synthesizeGeminiSpeechWav({
               text: spokenText.slice(0, 900),
               provider: "gemini_lite_tts",
               voiceIdentity: "Charon",
               language: language || "Hindi",
               emotion: emotion || "Conversational",
-              outputWavPath: wavOut
+              outputWavPath: wavOut,
+              geminiApiKey: personalGemini.apiKey
             });
             audioPath = wavOut;
             actualVoiceCost = 0;
           }
+        } else if (voiceProvider === "elevenlabs_webhook") {
+          const elConn = state.integrations.find((i) => i.id === "elevenlabs_webhook");
+          if (!elConn?.endpointUrl) {
+            return res.status(400).json({
+              error: "ElevenLabs Personal Voice Clone requires YOUR endpoint URL and API token in Integrations ($0.00 developer cost)."
+            });
+          }
+          const { url, headers, method } = buildHttpNodeRequestConfig(elConn);
+          const elResp = await fetch(url, {
+            method: method === "GET" ? "POST" : method,
+            headers,
+            body: JSON.stringify({
+              text: spokenText.slice(0, 1500),
+              model_id: "eleven_multilingual_v2",
+              voiceIdentity,
+              language,
+              emotion
+            }),
+            signal: AbortSignal.timeout(25e3)
+          });
+          if (!elResp.ok) {
+            const errTxt = (await elResp.text().catch(() => "")).slice(0, 180);
+            return res.status(502).json({
+              error: `ElevenLabs webhook failed (HTTP ${elResp.status})${errTxt ? `: ${errTxt}` : ""}.`
+            });
+          }
+          const wavName = `render_el_${Date.now()}_${crypto7.randomUUID().slice(0, 4)}.wav`;
+          const wavOut = path11.join(AUDIO_DIR, wavName);
+          await fs11.writeFile(wavOut, Buffer.from(await elResp.arrayBuffer()));
+          audioPath = wavOut;
+          actualVoiceCost = costEst.estimatedVoiceUsd;
         } else if (voiceProvider === "gemini_flash_tts" || voiceProvider === "gemini_lite_tts") {
-          const wavName = `render_tts_${Date.now()}_${crypto3.randomUUID().slice(0, 4)}.wav`;
-          const wavOut = path5.join(AUDIO_DIR, wavName);
+          const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
+          if (!q.ok) return res.status(429).json({ error: q.error });
+          const wavName = `render_tts_${Date.now()}_${crypto7.randomUUID().slice(0, 4)}.wav`;
+          const wavOut = path11.join(AUDIO_DIR, wavName);
           await synthesizeGeminiSpeechWav({
             text: spokenText.slice(0, 900),
             provider: voiceProvider,
             voiceIdentity: voiceIdentity || "Charon",
             language: language || "English",
             emotion: emotion || "Editorial",
-            outputWavPath: wavOut
+            outputWavPath: wavOut,
+            geminiApiKey: personalGemini.apiKey
           });
           audioPath = wavOut;
           actualVoiceCost = costEst.estimatedVoiceUsd;
         }
       }
-      const jobId = `vid_${crypto3.randomUUID().slice(0, 8)}`;
+      const jobId = `vid_${crypto7.randomUUID().slice(0, 8)}`;
       const outVideoName = `${jobId}.mp4`;
       const outThumbName = `${jobId}.jpg`;
-      const outVideoPath = path5.join(VIDEOS_DIR, outVideoName);
-      const outThumbPath = path5.join(COVERS_DIR, outThumbName);
+      const outVideoPath = path11.join(VIDEOS_DIR, outVideoName);
+      const outThumbPath = path11.join(COVERS_DIR, outThumbName);
       let actualVisualCost = 0;
       let durationSec = estSec;
       let provenanceNote = "";
+      let costBilledTo = voiceProvider === "elevenlabs_webhook" ? "tester_byo_token" : personalGemini.isPersonalByo && (voiceProvider === "gemini_flash_tts" || voiceProvider === "gemini_lite_tts") ? "user_byo_gemini" : "free";
       if (visualProvider === "gemini_omni_veo") {
-        const rawVeoPath = path5.join(VIDEOS_DIR, `${jobId}_raw_veo.mp4`);
+        const rawVeoPath = path11.join(VIDEOS_DIR, `${jobId}_raw_veo.mp4`);
         const veoAspect = aspectRatio === "16:9" ? "16:9" : "9:16";
         await generatePremiumVeoClip({
           portraitImagePath: portraitPath,
           prompt: `Photorealistic studio talking-head creator speaking calmly with natural blinking, subtle head movement, and ${emotion} expression. Framing: ${framing}. Lighting: warm architectural studio. Wardrobe: ${wardrobeNote || "tailored blazer"}.`,
           aspectRatio: veoAspect,
           durationSec: Math.min(10, Math.max(4, Math.round(estSec))),
-          outputRawMp4Path: rawVeoPath
+          outputRawMp4Path: rawVeoPath,
+          geminiApiKey: veoGate?.billedTo === "owner" ? void 0 : personalGemini.apiKey
         });
         const mastered = await muxAudioAndWatermarkOnVideoFFmpeg({
           sourceVideoPath: rawVeoPath,
@@ -3828,7 +8299,50 @@ async function startServer() {
         });
         durationSec = mastered.durationSec;
         actualVisualCost = costEst.estimatedVisualUsd;
-        provenanceNote = "Gemini Omni / Veo Motion + Local FFmpeg Mastering";
+        costBilledTo = veoGate?.billedTo === "owner" ? "owner" : "user_byo_gemini";
+        provenanceNote = veoGate?.billedTo === "owner" ? "Gemini Omni / Veo Motion (Owner Unlocked) + Local FFmpeg Mastering" : "Gemini Omni / Veo Motion (Your Personal Gemini Key) + Local FFmpeg Mastering";
+      } else if (externalPaidConnector) {
+        const reqOrigin = `${req.headers["x-forwarded-proto"] || req.protocol}://${req.headers["x-forwarded-host"] || req.get("host")}`;
+        const rawWorkerMp4 = path11.join(VIDEOS_DIR, `${jobId}_raw_worker.mp4`);
+        const publicPortraitUrl = chosenAsset?.url ? `${reqOrigin}${chosenAsset.url}` : "";
+        const publicAudioUrl = audioPath ? `${reqOrigin}/api/media/audio/${path11.basename(audioPath)}` : "";
+        await dispatchExternalPaidVideoWorker({
+          connector: externalPaidConnector,
+          vars: {
+            id: jobId,
+            title: title || "TwinForge Production",
+            scriptText: scriptText || title || "",
+            aspectRatio: aspectRatio || "9:16",
+            emotion: emotion || "Conversational",
+            portraitUrl: publicPortraitUrl,
+            audioUrl: publicAudioUrl,
+            durationSec: String(estSec)
+          },
+          defaultPayload: {
+            jobId,
+            provider: visualProvider,
+            title,
+            scriptText,
+            aspectRatio: aspectRatio || "9:16",
+            emotion,
+            durationSec: estSec,
+            portraitUrl: publicPortraitUrl,
+            audioUrl: publicAudioUrl
+          },
+          outputRawMp4Path: rawWorkerMp4
+        });
+        const mastered = await muxAudioAndWatermarkOnVideoFFmpeg({
+          sourceVideoPath: rawWorkerMp4,
+          audioPath,
+          aiDisclosureWatermark,
+          watermarkText: state.settings.watermarkText,
+          outputVideoPath: outVideoPath,
+          outputThumbPath: outThumbPath
+        });
+        durationSec = mastered.durationSec;
+        actualVisualCost = costEst.estimatedVisualUsd;
+        costBilledTo = "tester_byo_token";
+        provenanceNote = `${externalPaidConnector.name} (Tester BYO Token) + Local FFmpeg Mastering`;
       } else {
         if (visualProvider === "free_hf_space") {
           const connector = state.integrations.find((i) => i.id === "free_hf_space");
@@ -3854,21 +8368,34 @@ async function startServer() {
             });
           }
         }
-        if (visualProvider === "liveportrait_webhook" || visualProvider === "heygen_webhook") {
-          const connector = state.integrations.find((i) => i.id === "liveportrait_heygen");
-          if (!connector?.endpointUrl) {
-            return res.status(400).json({
-              error: "External LivePortrait/HeyGen webhook URL is not configured in Integrations. Never silently downgrading\u2014please configure it or choose a Free Motion / Gemini Veo engine."
-            });
-          }
-        }
         const sceneImagePaths = plannedVisuals.presenter.presenterDiskPaths;
         const sceneBackgroundPaths = plannedVisuals.beatDiskPaths.filter((p) => Boolean(p));
+        const requestedAngle = req.body.shootingAngle || "auto_director";
+        const requestedGrade = req.body.colorGrade || "teal_amber_cinema";
+        const requestedAnimMode = req.body.animationMode || "cinematic_layered";
+        const requestedTransition = req.body.transitionStyle || "whip_pan";
         const rendered = await renderTwinVideoFFmpeg({
           portraitPath,
           sceneImagePaths,
           sceneBackgroundPaths,
           presenterMode: plannedVisuals.presenter.presenterModeResolved,
+          productionStyle: plannedVisuals.productionStyleResolved,
+          shootingAngle: requestedAngle,
+          colorGrade: requestedGrade,
+          animationMode: requestedAnimMode,
+          transitionStyle: requestedTransition,
+          beatOverlays: plannedVisuals.beats.map((b) => ({
+            headline: b.headline,
+            calloutText: b.calloutText,
+            subBadge: b.subBadge,
+            isPunchline: b.isPunchline,
+            motionGraphicPreset: b.motionGraphicPreset,
+            cameraMotion: b.cameraMotion,
+            shootingAngle: b.shootingAngle,
+            colorAccent: b.accentHex,
+            startPct: b.startPct,
+            endPct: b.endPct
+          })),
           audioPath,
           durationSec: estSec,
           aspectRatio: aspectRatio || "9:16",
@@ -3884,7 +8411,8 @@ async function startServer() {
           outputThumbPath: outThumbPath
         });
         durationSec = rendered.durationSec;
-        provenanceNote = qualityTier === "local_free" ? voiceProvider === "free_hindi_neural" ? `Free Natural Hindi Neural (${voiceIdentity || "Andrew"}) \xB7 ${plannedVisuals.presenter.presenterLabel} \xB7 6-Scene Script B-Roll ($0.00)` : `Free 6-Shot Script B-Roll Director \xB7 ${plannedVisuals.presenter.presenterLabel} ($0.00)` : `Balanced Mode \xB7 Gemini Speech \xB7 ${plannedVisuals.presenter.presenterLabel}`;
+        const visionTag = plannedVisuals.visionAnalysisUsed ? " \xB7 Gemini Vision Prompt Library" : " \xB7 Prompt Library";
+        provenanceNote = qualityTier === "local_free" ? voiceProvider === "free_hindi_neural" ? `Free Natural Hindi Neural (${voiceIdentity || "Andrew"}) \xB7 ${plannedVisuals.productionStyleResolved.replace("_", " ")}${visionTag} ($0.00)` : voiceProvider === "gemini_lite_tts" || voiceProvider === "gemini_flash_tts" ? `Free-Tier Gemini 3.8 TTS (${voiceIdentity || "Kore"}) \xB7 ${plannedVisuals.productionStyleResolved.replace("_", " ")}${visionTag} ($0.00)` : `Free 6-Shot ${plannedVisuals.productionStyleResolved.replace("_", " ")} Cinema Director${visionTag} ($0.00)` : `Balanced Cinema Mode \xB7 ${plannedVisuals.productionStyleResolved.replace("_", " ")}${visionTag}`;
       }
       const processingMs = Date.now() - startMs;
       const actualCostUsd = Number((actualVoiceCost + actualVisualCost).toFixed(4));
@@ -3895,7 +8423,7 @@ async function startServer() {
         trendTopic: trendTopic || "Custom Studio Script",
         qualityTier: qualityTier || "balanced",
         voiceProvider,
-        voiceIdentity: voiceIdentity || "Charon",
+        voiceIdentity: voiceIdentity || "Kore",
         visualProvider,
         aspectRatio: aspectRatio || "9:16",
         format: format || "Talking-Head",
@@ -3904,6 +8432,11 @@ async function startServer() {
         framing: framing || "Close-Up Studio",
         backgroundStyle: backgroundStyle || "Auto-Match Script Theme",
         presenterMode: plannedVisuals.presenter.presenterModeResolved,
+        productionStyle: plannedVisuals.productionStyleResolved,
+        shootingAngle: req.body.shootingAngle || "auto_director",
+        colorGrade: req.body.colorGrade || "teal_amber_cinema",
+        animationMode: req.body.animationMode || "cinematic_layered",
+        transitionStyle: req.body.transitionStyle || "whip_pan",
         wardrobeNote: wardrobeNote || "Studio Attire",
         speakingSpeed: Number(speakingSpeed) || 1,
         voiceIntensity: voiceIntensity || "Balanced",
@@ -3912,13 +8445,14 @@ async function startServer() {
         estimatedCostUsd: costEst.estimatedTotalUsd,
         actualCostUsd,
         approvedPaidCharge: Boolean(approvedPaidCharge),
+        costBilledTo,
         durationSec,
         processingMs,
         status: "completed",
         reviewStatus: "pending",
         videoUrl: `/api/media/videos/${outVideoName}`,
         thumbnailUrl: `/api/media/covers/${outThumbName}`,
-        audioUrl: audioPath ? `/api/media/audio/${path5.basename(audioPath)}` : void 0,
+        audioUrl: audioPath ? `/api/media/audio/${path11.basename(audioPath)}` : void 0,
         provenanceNote,
         createdAt: (/* @__PURE__ */ new Date()).toISOString()
       };
@@ -3928,10 +8462,10 @@ async function startServer() {
         actor: state.twin.personality.creatorName || "Creator",
         category: "render",
         action: `Rendered ${job.aspectRatio} MP4 (${job.qualityTier})`,
-        detail: `${job.title} \xB7 ${durationSec}s in ${(processingMs / 1e3).toFixed(1)}s \xB7 Est $${costEst.estimatedTotalUsd.toFixed(3)} / Actual $${actualCostUsd.toFixed(3)}`,
+        detail: `${job.title} \xB7 ${durationSec}s in ${(processingMs / 1e3).toFixed(1)}s \xB7 Est $${costEst.estimatedTotalUsd.toFixed(3)} / Actual $${actualCostUsd.toFixed(3)} \xB7 Billed: ${costBilledTo}`,
         costImpactUsd: actualCostUsd
       });
-      const saved = await writeWorkspace(mode, state);
+      const saved = await writeReqWorkspace(req, state);
       res.json({ workspace: saved, video: job });
     } catch (err) {
       res.status(500).json({ error: err.message || "Video render failed." });
@@ -3939,8 +8473,7 @@ async function startServer() {
   });
   app.post("/api/studio/upload-rendered", upload.single("video"), async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       if (!state.twin.consent.attested) {
         return res.status(403).json({
           error: "Biometric likeness consent must be attested in My Digital Twin before generating digital twin videos."
@@ -3951,16 +8484,16 @@ async function startServer() {
       }
       const startMs = Date.now();
       const meta = req.body;
-      const jobId = `vid_${crypto3.randomUUID().slice(0, 8)}`;
+      const jobId = `vid_${crypto7.randomUUID().slice(0, 8)}`;
       const outVideoName = `${jobId}.mp4`;
       const outThumbName = `${jobId}.jpg`;
-      const outVideoPath = path5.join(VIDEOS_DIR, outVideoName);
-      const outThumbPath = path5.join(COVERS_DIR, outThumbName);
+      const outVideoPath = path11.join(VIDEOS_DIR, outVideoName);
+      const outThumbPath = path11.join(COVERS_DIR, outThumbName);
       const candidateAudioPath = resolveLocalAssetPath(meta.auditionAudioUrl);
       let audioPath;
       if (candidateAudioPath) {
         try {
-          await fs5.access(candidateAudioPath);
+          await fs11.access(candidateAudioPath);
           audioPath = candidateAudioPath;
         } catch {
           audioPath = void 0;
@@ -3977,7 +8510,7 @@ async function startServer() {
         outputVideoPath: outVideoPath,
         outputThumbPath: outThumbPath
       });
-      await fs5.unlink(req.file.path).catch(() => {
+      await fs11.unlink(req.file.path).catch(() => {
       });
       const actualVoiceCost = Number(meta.actualVoiceCostUsd) || 0;
       const processingMs = Date.now() - startMs;
@@ -3997,6 +8530,11 @@ async function startServer() {
         framing: meta.framing || "Close-Up Studio",
         backgroundStyle: meta.backgroundStyle || "Auto-Match Script Theme",
         presenterMode: meta.presenterMode || "auto_match",
+        productionStyle: meta.productionStyle || "auto_genre",
+        shootingAngle: meta.shootingAngle || "auto_director",
+        colorGrade: meta.colorGrade || "teal_amber_cinema",
+        animationMode: meta.animationMode || "cinematic_layered",
+        transitionStyle: meta.transitionStyle || "whip_pan",
         wardrobeNote: meta.wardrobeNote || "Studio Attire",
         speakingSpeed: Number(meta.speakingSpeed) || 1,
         voiceIntensity: meta.voiceIntensity || "Balanced",
@@ -4011,7 +8549,7 @@ async function startServer() {
         reviewStatus: "pending",
         videoUrl: `/api/media/videos/${outVideoName}`,
         thumbnailUrl: `/api/media/covers/${outThumbName}`,
-        audioUrl: audioPath ? `/api/media/audio/${path5.basename(audioPath)}` : void 0,
+        audioUrl: audioPath ? `/api/media/audio/${path11.basename(audioPath)}` : void 0,
         provenanceNote: actualVoiceCost > 0 ? "Free Live Motion Animator ($0.00 Visual) + Gemini Speech + FFmpeg MP4 Master" : meta.voiceProvider === "free_hindi_neural" ? `100% Free Hindi/Indian Neural Voice (${meta.voiceIdentity || "Madhur"}) + Live Motion Animator ($0.00)` : "100% Free Live Motion & Expression Animator ($0.00) \xB7 FFmpeg H.264 Master",
         createdAt: (/* @__PURE__ */ new Date()).toISOString()
       };
@@ -4023,7 +8561,7 @@ async function startServer() {
         detail: `${job.title} \xB7 ${job.durationSec}s \xB7 Actual $${actualVoiceCost.toFixed(3)}`,
         costImpactUsd: actualVoiceCost
       });
-      const saved = await writeWorkspace(mode, state);
+      const saved = await writeReqWorkspace(req, state);
       res.json({ workspace: saved, video: job });
     } catch (err) {
       res.status(500).json({ error: err.message || "Failed to master animated recording." });
@@ -4031,8 +8569,7 @@ async function startServer() {
   });
   app.put("/api/library/:id/review", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const video = state.videos.find((v) => v.id === req.params.id);
       if (!video) return res.status(404).json({ error: "Video not found." });
       video.reviewStatus = req.body.reviewStatus;
@@ -4042,24 +8579,23 @@ async function startServer() {
         action: `Video ${req.body.reviewStatus}`,
         detail: video.title
       });
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.delete("/api/library/:id", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const target = state.videos.find((v) => v.id === req.params.id);
       if (!target) return res.status(404).json({ error: "Video not found." });
       state.videos = state.videos.filter((v) => v.id !== req.params.id);
       if (target.videoUrl.startsWith("/api/media/videos/")) {
-        await fs5.unlink(path5.join(VIDEOS_DIR, path5.basename(target.videoUrl))).catch(() => {
+        await fs11.unlink(path11.join(VIDEOS_DIR, path11.basename(target.videoUrl))).catch(() => {
         });
       }
       if (target.thumbnailUrl.startsWith("/api/media/covers/")) {
-        await fs5.unlink(path5.join(COVERS_DIR, path5.basename(target.thumbnailUrl))).catch(() => {
+        await fs11.unlink(path11.join(COVERS_DIR, path11.basename(target.thumbnailUrl))).catch(() => {
         });
       }
       appendAuditLog(state, {
@@ -4068,19 +8604,30 @@ async function startServer() {
         action: "Video Deleted from Library",
         detail: target.title
       });
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/benchmarks/run", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { ownerKey, personalGemini, state } = await readReqWorkspace(req);
       const { providerId, scriptExcerpt, approvedPaidCharge } = req.body;
       const bm = state.benchmarks.find((b) => b.providerId === providerId);
       if (!bm) return res.status(404).json({ error: "Benchmark provider not found." });
       const sampleScript = String(scriptExcerpt || "").trim() || "Every creator assumes camera gear drives retention, when clarity in the first three seconds decides everything.";
+      if (providerId === "gemini_omni_veo") {
+        const veoGate = await evaluatePaidVeoAccess({
+          req,
+          hasPersonalGeminiKey: personalGemini.isPersonalByo
+        });
+        if (!veoGate.allowed) {
+          return res.status(403).json({
+            error: veoGate.reason || "Developer Zero-Bill Shield is ACTIVE: Server-hosted Gemini Omni / Veo benchmark is locked ($0.00 developer risk).",
+            code: "PAID_VEO_LOCKED_ZERO_DEV_BILL"
+          });
+        }
+      }
       if (bm.tier === "premium" && !approvedPaidCharge) {
         return res.status(402).json({
           error: "Explicit user cost approval required to run a paid-tier provider benchmark."
@@ -4089,7 +8636,7 @@ async function startServer() {
       const startMs = Date.now();
       if (providerId === "free_hindi_neural") {
         const fname = `bm_free_hindi_${Date.now()}.wav`;
-        const out = path5.join(AUDIO_DIR, fname);
+        const out = path11.join(AUDIO_DIR, fname);
         const edgeRes = await synthesizeEdgeNeuralSpeechWav({
           text: sampleScript === "Every creator assumes camera gear drives retention, when clarity in the first three seconds decides everything." ? "\u0928\u092E\u0938\u094D\u0924\u0947, \u092E\u0948\u0902 \u0906\u092A\u0915\u093E \u0921\u093F\u091C\u093F\u091F\u0932 \u091F\u094D\u0935\u093F\u0928 \u0939\u0942\u0901\u0964 \u0906\u091C \u0939\u092E \u092C\u093F\u0932\u094D\u0915\u0941\u0932 \u092A\u094D\u0930\u093E\u0915\u0943\u0924\u093F\u0915 \u0939\u093F\u0902\u0926\u0940 \u0906\u0935\u093E\u091C\u093C \u0914\u0930 \u0915\u092E \u0938\u0947 \u0915\u092E \u0924\u0940\u0938 \u0938\u0947\u0915\u0902\u0921 \u0915\u0947 \u0935\u0940\u0921\u093F\u092F\u094B \u0915\u0940 \u0917\u0941\u0923\u0935\u0924\u094D\u0924\u093E \u091C\u093E\u0902\u091A \u0930\u0939\u0947 \u0939\u0948\u0902\u0964" : sampleScript,
           voiceIdentity: state.twin.personality.preferredVoiceId || "hi-IN-MadhurNeural",
@@ -4105,15 +8652,18 @@ async function startServer() {
         bm.benchmarkedAt = (/* @__PURE__ */ new Date()).toISOString();
         bm.notes = `Measured $0.00 Hindi neural synthesis (${edgeRes.voiceUsed}) in ${elapsed}ms. Audition for natural Hindi cadence & pronunciation.`;
       } else if (providerId === "gemini_lite_tts" || providerId === "gemini_flash_tts") {
+        const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
+        if (!q.ok) return res.status(429).json({ error: q.error });
         const fname = `bm_${providerId}_${Date.now()}.wav`;
-        const out = path5.join(AUDIO_DIR, fname);
+        const out = path11.join(AUDIO_DIR, fname);
         await synthesizeGeminiSpeechWav({
           text: sampleScript,
           provider: providerId,
           voiceIdentity: "Charon",
           language: state.twin.personality.primaryLanguage || "English",
           emotion: "Conversational Editorial",
-          outputWavPath: out
+          outputWavPath: out,
+          geminiApiKey: personalGemini.apiKey
         });
         const elapsed = Date.now() - startMs;
         bm.verified = true;
@@ -4123,6 +8673,37 @@ async function startServer() {
         bm.scriptExcerpt = sampleScript;
         bm.benchmarkedAt = (/* @__PURE__ */ new Date()).toISOString();
         bm.notes = `Measured live WAV synthesis in ${elapsed}ms. Audition side-by-side to evaluate voice similarity & clarity.`;
+      } else if (providerId === "elevenlabs_webhook") {
+        const elConn = state.integrations.find((i) => i.id === "elevenlabs_webhook");
+        if (!elConn?.endpointUrl || !elConn?.apiToken) {
+          return res.status(400).json({
+            error: "Configure YOUR ElevenLabs endpoint URL and API key in Integrations before running this benchmark ($0.00 developer cost)."
+          });
+        }
+        const { url, headers, method } = buildHttpNodeRequestConfig(elConn);
+        const resp = await fetch(url, {
+          method: method === "GET" ? "POST" : method,
+          headers,
+          body: JSON.stringify({
+            text: sampleScript,
+            model_id: "eleven_multilingual_v2",
+            language: state.twin.personality.primaryLanguage || "English"
+          }),
+          signal: AbortSignal.timeout(25e3)
+        });
+        if (!resp.ok) {
+          return res.status(502).json({ error: `ElevenLabs benchmark returned HTTP ${resp.status}.` });
+        }
+        const fname = `bm_elevenlabs_${Date.now()}.wav`;
+        await fs11.writeFile(path11.join(AUDIO_DIR, fname), Buffer.from(await resp.arrayBuffer()));
+        const elapsed = Date.now() - startMs;
+        bm.verified = true;
+        bm.processingMs = elapsed;
+        bm.sampleOutputUrl = `/api/media/audio/${fname}`;
+        bm.sampleType = "audio";
+        bm.scriptExcerpt = sampleScript;
+        bm.benchmarkedAt = (/* @__PURE__ */ new Date()).toISOString();
+        bm.notes = `Measured ElevenLabs BYO token synthesis in ${elapsed}ms (billed to your ElevenLabs key).`;
       } else if (providerId === "ffmpeg_local") {
         const portrait = resolveLocalAssetPath(state.twin.faceAssets[0]?.url);
         if (!portrait) {
@@ -4145,8 +8726,8 @@ async function startServer() {
           subtitlesEnabled: true,
           aiDisclosureWatermark: true,
           watermarkText: state.settings.watermarkText,
-          outputVideoPath: path5.join(VIDEOS_DIR, vName),
-          outputThumbPath: path5.join(COVERS_DIR, tName)
+          outputVideoPath: path11.join(VIDEOS_DIR, vName),
+          outputThumbPath: path11.join(COVERS_DIR, tName)
         });
         bm.verified = true;
         bm.processingMs = rendered.processingMs;
@@ -4160,7 +8741,17 @@ async function startServer() {
         if (!portrait) {
           return res.status(400).json({ error: "Upload a portrait first to benchmark Veo image-to-video." });
         }
-        const rawVeo = path5.join(VIDEOS_DIR, `bm_veo_raw_${Date.now()}.mp4`);
+        const veoGate = await evaluatePaidVeoAccess({
+          req,
+          hasPersonalGeminiKey: personalGemini.isPersonalByo
+        });
+        if (!veoGate.allowed) {
+          return res.status(403).json({
+            error: veoGate.reason || "Zero-Bill Shield Active: Add your own Gemini API key in Account Vault.",
+            code: "PAID_VEO_LOCKED_ZERO_DEV_BILL"
+          });
+        }
+        const rawVeo = path11.join(VIDEOS_DIR, `bm_veo_raw_${Date.now()}.mp4`);
         const vName = `bm_veo_${Date.now()}.mp4`;
         const tName = `bm_veo_${Date.now()}.jpg`;
         await generatePremiumVeoClip({
@@ -4168,14 +8759,15 @@ async function startServer() {
           prompt: `Photorealistic studio creator speaking calmly with natural facial expressions and blinking. ${sampleScript}`,
           aspectRatio: "9:16",
           durationSec: 5,
-          outputRawMp4Path: rawVeo
+          outputRawMp4Path: rawVeo,
+          geminiApiKey: veoGate.billedTo === "owner" ? void 0 : personalGemini.apiKey
         });
         await muxAudioAndWatermarkOnVideoFFmpeg({
           sourceVideoPath: rawVeo,
           aiDisclosureWatermark: true,
           watermarkText: state.settings.watermarkText,
-          outputVideoPath: path5.join(VIDEOS_DIR, vName),
-          outputThumbPath: path5.join(COVERS_DIR, tName)
+          outputVideoPath: path11.join(VIDEOS_DIR, vName),
+          outputThumbPath: path11.join(COVERS_DIR, tName)
         });
         const elapsed = Date.now() - startMs;
         bm.verified = true;
@@ -4184,13 +8776,61 @@ async function startServer() {
         bm.sampleType = "video";
         bm.scriptExcerpt = sampleScript;
         bm.benchmarkedAt = (/* @__PURE__ */ new Date()).toISOString();
-        bm.notes = `Measured Gemini Omni/Veo + FFmpeg master in ${elapsed}ms.`;
+        bm.notes = `Measured Gemini Omni/Veo (${veoGate.billedTo === "owner" ? "Owner" : "Personal Key"}) + FFmpeg master in ${elapsed}ms.`;
+      } else if (providerId === "liveportrait_webhook" || providerId === "heygen_webhook" || providerId === "custom_paid_video_webhook") {
+        const lookupId = providerId === "custom_paid_video_webhook" ? "custom_paid_video_webhook" : "liveportrait_heygen";
+        const conn = state.integrations.find((i) => i.id === lookupId);
+        if (!conn?.endpointUrl || !conn?.apiToken) {
+          return res.status(400).json({
+            error: `Configure YOUR ${bm.providerName} endpoint URL & API token in Integrations before benchmarking ($0.00 developer cost).`
+          });
+        }
+        const reqOrigin = `${req.headers["x-forwarded-proto"] || req.protocol}://${req.headers["x-forwarded-host"] || req.get("host")}`;
+        const rawWorker = path11.join(VIDEOS_DIR, `bm_worker_raw_${Date.now()}.mp4`);
+        const vName = `bm_worker_${Date.now()}.mp4`;
+        const tName = `bm_worker_${Date.now()}.jpg`;
+        await dispatchExternalPaidVideoWorker({
+          connector: conn,
+          vars: {
+            id: `bm_${Date.now()}`,
+            title: `Benchmark \xB7 ${bm.providerName}`,
+            scriptText: sampleScript,
+            aspectRatio: "9:16",
+            emotion: "Editorial",
+            portraitUrl: state.twin.faceAssets[0]?.url ? `${reqOrigin}${state.twin.faceAssets[0].url}` : "",
+            audioUrl: "",
+            durationSec: "5"
+          },
+          defaultPayload: {
+            provider: providerId,
+            scriptText: sampleScript,
+            aspectRatio: "9:16",
+            durationSec: 5,
+            portraitUrl: state.twin.faceAssets[0]?.url ? `${reqOrigin}${state.twin.faceAssets[0].url}` : ""
+          },
+          outputRawMp4Path: rawWorker
+        });
+        await muxAudioAndWatermarkOnVideoFFmpeg({
+          sourceVideoPath: rawWorker,
+          aiDisclosureWatermark: true,
+          watermarkText: state.settings.watermarkText,
+          outputVideoPath: path11.join(VIDEOS_DIR, vName),
+          outputThumbPath: path11.join(COVERS_DIR, tName)
+        });
+        const elapsed = Date.now() - startMs;
+        bm.verified = true;
+        bm.processingMs = elapsed;
+        bm.sampleOutputUrl = `/api/media/videos/${vName}`;
+        bm.sampleType = "video";
+        bm.scriptExcerpt = sampleScript;
+        bm.benchmarkedAt = (/* @__PURE__ */ new Date()).toISOString();
+        bm.notes = `Measured ${bm.providerName} (Tester BYO token) + FFmpeg master in ${elapsed}ms.`;
       } else {
         return res.status(400).json({
           error: `${bm.providerName} requires a configured external endpoint in Integrations before benchmarking.`
         });
       }
-      const saved = await writeWorkspace(mode, state);
+      const saved = await writeReqWorkspace(req, state);
       res.json({ workspace: saved, benchmark: bm });
     } catch (err) {
       res.status(500).json({ error: err.message || "Benchmark execution failed." });
@@ -4198,27 +8838,25 @@ async function startServer() {
   });
   app.put("/api/benchmarks/:id/rate", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const bm = state.benchmarks.find((b) => b.id === req.params.id);
       if (!bm) return res.status(404).json({ error: "Benchmark not found." });
       bm.metrics = { ...bm.metrics, ...req.body.metrics };
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/automation/dispatch", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const { workflowName, eventType, targetWebhookUrl, payload } = req.body;
       const n8nIntegration = state.integrations.find((i) => i.id === "n8n_webhook");
       const url = String(targetWebhookUrl || n8nIntegration?.endpointUrl || "").trim();
-      const jobId = `job_${crypto3.randomUUID().slice(0, 8)}`;
-      const idempotencyKey = `idem_${crypto3.randomUUID().slice(0, 12)}`;
+      const jobId = `job_${crypto7.randomUUID().slice(0, 8)}`;
+      const idempotencyKey = `idem_${crypto7.randomUUID().slice(0, 12)}`;
       const bodyStr = JSON.stringify({ jobId, idempotencyKey, eventType, timestamp: (/* @__PURE__ */ new Date()).toISOString(), payload });
-      const sig = crypto3.createHmac("sha256", process.env.WEBHOOK_SECRET || "twinforge-local-signing-key").update(bodyStr).digest("hex");
+      const sig = crypto7.createHmac("sha256", process.env.WEBHOOK_SECRET || "twinforge-local-signing-key").update(bodyStr).digest("hex");
       const logs = [
         `[${(/* @__PURE__ */ new Date()).toLocaleTimeString()}] Created job ${jobId} (idempotency=${idempotencyKey})`,
         `[${(/* @__PURE__ */ new Date()).toLocaleTimeString()}] Signed payload HMAC-SHA256 (${sig.slice(0, 14)}...)`
@@ -4270,15 +8908,14 @@ async function startServer() {
         action: `Webhook ${status}`,
         detail: `${workflowName || eventType} -> ${url || "No endpoint"}`
       });
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/automation/retry/:id", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const job = state.automationJobs.find((j) => j.id === req.params.id);
       if (!job) return res.status(404).json({ error: "Job not found." });
       job.attempts += 1;
@@ -4301,36 +8938,34 @@ async function startServer() {
           job.logs.push(`[${(/* @__PURE__ */ new Date()).toLocaleTimeString()}] Retry #${job.attempts} error: ${err.message}`);
         }
       }
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/automation/toggle/:id", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const job = state.automationJobs.find((j) => j.id === req.params.id);
       if (!job) return res.status(404).json({ error: "Job not found." });
       job.status = job.status === "paused" ? "queued" : "paused";
       job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
       job.logs.push(`[${(/* @__PURE__ */ new Date()).toLocaleTimeString()}] Operator set status to ${job.status}`);
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/automation/webhook/callback", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const { jobId, status, detail } = req.body;
       const job = state.automationJobs.find((j) => j.id === jobId);
       if (job) {
         job.status = status || "succeeded";
         job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
         job.logs.push(`[${(/* @__PURE__ */ new Date()).toLocaleTimeString()}] Inbound callback: ${detail || job.status}`);
-        await writeWorkspace(mode, state);
+        await writeReqWorkspace(req, state);
       }
       res.json({ received: true });
     } catch (err) {
@@ -4339,13 +8974,12 @@ async function startServer() {
   });
   app.post("/api/publishing/draft", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const { videoId, platform, caption, hashtags, scheduledFor } = req.body;
       const video = state.videos.find((v) => v.id === videoId);
       if (!video) return res.status(404).json({ error: "Selected video not found in library." });
       state.publishingDrafts.unshift({
-        id: `pub_${crypto3.randomUUID().slice(0, 8)}`,
+        id: `pub_${crypto7.randomUUID().slice(0, 8)}`,
         videoId: video.id,
         videoTitle: video.title,
         thumbnailUrl: video.thumbnailUrl,
@@ -4359,70 +8993,202 @@ async function startServer() {
         publishStatus: "draft",
         statusNote: "Saved as draft. Human approval required prior to external delivery."
       });
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.put("/api/publishing/:id", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const idx = state.publishingDrafts.findIndex((p) => p.id === req.params.id);
       if (idx === -1) return res.status(404).json({ error: "Publishing draft not found." });
       state.publishingDrafts[idx] = { ...state.publishingDrafts[idx], ...req.body };
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/publishing/:id/dispatch", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const draft = state.publishingDrafts.find((p) => p.id === req.params.id);
       if (!draft) return res.status(404).json({ error: "Publishing draft not found." });
       if (draft.approvalStatus !== "approved") {
         return res.status(400).json({ error: "Human approval is required before dispatching to publishing connectors." });
       }
+      const targetConnectorId = req.body?.targetConnectorId;
+      const igConnector = state.integrations.find((i) => i.id === "instagram_direct");
+      const fbConnector = state.integrations.find((i) => i.id === "facebook_direct");
+      const httpNode = state.integrations.find((i) => i.id === "n8n_http_node");
       const socialConnector = state.integrations.find((i) => i.id === "social_graph_connector");
       const n8nConnector = state.integrations.find((i) => i.id === "n8n_webhook");
-      const targetUrl = socialConnector?.endpointUrl || n8nConnector?.endpointUrl;
-      if (!targetUrl) {
+      const chosenConnector = (targetConnectorId ? state.integrations.find((i) => i.id === targetConnectorId) : void 0) || (draft.platform.toLowerCase().includes("instagram") && igConnector?.configured ? igConnector : void 0) || (draft.platform.toLowerCase().includes("facebook") && fbConnector?.configured ? fbConnector : void 0) || (httpNode?.configured ? httpNode : void 0) || (socialConnector?.endpointUrl ? socialConnector : void 0) || (n8nConnector?.endpointUrl ? n8nConnector : void 0);
+      const reqOrigin = `${req.headers["x-forwarded-proto"] || req.protocol}://${req.headers["x-forwarded-host"] || req.get("host")}`;
+      const captionFull = `${draft.caption}
+
+${draft.hashtags.join(" ")}`.trim();
+      if (!chosenConnector || !chosenConnector.endpointUrl && !chosenConnector.apiToken) {
         draft.publishStatus = "scheduled";
-        draft.statusNote = "No live publishing webhook configured. Kept as Scheduled Draft (never falsely marked Published).";
-        return res.json(await writeWorkspace(mode, state));
+        draft.statusNote = "No Instagram/Facebook Token or n8n HTTP Node URL configured yet. Kept as Scheduled Draft (never falsely marked Published).";
+        return res.json(await writeReqWorkspace(req, state));
       }
-      const resp = await fetch(targetUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(draft)
-      });
-      if (resp.ok) {
-        const receipt = `rcpt_${crypto3.randomUUID().slice(0, 8)}`;
-        draft.publishStatus = "published";
-        draft.receiptId = receipt;
-        draft.receiptConfirmedAt = (/* @__PURE__ */ new Date()).toISOString();
-        draft.statusNote = `Confirmed delivery receipt ${receipt} from external publisher.`;
+      if (chosenConnector.id === "instagram_direct") {
+        const igUserId = (chosenConnector.accountId || "").trim();
+        const token = (chosenConnector.apiToken || "").trim();
+        if (!igUserId || !token) {
+          return res.status(400).json({
+            error: "Instagram Business Account ID and Meta Access Token are required in Publishing or Integrations."
+          });
+        }
+        const mediaBase = (chosenConnector.publicMediaBaseUrl || reqOrigin).replace(/\/+$/, "");
+        const publicVideoUrl = `${mediaBase}${draft.videoUrl}`;
+        if (/localhost|127\.0\.0\.1|0\.0\.0\.0/.test(publicVideoUrl) && !chosenConnector.publicMediaBaseUrl) {
+          draft.publishStatus = "failed";
+          draft.statusNote = "Instagram Graph API requires a public HTTPS video URL to fetch MP4 bytes. Open the Instagram Direct Connector drawer and set Public Media Base URL (or run via your *.run.app preview URL).";
+          return res.json(await writeReqWorkspace(req, state));
+        }
+        const createUrl = `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`;
+        const createResp = await fetch(createUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            media_type: "REELS",
+            video_url: publicVideoUrl,
+            caption: captionFull,
+            access_token: token
+          }),
+          signal: AbortSignal.timeout(15e3)
+        });
+        const createData = await createResp.json().catch(() => ({}));
+        if (!createResp.ok || !createData?.id) {
+          draft.publishStatus = "failed";
+          draft.statusNote = `Instagram Graph API container error (HTTP ${createResp.status}): ${createData?.error?.message || JSON.stringify(createData).slice(0, 180)}`;
+        } else {
+          await new Promise((r) => setTimeout(r, 1500));
+          const pubUrl = `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media_publish`;
+          const pubResp = await fetch(pubUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              creation_id: createData.id,
+              access_token: token
+            }),
+            signal: AbortSignal.timeout(15e3)
+          });
+          const pubData = await pubResp.json().catch(() => ({}));
+          if (pubResp.ok && pubData?.id) {
+            draft.publishStatus = "published";
+            draft.receiptId = String(pubData.id);
+            draft.receiptConfirmedAt = (/* @__PURE__ */ new Date()).toISOString();
+            draft.statusNote = `Published to Instagram Reels via Graph API (Media ID: ${pubData.id}).`;
+          } else {
+            draft.publishStatus = "scheduled";
+            draft.receiptId = String(createData.id);
+            draft.statusNote = `Instagram container created (${createData.id}); Graph publish status: ${pubData?.error?.message || `HTTP ${pubResp.status} (container still processing on Meta)`}.`;
+          }
+        }
+      } else if (chosenConnector.id === "facebook_direct") {
+        const pageId = (chosenConnector.accountId || "").trim();
+        const token = (chosenConnector.apiToken || "").trim();
+        if (!pageId || !token) {
+          return res.status(400).json({
+            error: "Facebook Page ID and Page Access Token are required in Publishing or Integrations."
+          });
+        }
+        const mediaBase = (chosenConnector.publicMediaBaseUrl || reqOrigin).replace(/\/+$/, "");
+        const publicVideoUrl = `${mediaBase}${draft.videoUrl}`;
+        const fbUrl = `https://graph.facebook.com/v21.0/${encodeURIComponent(pageId)}/videos`;
+        const fbResp = await fetch(fbUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            file_url: publicVideoUrl,
+            title: draft.videoTitle,
+            description: captionFull,
+            access_token: token
+          }),
+          signal: AbortSignal.timeout(15e3)
+        });
+        const fbData = await fbResp.json().catch(() => ({}));
+        if (fbResp.ok && fbData?.id) {
+          draft.publishStatus = "published";
+          draft.receiptId = String(fbData.id);
+          draft.receiptConfirmedAt = (/* @__PURE__ */ new Date()).toISOString();
+          draft.statusNote = `Published to Facebook Page via Graph API (Video ID: ${fbData.id}).`;
+        } else {
+          draft.publishStatus = "failed";
+          draft.statusNote = `Facebook Graph API error (HTTP ${fbResp.status}): ${fbData?.error?.message || JSON.stringify(fbData).slice(0, 180)}`;
+        }
       } else {
-        draft.publishStatus = "failed";
-        draft.statusNote = `Publisher returned HTTP ${resp.status}; post was not published.`;
+        const { url, headers, method } = buildHttpNodeRequestConfig(chosenConnector);
+        if (!url) {
+          draft.publishStatus = "scheduled";
+          draft.statusNote = "HTTP Node Endpoint URL is blank. Saved as Scheduled Draft.";
+          return res.json(await writeReqWorkspace(req, state));
+        }
+        const mediaBase = (chosenConnector.publicMediaBaseUrl || reqOrigin).replace(/\/+$/, "");
+        const vars = {
+          id: draft.id,
+          title: draft.videoTitle,
+          platform: draft.platform,
+          videoUrl: `${mediaBase}${draft.videoUrl}`,
+          thumbnailUrl: `${mediaBase}${draft.thumbnailUrl}`,
+          caption: draft.caption,
+          hashtags: draft.hashtags.join(" "),
+          aspectRatio: draft.aspectRatio,
+          scheduledFor: draft.scheduledFor
+        };
+        const bodyStr = method === "GET" ? void 0 : chosenConnector.id === "n8n_http_node" ? renderHttpNodePayload(chosenConnector.payloadTemplateJson, vars) : JSON.stringify({ ...draft, publicVideoUrl: vars.videoUrl });
+        const resp = await fetch(url, {
+          method,
+          headers,
+          body: bodyStr,
+          signal: AbortSignal.timeout(12e3)
+        });
+        const respPreview = (await resp.text().catch(() => "")).slice(0, 180);
+        if (resp.ok) {
+          const receipt = `http_${crypto7.randomUUID().slice(0, 8)}`;
+          draft.publishStatus = "published";
+          draft.receiptId = receipt;
+          draft.receiptConfirmedAt = (/* @__PURE__ */ new Date()).toISOString();
+          draft.statusNote = `HTTP ${resp.status} confirmed via ${chosenConnector.name} (${receipt})${respPreview ? ` \xB7 ${respPreview}` : ""}.`;
+        } else {
+          draft.publishStatus = "failed";
+          draft.statusNote = `${chosenConnector.name} returned HTTP ${resp.status}: ${respPreview || "request failed"}`;
+        }
+        state.automationJobs.unshift({
+          id: `job_${crypto7.randomUUID().slice(0, 8)}`,
+          workflowName: `${chosenConnector.name} -> ${draft.platform}`,
+          eventType: "publish.ready",
+          targetWebhookUrl: url,
+          idempotencyKey: `idem_${crypto7.randomUUID().slice(0, 10)}`,
+          payloadSummary: `${method} \xB7 ${draft.videoTitle.slice(0, 50)}`,
+          status: resp.ok ? "succeeded" : "failed",
+          attempts: 1,
+          maxAttempts: 3,
+          signaturePreview: `auth=${chosenConnector.authType || "bearer"}`,
+          responseCode: resp.status,
+          providerCostUsd: 0,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+          updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          logs: [`[${(/* @__PURE__ */ new Date()).toLocaleTimeString()}] ${method} ${url} -> HTTP ${resp.status}`]
+        });
       }
       appendAuditLog(state, {
         actor: state.twin.personality.creatorName || "Creator",
         category: "publishing",
         action: `Publishing ${draft.publishStatus}`,
-        detail: `${draft.platform} \xB7 ${draft.videoTitle}`
+        detail: `${draft.platform} \xB7 ${draft.videoTitle} (${chosenConnector.name})`
       });
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/analytics/log", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const b = req.body;
       const views = Math.max(0, Number(b.views) || 0);
       const shares = Math.max(0, Number(b.shares) || 0);
@@ -4430,7 +9196,7 @@ async function startServer() {
       const saves = Math.max(0, Number(b.saves) || 0);
       const engagementRate = views > 0 ? Number(((shares + comments + saves) / views * 100).toFixed(2)) : 0;
       state.analytics.unshift({
-        id: `an_${crypto3.randomUUID().slice(0, 8)}`,
+        id: `an_${crypto7.randomUUID().slice(0, 8)}`,
         videoId: String(b.videoId || ""),
         title: String(b.title || "Logged Video"),
         platform: b.platform || "Instagram Reels",
@@ -4450,86 +9216,332 @@ async function startServer() {
         productionCostUsd: Number(b.productionCostUsd) || 0,
         loggedAt: (/* @__PURE__ */ new Date()).toISOString()
       });
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
+  app.post("/api/integrations/auto-connect-free", async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      state.settings.defaultQualityTier = "local_free";
+      if (state.twin.personality.preferredVoiceProvider === "elevenlabs_webhook") {
+        state.twin.personality.preferredVoiceProvider = "free_hindi_neural";
+      }
+      const freeIds = ["free_hindi_neural", "free_canvas_animator", "ffmpeg_local", "gemini_intelligence"];
+      let connectedCount = 0;
+      for (const id of freeIds) {
+        const conn = state.integrations.find((i) => i.id === id);
+        if (!conn) continue;
+        const ok = id === "ffmpeg_local" ? state.capabilities.ffmpegAvailable : id === "gemini_intelligence" ? state.capabilities.geminiConfigured : true;
+        conn.configured = ok;
+        conn.status = ok ? "connected" : id === "gemini_intelligence" ? "unconfigured" : "unreachable";
+        conn.lastCheckedAt = now;
+        conn.lastTestResult = {
+          ok,
+          message: ok ? `Auto-connected free $0.00 engine (${conn.name}).` : id === "gemini_intelligence" ? "GEMINI_API_KEY secret not set yet; Free Hindi Voice & Canvas Animator remain connected." : "FFmpeg binary not detected on host.",
+          testedAt: now
+        };
+        if (ok) connectedCount++;
+      }
+      appendAuditLog(state, {
+        actor: state.twin.personality.creatorName || "Creator",
+        category: "security",
+        action: "Auto-Connected Free Engines ($0.00)",
+        detail: `Verified ${connectedCount} built-in free engines and defaulted Video Studio to Local Free Cinema.`
+      });
+      const saved = await writeReqWorkspace(req, state);
+      res.json(saved);
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Failed to auto-connect free engines." });
+    }
+  });
   app.put("/api/integrations/:id", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       const item = state.integrations.find((i) => i.id === req.params.id);
       if (!item) return res.status(404).json({ error: "Integration not found." });
-      item.endpointUrl = String(req.body.endpointUrl || "").trim();
-      item.configured = Boolean(item.endpointUrl);
+      if (typeof req.body.endpointUrl === "string") {
+        item.endpointUrl = req.body.endpointUrl.trim();
+      }
+      if (typeof req.body.httpMethod === "string") {
+        item.httpMethod = req.body.httpMethod;
+      }
+      if (typeof req.body.authType === "string") {
+        item.authType = req.body.authType;
+      }
+      if (typeof req.body.authHeaderName === "string") {
+        item.authHeaderName = req.body.authHeaderName.trim();
+      }
+      if (typeof req.body.apiToken === "string") {
+        item.apiToken = req.body.apiToken.trim();
+      }
+      if (typeof req.body.accountId === "string") {
+        item.accountId = req.body.accountId.trim();
+      }
+      if (typeof req.body.publicMediaBaseUrl === "string") {
+        item.publicMediaBaseUrl = req.body.publicMediaBaseUrl.trim();
+      }
+      if (typeof req.body.customHeadersJson === "string") {
+        item.customHeadersJson = req.body.customHeadersJson;
+      }
+      if (typeof req.body.payloadTemplateJson === "string") {
+        item.payloadTemplateJson = req.body.payloadTemplateJson;
+      }
+      if (item.nodeKind === "instagram_graph" || item.nodeKind === "facebook_graph") {
+        item.configured = Boolean(item.accountId && item.apiToken);
+      } else {
+        item.configured = Boolean(item.endpointUrl);
+      }
       item.status = item.configured ? "connected" : "unconfigured";
       item.lastCheckedAt = (/* @__PURE__ */ new Date()).toISOString();
       appendAuditLog(state, {
         actor: state.twin.personality.creatorName || "Creator",
         category: "security",
-        action: "Integration Endpoint Updated",
+        action: "Integration Node Updated",
         detail: `${item.name} (${item.configured ? "Configured" : "Cleared"})`
       });
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/integrations/:id/test", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { personalGemini, state } = await readReqWorkspace(req);
       const item = state.integrations.find((i) => i.id === req.params.id);
       if (!item) return res.status(404).json({ error: "Integration not found." });
-      item.lastCheckedAt = (/* @__PURE__ */ new Date()).toISOString();
-      if (item.id === "gemini_intelligence" || item.id === "gemini_omni_veo") {
-        item.status = state.capabilities.geminiConfigured ? "connected" : "unconfigured";
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      item.lastCheckedAt = now;
+      if (item.id === "gemini_intelligence") {
+        const usable = isGeminiConfigured(personalGemini.apiKey);
+        item.status = usable ? "connected" : "unconfigured";
+        item.lastTestResult = {
+          ok: usable,
+          message: personalGemini.isPersonalByo ? `Personal Gemini API key verified (${personalGemini.maskedKey}). Calls bill your own Gemini account.` : usable ? "Server-side Free-Tier Gemini preview active (quota protected). Add your own Gemini key in Account Vault for personal billing." : "GEMINI_API_KEY missing. Sign in and add your own Gemini API key in Account Vault.",
+          testedAt: now
+        };
+      } else if (item.id === "gemini_omni_veo") {
+        const flagOn = isPaidVeoFlagEnabled();
+        const ownerOk = isOwnerAuthorized(req);
+        const byoOk = personalGemini.isPersonalByo;
+        const usable = byoOk || state.capabilities.geminiConfigured && flagOn && ownerOk;
+        item.status = usable ? "connected" : "unconfigured";
+        item.lastTestResult = {
+          ok: true,
+          message: byoOk ? `Unlocked with your personal Gemini API key (${personalGemini.maskedKey}) \u2014 Veo bills your own Google API account ($0.00 developer cost).` : ownerOk && flagOn ? "Paid Veo UNLOCKED for verified Developer Owner session." : "Server-Protected ($0.00 developer risk). Sign in with Email and add your own Gemini API key in Account Vault, or use Auto-Connected Free Cinema ($0.00).",
+          testedAt: now
+        };
       } else if (item.id === "ffmpeg_local") {
         item.status = state.capabilities.ffmpegAvailable ? "connected" : "unreachable";
+        item.lastTestResult = {
+          ok: state.capabilities.ffmpegAvailable,
+          message: state.capabilities.ffmpegAvailable ? "Local FFmpeg binary healthy." : "FFmpeg missing.",
+          testedAt: now
+        };
+      } else if (item.id === "instagram_direct") {
+        if (!item.accountId || !item.apiToken) {
+          item.status = "unconfigured";
+          item.lastTestResult = {
+            ok: false,
+            message: "Enter both IG Business Account ID and Meta Graph Access Token first.",
+            testedAt: now
+          };
+        } else {
+          try {
+            const url = `https://graph.facebook.com/v21.0/${encodeURIComponent(item.accountId)}?fields=id,username,name&access_token=${encodeURIComponent(item.apiToken)}`;
+            const resp = await fetch(url, { signal: AbortSignal.timeout(8e3) });
+            const bodyText = await resp.text();
+            item.status = resp.ok ? "connected" : "unreachable";
+            item.lastTestResult = {
+              ok: resp.ok,
+              statusCode: resp.status,
+              message: resp.ok ? "Instagram Graph Account verified & ready for Reels publishing." : `Meta Graph API returned HTTP ${resp.status}`,
+              responsePreview: bodyText.slice(0, 260),
+              testedAt: now
+            };
+          } catch (netErr) {
+            item.status = "unreachable";
+            item.lastTestResult = {
+              ok: false,
+              message: netErr.message || "Failed contacting Meta Graph API",
+              testedAt: now
+            };
+          }
+        }
+      } else if (item.id === "facebook_direct") {
+        if (!item.accountId || !item.apiToken) {
+          item.status = "unconfigured";
+          item.lastTestResult = {
+            ok: false,
+            message: "Enter both Facebook Page ID and Page Access Token first.",
+            testedAt: now
+          };
+        } else {
+          try {
+            const url = `https://graph.facebook.com/v21.0/${encodeURIComponent(item.accountId)}?fields=id,name&access_token=${encodeURIComponent(item.apiToken)}`;
+            const resp = await fetch(url, { signal: AbortSignal.timeout(8e3) });
+            const bodyText = await resp.text();
+            item.status = resp.ok ? "connected" : "unreachable";
+            item.lastTestResult = {
+              ok: resp.ok,
+              statusCode: resp.status,
+              message: resp.ok ? "Facebook Page Token verified & ready for video publishing." : `Meta Graph API returned HTTP ${resp.status}`,
+              responsePreview: bodyText.slice(0, 260),
+              testedAt: now
+            };
+          } catch (netErr) {
+            item.status = "unreachable";
+            item.lastTestResult = {
+              ok: false,
+              message: netErr.message || "Failed contacting Meta Graph API",
+              testedAt: now
+            };
+          }
+        }
       } else if (!item.endpointUrl) {
         item.status = "unconfigured";
+        item.lastTestResult = {
+          ok: false,
+          message: "No endpoint URL configured.",
+          testedAt: now
+        };
+      } else if (item.id === "n8n_http_node" || item.nodeKind === "http_node") {
+        const { url, headers, method } = buildHttpNodeRequestConfig(item);
+        const testVars = {
+          id: "test_draft_preview",
+          title: "TwinForge HTTP Node Connection Check",
+          platform: "Instagram Reels",
+          videoUrl: "https://example.com/demo.mp4",
+          thumbnailUrl: "https://example.com/thumb.jpg",
+          caption: "HTTP Node connectivity verification from TwinForge Studio",
+          hashtags: "#TwinForge #Automation",
+          aspectRatio: "9:16",
+          scheduledFor: now.slice(0, 16)
+        };
+        const body = method === "GET" ? void 0 : renderHttpNodePayload(item.payloadTemplateJson, testVars);
+        try {
+          const resp = await fetch(url, {
+            method,
+            headers,
+            body,
+            signal: AbortSignal.timeout(8e3)
+          });
+          const respText = await resp.text().catch(() => "");
+          item.status = resp.ok ? "connected" : resp.status < 500 ? "reachable" : "unreachable";
+          item.lastTestResult = {
+            ok: resp.ok,
+            statusCode: resp.status,
+            message: `${method} ${url} -> HTTP ${resp.status}`,
+            responsePreview: respText.slice(0, 280),
+            testedAt: now
+          };
+        } catch (errNet) {
+          item.status = "unreachable";
+          item.lastTestResult = {
+            ok: false,
+            message: `${method} request failed: ${errNet.message}`,
+            testedAt: now
+          };
+        }
+      } else if (item.id === "elevenlabs_webhook" || item.id === "liveportrait_heygen" || item.id === "custom_paid_video_webhook") {
+        const { url, headers } = buildHttpNodeRequestConfig(item);
+        const hasAuth = Boolean(item.apiToken?.trim()) || Object.keys(headers).some((k) => k.toLowerCase() !== "content-type");
+        if (!hasAuth) {
+          item.status = "unconfigured";
+          item.lastTestResult = {
+            ok: false,
+            message: "Enter YOUR personal API token / Authorization header so your provider bills your account ($0.00 developer cost).",
+            testedAt: now
+          };
+        } else {
+          try {
+            const resp = await fetch(url, { method: "HEAD", headers, signal: AbortSignal.timeout(6e3) });
+            item.status = resp.ok || resp.status < 500 ? "connected" : "unreachable";
+            item.lastTestResult = {
+              ok: resp.ok || resp.status < 500,
+              statusCode: resp.status,
+              message: `BYO Token + Endpoint checked (HTTP ${resp.status}). Calls will bill your own account.`,
+              testedAt: now
+            };
+          } catch (errNet) {
+            item.status = "unreachable";
+            item.lastTestResult = {
+              ok: false,
+              message: errNet.message || "Endpoint unreachable",
+              testedAt: now
+            };
+          }
+        }
       } else {
         try {
-          const resp = await fetch(item.endpointUrl, { method: "HEAD" });
+          const resp = await fetch(item.endpointUrl, { method: "HEAD", signal: AbortSignal.timeout(6e3) });
           item.status = resp.ok || resp.status < 500 ? "reachable" : "unreachable";
-        } catch {
+          item.lastTestResult = {
+            ok: resp.ok || resp.status < 500,
+            statusCode: resp.status,
+            message: `HEAD -> HTTP ${resp.status}`,
+            testedAt: now
+          };
+        } catch (errNet) {
           item.status = "unreachable";
+          item.lastTestResult = {
+            ok: false,
+            message: errNet.message || "Endpoint unreachable",
+            testedAt: now
+          };
         }
       }
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.put("/api/settings", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { state } = await readReqWorkspace(req);
       state.settings = { ...state.settings, ...req.body };
-      res.json(await writeWorkspace(mode, state));
+      res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
   app.get("/api/settings/export", async (req, res) => {
     try {
-      const mode = resolveMode(req);
-      const state = await readWorkspace(mode);
+      const { mode, state } = await readReqWorkspace(req);
       res.setHeader("Content-Disposition", `attachment; filename="twinforge_${mode}_export.json"`);
       res.json(state);
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
-  app.post("/api/settings/reset-live", async (_req, res) => {
+  app.post("/api/settings/reset-live", async (req, res) => {
     try {
-      const fresh = await resetLiveWorkspace();
+      const authUser = await resolveAuthenticatedAccount(req);
+      const sessionId = resolveSessionId(req);
+      const ownerKey = resolveAccountOwnerKey(authUser, sessionId);
+      const personalGemini = await resolvePersonalGeminiApiKey(ownerKey);
+      const fresh = await resetLiveWorkspace(ownerKey);
+      if (authUser) {
+        fresh.settings.creatorEmail = authUser.email;
+        fresh.twin.personality.creatorName = authUser.displayName;
+        await writeWorkspace("live", fresh, ownerKey);
+      }
+      fresh.capabilities.billingProtection = await getBillingProtectionStatus({
+        req,
+        sessionId,
+        authenticatedUser: authUser,
+        hasPersonalGeminiKey: personalGemini.isPersonalByo,
+        personalGeminiMaskedKey: personalGemini.maskedKey
+      });
+      applyAccountStateToWorkspace(fresh, personalGemini);
       res.json(fresh);
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
   });
+  await registerDocumentaryRoutes(app);
   let viteServer = null;
   if (process.env.NODE_ENV !== "production") {
     viteServer = await createViteServer({
@@ -4543,10 +9555,10 @@ async function startServer() {
     });
     app.use(viteServer.middlewares);
   } else {
-    const distPath = path5.resolve(process.cwd(), "dist");
-    app.use(express.static(distPath));
+    const distPath = path11.resolve(process.cwd(), "dist");
+    app.use(express2.static(distPath));
     app.get("*", (_req, res) => {
-      res.sendFile(path5.join(distPath, "index.html"));
+      res.sendFile(path11.join(distPath, "index.html"));
     });
   }
   const port = Number(process.env.PORT) || 3e3;

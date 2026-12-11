@@ -57,9 +57,10 @@ const FEMALE_VOICE_HINTS = [
   'zephyr',
 ];
 
-function getGeminiClient(): GoogleGenAI | null {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key || !key.trim()) return null;
+function getGeminiClient(overrideApiKey?: string | null): GoogleGenAI | null {
+  const cleaned = typeof overrideApiKey === 'string' ? overrideApiKey.trim() : '';
+  const key = cleaned || process.env.GEMINI_API_KEY;
+  if (!key || !key.trim() || /^MY_/i.test(key.trim())) return null;
   return new GoogleGenAI({
     apiKey: key.trim(),
     httpOptions: {
@@ -255,8 +256,9 @@ async function analyzeScriptAndSelectPromptLibraryViaGeminiVision(params: {
   presenterLabel: string;
   presenterImagePath?: string;
   beatTemplateOverrides?: Record<number, string>;
+  geminiApiKey?: string | null;
 }): Promise<VisionStage1Decision[] | null> {
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(params.geminiApiKey);
   if (!ai) return null;
 
   try {
@@ -552,6 +554,7 @@ async function selectBestCandidateViaGeminiVision(params: {
   spokenCue: string;
   template: VisualPromptTemplate;
   presenterImagePath?: string;
+  geminiApiKey?: string | null;
 }): Promise<{ chosen: DownloadedMediaBuffer; visionNote?: string }> {
   if (params.candidates.length === 0) {
     throw new Error('No candidate media provided.');
@@ -560,7 +563,7 @@ async function selectBestCandidateViaGeminiVision(params: {
     return { chosen: params.candidates[0] };
   }
 
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(params.geminiApiKey);
   if (!ai) {
     const gifFirst = params.candidates.find((c) => c.isAnimatedGif) || params.candidates[0];
     return { chosen: gifFirst };
@@ -820,6 +823,7 @@ export async function planAndFetchScriptVisuals(params: {
   twinFaceImageAssets: Array<{ id: string; url: string; diskPath?: string }>;
   preferredPortraitId?: string;
   beatTemplateOverrides?: Record<number, string>;
+  geminiApiKey?: string | null;
 }): Promise<PlanVisualsResult> {
   const cacheKey = crypto
     .createHash('sha1')
@@ -840,6 +844,7 @@ export async function planAndFetchScriptVisuals(params: {
         v: params.voiceIdentity,
         pid: params.preferredPortraitId,
         ov: params.beatTemplateOverrides || {},
+        gk: params.geminiApiKey ? 'byo' : 'env',
       })
     )
     .digest('hex');
@@ -893,6 +898,7 @@ export async function planAndFetchScriptVisuals(params: {
     presenterLabel: presenter.presenterLabel,
     presenterImagePath,
     beatTemplateOverrides: params.beatTemplateOverrides,
+    geminiApiKey: params.geminiApiKey,
   });
 
   const fallbackTemplates = selectFallbackTemplatesForScript(overallMood, prodStyleResolved);
@@ -981,6 +987,7 @@ export async function planAndFetchScriptVisuals(params: {
           spokenCue: beat.spokenCue,
           template: tpl,
           presenterImagePath,
+          geminiApiKey: params.geminiApiKey,
         });
         usedUrls.add(picked.chosen.url);
         const cached = await persistDownloadedMedia(

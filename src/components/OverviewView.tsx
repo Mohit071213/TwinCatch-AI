@@ -120,9 +120,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
           <div className="text-[12px] text-[#77766F]">
             Budget cap {formatCurrency(settings.monthlyBudgetCapUsd)} ·{' '}
-            {workspace.capabilities.billingProtection?.paidVeoLocked !== false
-              ? 'Free Auto-Connected ($0) · BYO Token Ready'
-              : 'Free Auto-Connected · BYO Token Ready'}{' '}
+            {workspace.capabilities.billingProtection?.hasPersonalGeminiKey
+              ? 'Personal Gemini Vault Active ($0 Dev Bill)'
+              : 'Free Auto-Connected ($0) · BYO Account Ready'}{' '}
             · Free Local DB
           </div>
         </div>

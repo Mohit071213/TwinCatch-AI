@@ -17,10 +17,11 @@ import type {
   WritingStyleMode,
 } from '../src/types.ts';
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+function getAiClient(overrideApiKey?: string | null): GoogleGenAI {
+  const cleanedOverride = typeof overrideApiKey === 'string' ? overrideApiKey.trim() : '';
+  const apiKey = cleanedOverride || process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error('GEMINI_API_KEY is not configured in the server environment.');
+    throw new Error('GEMINI_API_KEY is not configured. Add your own Gemini API key in Integrations -> Account Vault.');
   }
   return new GoogleGenAI({
     apiKey,
@@ -33,9 +34,41 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-export function isGeminiConfigured(): boolean {
-  const apiKey = process.env.GEMINI_API_KEY;
+export function isGeminiConfigured(overrideApiKey?: string | null): boolean {
+  const cleanedOverride = typeof overrideApiKey === 'string' ? overrideApiKey.trim() : '';
+  const apiKey = cleanedOverride || process.env.GEMINI_API_KEY;
   return Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+}
+
+export async function testGeminiApiKey(apiKey: string): Promise<{ ok: boolean; message: string }> {
+  const trimmed = String(apiKey || '').trim();
+  if (!trimmed) {
+    return { ok: false, message: 'Enter your Gemini API key first.' };
+  }
+  try {
+    const ai = getAiClient(trimmed);
+    const resp = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: 'Reply strictly with: OK',
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    });
+    const text = (resp.text || '').trim();
+    if (!text) {
+      return { ok: false, message: 'Gemini API responded with an empty confirmation.' };
+    }
+    return {
+      ok: true,
+      message: 'Verified with Google Gemini API. Your scripts, TTS voices, and Veo renders will bill strictly to your own Gemini key.',
+    };
+  } catch (err: any) {
+    const msg = String(err?.message || 'Gemini key check failed');
+    return {
+      ok: false,
+      message: msg.slice(0, 220),
+    };
+  }
 }
 
 export async function generateIntelligenceScripts(params: {
@@ -47,8 +80,9 @@ export async function generateIntelligenceScripts(params: {
   genre?: ScriptGenre;
   writingStyle?: WritingStyleMode;
   sourceUrl?: string;
+  geminiApiKey?: string | null;
 }): Promise<Omit<ContentScriptPack, 'id' | 'trendId' | 'approvalStatus' | 'createdAt' | 'updatedAt'>> {
-  const ai = getAiClient();
+  const ai = getAiClient(params.geminiApiKey);
   const chosenGenre = params.genre || 'Knowledge';
   const chosenStyle = params.writingStyle || 'Viral Hook & Curiosity';
 
@@ -318,6 +352,7 @@ export async function fetchOnlineViralIdeas(params: {
   query?: string;
   language: TwinLanguage;
   personality: PersonalityProfile;
+  geminiApiKey?: string | null;
 }): Promise<{
   ideas: OnlineViralIdea[];
   groundingSources: Array<{ title: string; url: string }>;
@@ -329,9 +364,9 @@ export async function fetchOnlineViralIdeas(params: {
   const now = new Date().toISOString();
 
   // Attempt 1: Gemini 4 Hydrogen with live Google Search grounding
-  if (isGeminiConfigured()) {
+  if (isGeminiConfigured(params.geminiApiKey)) {
     try {
-      const ai = getAiClient();
+      const ai = getAiClient(params.geminiApiKey);
       const searchPrompt = `
 Use Google Search to find 5 real, fresh, high-engagement viral short-video ideas in the "${params.genre}" category for a digital twin video creator.
 ${focusClause}
@@ -405,9 +440,9 @@ Do not include markdown prose outside the JSON array.
   const liveArticles = await fetchLivePublicHeadlines(params.genre, params.query);
   const groundingSources = liveArticles.map((a) => ({ title: a.sourceTitle, url: a.sourceUrl }));
 
-  if (isGeminiConfigured() && liveArticles.length > 0) {
+  if (isGeminiConfigured(params.geminiApiKey) && liveArticles.length > 0) {
     try {
-      const ai = getAiClient();
+      const ai = getAiClient(params.geminiApiKey);
       const synthPrompt = `
 Turn these live online stories/headlines into 5 high-retention ${params.genre} viral video script ideas in ${params.language} for creator ${params.personality.creatorName || 'Creator'} (${params.personality.niche}).
 ${focusClause}
@@ -508,8 +543,9 @@ export async function rewriteScriptVariant(params: {
   writingStyle?: WritingStyleMode;
   language: TwinLanguage;
   personality: PersonalityProfile;
+  geminiApiKey?: string | null;
 }): Promise<{ hook3s: string; body: string; cta: string; wordCount: number; estimatedDurationSec: number }> {
-  const ai = getAiClient();
+  const ai = getAiClient(params.geminiApiKey);
 
   const instructionMap: Record<RewriteAction, string> = {
     punch_hook:
@@ -589,8 +625,9 @@ export async function synthesizeGeminiSpeechWav(params: {
   language: TwinLanguage;
   emotion: string;
   outputWavPath: string;
+  geminiApiKey?: string | null;
 }): Promise<{ wavPath: string; byteLength: number; modelUsed: string }> {
-  const ai = getAiClient();
+  const ai = getAiClient(params.geminiApiKey);
   const primaryModel =
     params.provider === 'gemini_flash_tts'
       ? 'gemini-3.8-flash-tts'
@@ -752,8 +789,9 @@ export async function transcribeUploadedAudio(params: {
   audioFilePath: string;
   mimeType: string;
   languageHint: TwinLanguage;
+  geminiApiKey?: string | null;
 }): Promise<string> {
-  const ai = getAiClient();
+  const ai = getAiClient(params.geminiApiKey);
   const raw = await fs.readFile(params.audioFilePath);
   const b64 = raw.toString('base64');
 
@@ -798,8 +836,9 @@ export async function generatePremiumVeoClip(params: {
   aspectRatio: '9:16' | '16:9';
   durationSec: number;
   outputRawMp4Path: string;
+  geminiApiKey?: string | null;
 }): Promise<{ rawVideoPath: string }> {
-  const ai = getAiClient();
+  const ai = getAiClient(params.geminiApiKey);
   const imgBuf = await fs.readFile(params.portraitImagePath);
   const ext = path.extname(params.portraitImagePath).toLowerCase();
   const mimeType = ext === '.png' ? 'image/png' : 'image/jpeg';

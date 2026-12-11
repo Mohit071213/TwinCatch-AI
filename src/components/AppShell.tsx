@@ -6,7 +6,7 @@ import {
   Compass,
   Film,
   Layers,
-  Lock,
+  Mail,
   Menu,
   PlaySquare,
   Plug,
@@ -27,7 +27,7 @@ interface AppShellProps {
   onChangeMode: (m: WorkspaceMode) => void;
   onOpenLanding: () => void;
   onOpenOnboarding: () => void;
-  onOpenProfileLock: () => void;
+  onOpenAccountAuth: () => void;
   onCreateWithTwin: () => void;
   children: React.ReactNode;
 }
@@ -54,16 +54,18 @@ export const AppShell: React.FC<AppShellProps> = ({
   onChangeMode,
   onOpenLanding,
   onOpenOnboarding,
-  onOpenProfileLock,
+  onOpenAccountAuth,
   onCreateWithTwin,
   children,
 }) => {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const activeLabel = NAV_ITEMS.find((i) => i.id === activeSection)?.label || 'Overview';
+  const authUser = workspace.capabilities.billingProtection?.authenticatedUser || null;
   const creatorDisplay =
+    authUser?.displayName ||
     workspace.twin.personality.creatorName?.trim() ||
-    (mode === 'demo' ? 'Aarav Mehta' : 'Unconfigured Creator');
+    (mode === 'demo' ? 'Aarav Mehta' : 'Guest Creator');
 
   const renderNavList = () => (
     <div className="flex flex-col h-full justify-between py-6 px-4">
@@ -149,16 +151,18 @@ export const AppShell: React.FC<AppShellProps> = ({
               style={{ width: `${workspace.twin.readiness.overallScore}%` }}
             />
           </div>
-          <div className="mt-2 flex items-center justify-between text-[11px]">
-            <span className="truncate font-medium text-[#242421]">{creatorDisplay}</span>
+          <div className="mt-2 flex items-center justify-between text-[11px] gap-2">
+            <span className="truncate font-medium text-[#242421]">
+              {authUser ? authUser.email : creatorDisplay}
+            </span>
             <button
               type="button"
-              onClick={onOpenProfileLock}
-              className="text-[#77766F] hover:text-[#242421] inline-flex items-center gap-1"
-              title="Creator Session & Lock"
+              onClick={onOpenAccountAuth}
+              className="text-[#77766F] hover:text-[#242421] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+              title="Email Account & Personal API Key Vault"
             >
-              <Lock className="w-3 h-3" />
-              <span>Access</span>
+              <Mail className="w-3 h-3 text-[#B69A65]" />
+              <span>{authUser ? 'Account' : 'Sign In'}</span>
             </button>
           </div>
         </div>
@@ -270,6 +274,18 @@ export const AppShell: React.FC<AppShellProps> = ({
                 Live Workspace
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={onOpenAccountAuth}
+              className="px-3 py-1.5 bg-[#FFFFFF] border border-[#E4DDD0] hover:border-[#242421] text-[#242421] text-[12px] font-semibold rounded-sm inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              title={authUser ? `Signed in as ${authUser.email}` : 'Sign in or create a free email account'}
+            >
+              <Mail className="w-3.5 h-3.5 text-[#B69A65]" />
+              <span className="max-w-[130px] truncate">
+                {authUser ? authUser.displayName : 'Sign In'}
+              </span>
+            </button>
 
             <button
               type="button"

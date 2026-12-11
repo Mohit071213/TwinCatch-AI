@@ -1,0 +1,591 @@
+{
+  "mode": "live",
+  "twin": {
+    "faceAssets": [],
+    "voiceSamples": [],
+    "personality": {
+      "creatorName": "",
+      "handle": "",
+      "niche": "Technology, Creator Systems & Practical AI",
+      "speakingStyle": "Direct, thoughtful, grounded in practical real-world examples.",
+      "vocabularyNotes": "Clear modern editorial language without hype buzzwords.",
+      "humourStyle": "Dry understated wit",
+      "formalityLevel": "Conversational Editorial",
+      "accentAndPronunciation": "Natural Indian-English & crisp Hinglish cadence",
+      "catchphrases": [],
+      "primaryLanguage": "Hindi",
+      "preferredVoiceProvider": "free_hindi_neural",
+      "preferredVoiceId": "en-US-AndrewMultilingualNeural",
+      "voiceProsodyPreset": "warm_storyteller",
+      "voicePitchWarmth": "warm",
+      "voicePace": 0.95,
+      "naturalPausesEnabled": true
+    },
+    "consent": {
+      "attested": false,
+      "ownerFullName": "",
+      "attestedAt": null,
+      "likenessUsageScope": "Personal content creation owned by the verified creator only.",
+      "requireAiDisclosure": true
+    },
+    "readiness": {
+      "overallScore": 16,
+      "faceScore": 0,
+      "voiceScore": 0,
+      "personalityScore": 80,
+      "consentVerified": false,
+      "missingItems": [
+        "Front-facing portrait",
+        "Left profile portrait",
+        "Right profile portrait",
+        "Talking expression frame",
+        "Clean voice sample (.wav/.mp3)",
+        "Complete all 5 speaking persona fields",
+        "Signed biometric ownership consent"
+      ],
+      "externalModelStatus": "not_trained"
+    }
+  },
+  "trends": [],
+  "onlineIdeas": [],
+  "scripts": [],
+  "auditions": [],
+  "videos": [],
+  "benchmarks": [
+    {
+      "id": "bm_free_hindi_neural",
+      "providerId": "free_hindi_neural",
+      "providerName": "Free Natural Hindi / Indian Neural Voice ($0.00)",
+      "category": "voice",
+      "tier": "local_free",
+      "referenceImageLabel": "N/A (Audio Only)",
+      "voiceSampleLabel": "Hindi / Hinglish Persona Reference",
+      "scriptExcerpt": "नमस्ते, मैं आपका डिजिटल ट्विन हूँ। आज हम तीस सेकंड की एक साफ रील तैयार करेंगे।",
+      "verified": false,
+      "processingMs": null,
+      "resolutionOrSampleRate": "24kHz Warm EQ WAV",
+      "estimatedCostPerMinUsd": 0,
+      "metrics": {
+        "faceSimilarity": null,
+        "voiceSimilarity": null,
+        "lipSync": null,
+        "naturalExpressions": null,
+        "renderingQuality": null
+      },
+      "notes": "Zero-cost Hindi & Hinglish neural voice engine (Swara/Madhur/Andrew Multilingual) with natural clause pauses and warm EQ mastering.",
+      "benchmarkedAt": null
+    },
+    {
+      "id": "bm_ffmpeg_local",
+      "providerId": "ffmpeg_local",
+      "providerName": "Local FFmpeg Cinema Motion Director",
+      "category": "video",
+      "tier": "local_free",
+      "referenceImageLabel": "Creator Multi-Angle Studio Portraits",
+      "voiceSampleLabel": "Studio Speech Sample",
+      "scriptExcerpt": "Short-form 9:16 editorial hook with burned-in captions.",
+      "verified": false,
+      "processingMs": null,
+      "resolutionOrSampleRate": "720x1280 H.264",
+      "estimatedCostPerMinUsd": 0,
+      "metrics": {
+        "faceSimilarity": null,
+        "voiceSimilarity": null,
+        "lipSync": null,
+        "naturalExpressions": null,
+        "renderingQuality": null
+      },
+      "notes": "Run benchmark to measure actual local FFmpeg processing latency, color grade LUTs, shooting angles, and MP4 output.",
+      "benchmarkedAt": null
+    },
+    {
+      "id": "bm_gemini_lite_tts",
+      "providerId": "gemini_lite_tts",
+      "providerName": "Gemini 3.8 Flash Lite TTS (Free Tier Eligible)",
+      "category": "voice",
+      "tier": "local_free",
+      "referenceImageLabel": "N/A (Audio Only)",
+      "voiceSampleLabel": "Creator Reference Voice",
+      "scriptExcerpt": "Three-second creator hook audition.",
+      "verified": false,
+      "processingMs": null,
+      "resolutionOrSampleRate": "24kHz Warm EQ WAV",
+      "estimatedCostPerMinUsd": 0,
+      "metrics": {
+        "faceSimilarity": null,
+        "voiceSimilarity": null,
+        "lipSync": null,
+        "naturalExpressions": null,
+        "renderingQuality": null
+      },
+      "notes": "Standard Gemini 3.8 Flash Lite TTS voice (Free Tier Eligible on standard GEMINI_API_KEY). Great crisp English & natural Hindi delivery.",
+      "benchmarkedAt": null
+    },
+    {
+      "id": "bm_gemini_flash_tts",
+      "providerId": "gemini_flash_tts",
+      "providerName": "Gemini 3.8 Flash TTS (Expressive + Breath Cues)",
+      "category": "voice",
+      "tier": "balanced",
+      "referenceImageLabel": "N/A (Audio Only)",
+      "voiceSampleLabel": "Creator Reference Voice",
+      "scriptExcerpt": "Conversational bilingual Hinglish/English hook.",
+      "verified": false,
+      "processingMs": null,
+      "resolutionOrSampleRate": "24kHz Warm EQ WAV",
+      "estimatedCostPerMinUsd": 0.015,
+      "metrics": {
+        "faceSimilarity": null,
+        "voiceSimilarity": null,
+        "lipSync": null,
+        "naturalExpressions": null,
+        "renderingQuality": null
+      },
+      "notes": "Supports expressive screenplay pacing and <breath> cues via Gemini 3.8 Flash TTS.",
+      "benchmarkedAt": null
+    },
+    {
+      "id": "bm_elevenlabs_clone",
+      "providerId": "elevenlabs_webhook",
+      "providerName": "ElevenLabs Personal Voice Clone",
+      "category": "voice",
+      "tier": "premium",
+      "referenceImageLabel": "N/A (Audio Only)",
+      "voiceSampleLabel": "Authorized Personal Clone",
+      "scriptExcerpt": "Multilingual conversational clone test.",
+      "verified": false,
+      "processingMs": null,
+      "resolutionOrSampleRate": "44.1kHz MP3/WAV",
+      "estimatedCostPerMinUsd": 0.18,
+      "metrics": {
+        "faceSimilarity": null,
+        "voiceSimilarity": null,
+        "lipSync": null,
+        "naturalExpressions": null,
+        "renderingQuality": null
+      },
+      "notes": "External connector unconfigured. Configure endpoint in Integrations to run verified benchmark.",
+      "benchmarkedAt": null
+    },
+    {
+      "id": "bm_gemini_omni_veo",
+      "providerId": "gemini_omni_veo",
+      "providerName": "Gemini Omni / Veo + FFmpeg Master",
+      "category": "video",
+      "tier": "premium",
+      "referenceImageLabel": "Creator Front Studio Portrait",
+      "voiceSampleLabel": "Expressive TTS Track",
+      "scriptExcerpt": "Photorealistic animated presenter clip.",
+      "verified": false,
+      "processingMs": null,
+      "resolutionOrSampleRate": "720p MP4 + AAC",
+      "estimatedCostPerMinUsd": 0.45,
+      "metrics": {
+        "faceSimilarity": null,
+        "voiceSimilarity": null,
+        "lipSync": null,
+        "naturalExpressions": null,
+        "renderingQuality": null
+      },
+      "notes": "Paid tier model. Requires explicit cost approval to run side-by-side benchmark.",
+      "benchmarkedAt": null
+    }
+  ],
+  "automationJobs": [],
+  "publishingDrafts": [],
+  "analytics": [],
+  "integrations": [
+    {
+      "id": "free_hindi_neural",
+      "name": "Free Natural Hindi & Conversational Neural Voices",
+      "category": "Voice Engine",
+      "tier": "local_free",
+      "description": "Zero-cost neural speech engine with 8 expressive Male & Female conversational voices (Andrew, Ava, Brian, Emma, Madhur, Swara, Prabhat, Neerja) plus natural breathing pauses & vocal warmth EQ.",
+      "configured": true,
+      "endpointUrl": "free://neural-hindi-tts",
+      "status": "connected",
+      "capabilities": [
+        "$0.00 Free Tier",
+        "8 Male & Female Voices",
+        "Natural Hindi Pauses & Warmth",
+        "24kHz Warm EQ Master"
+      ],
+      "supportsVoiceCloning": false,
+      "lastCheckedAt": "2026-11-26T08:37:40.482Z",
+      "notes": "Active in $0.00 Free Tier via My Digital Twin Persona Settings & Studio MP4 renders. Distinct from paid personal voice cloning."
+    },
+    {
+      "id": "gemini_intelligence",
+      "name": "Gemini 4 Hydrogen & Speech",
+      "category": "LLM Intelligence",
+      "tier": "balanced",
+      "description": "Server-side script generation (EN/HI/Hinglish), speech transcription, and expressive TTS voice auditions.",
+      "configured": false,
+      "endpointUrl": "server://gemini-api",
+      "status": "unconfigured",
+      "capabilities": [
+        "Multilingual Scripts",
+        "Voice Verification STT",
+        "WAV Voice Audition"
+      ],
+      "supportsVoiceCloning": false,
+      "lastCheckedAt": "2026-11-26T08:37:40.482Z",
+      "notes": "Requires GEMINI_API_KEY environment secret."
+    },
+    {
+      "id": "free_canvas_animator",
+      "name": "Free Live Motion & Expression Animator",
+      "category": "Avatar & Lip-Sync",
+      "tier": "local_free",
+      "description": "Zero-cost 30fps multi-expression animator driving head sway, eye-blinks, speech-energy mouth crossfades, camera cuts, and kinetic captions.",
+      "configured": true,
+      "endpointUrl": "browser://canvas-motion-director",
+      "status": "connected",
+      "capabilities": [
+        "$0.00 / Render",
+        "Speech-Energy Motion",
+        "Multi-Angle Cuts",
+        "Kinetic Captions"
+      ],
+      "supportsVoiceCloning": false,
+      "lastCheckedAt": "2026-11-26T08:37:40.482Z",
+      "notes": "Runs 100% free in Studio and masters to H.264 MP4 via local FFmpeg."
+    },
+    {
+      "id": "ffmpeg_local",
+      "name": "Free Multi-Scene FFmpeg Motion Director",
+      "category": "Avatar & Lip-Sync",
+      "tier": "local_free",
+      "description": "Deterministic server-side 4-scene MP4 director with xfade transitions, camera pans, live audio waveform, beat badges, and timed captions.",
+      "configured": true,
+      "endpointUrl": "local:///usr/bin/ffmpeg",
+      "status": "connected",
+      "capabilities": [
+        "Multi-Shot xfade Cuts",
+        "Audio Waveform",
+        "9:16 / 1:1 / 16:9 Render",
+        "Timed Subtitles"
+      ],
+      "supportsVoiceCloning": false,
+      "lastCheckedAt": "2026-11-26T08:37:40.482Z",
+      "notes": "Local FFmpeg binary verified on server."
+    },
+    {
+      "id": "free_hf_space",
+      "name": "Free Hugging Face ZeroGPU Lip-Sync Space",
+      "category": "Avatar & Lip-Sync",
+      "tier": "local_free",
+      "description": "Optional $0.00 community Gradio Space bridge (e.g. LivePortrait / SadTalker ZeroGPU Space) for neural facial animation.",
+      "configured": false,
+      "endpointUrl": "",
+      "status": "unconfigured",
+      "capabilities": [
+        "$0.00 ZeroGPU",
+        "Neural Lip Sync",
+        "Gradio API Bridge"
+      ],
+      "supportsVoiceCloning": false,
+      "lastCheckedAt": null,
+      "notes": "Paste any public Hugging Face Gradio Space endpoint URL to run free cloud lip-sync when available."
+    },
+    {
+      "id": "gemini_omni_veo",
+      "name": "Gemini Omni / Veo Video Generator",
+      "category": "Avatar & Lip-Sync",
+      "tier": "premium",
+      "description": "Photorealistic image-to-video generation via Gemini Interactions API. Hard-locked server-side unless ALLOW_PAID_GEMINI_VEO=true + verified prepaid credits or owner key.",
+      "configured": false,
+      "endpointUrl": "server://gemini-omni-1.2-flash",
+      "status": "unconfigured",
+      "capabilities": [
+        "720p Portrait Animation",
+        "Server Zero-Bill Lock",
+        "Prepaid Credit / Remix Gate"
+      ],
+      "supportsVoiceCloning": false,
+      "lastCheckedAt": "2026-11-26T08:37:40.483Z",
+      "notes": "LOCKED by Developer Zero-Bill Shield ($0.00 risk). Testers use Free Cinema, own 3P tokens below, or Remix in AI Studio."
+    },
+    {
+      "id": "kokoro_local",
+      "name": "Local Kokoro / Piper TTS Worker",
+      "category": "Voice Engine",
+      "tier": "local_free",
+      "description": "Zero-cost local neural TTS HTTP adapter for draft synthesis and offline experimentation.",
+      "configured": false,
+      "endpointUrl": "",
+      "status": "unconfigured",
+      "capabilities": [
+        "Zero API Cost",
+        "Fast Draft Speech"
+      ],
+      "supportsVoiceCloning": false,
+      "lastCheckedAt": null,
+      "notes": "Optional zero-cost fallback. Configure your local Kokoro or Piper HTTP endpoint URL to enable."
+    },
+    {
+      "id": "elevenlabs_webhook",
+      "name": "ElevenLabs Personal Voice Clone (Tester Own Key)",
+      "category": "Voice Engine",
+      "tier": "premium",
+      "description": "Connect your own ElevenLabs voice endpoint + xi-api-key / Bearer token. Calls bill your own ElevenLabs account directly ($0.00 to app developer).",
+      "configured": false,
+      "endpointUrl": "",
+      "httpMethod": "POST",
+      "authType": "header_key",
+      "authHeaderName": "xi-api-key",
+      "apiToken": "",
+      "status": "unconfigured",
+      "capabilities": [
+        "Tester Pays Own Provider",
+        "Cloned Voice Identity",
+        "xi-api-key / Bearer Auth"
+      ],
+      "supportsVoiceCloning": true,
+      "lastCheckedAt": null,
+      "notes": "Stored per-tester session only. Enter e.g. https://api.elevenlabs.io/v1/text-to-speech/<voice_id> + your xi-api-key."
+    },
+    {
+      "id": "liveportrait_heygen",
+      "name": "LivePortrait / HeyGen Lip-Sync Worker (Tester Own Key)",
+      "category": "Avatar & Lip-Sync",
+      "tier": "premium",
+      "description": "Connect your own LivePortrait GPU endpoint or HeyGen API webhook + Bearer/API token. Dispatches directly to your endpoint so your account is billed.",
+      "configured": false,
+      "endpointUrl": "",
+      "httpMethod": "POST",
+      "authType": "bearer",
+      "authHeaderName": "Authorization",
+      "apiToken": "",
+      "status": "unconfigured",
+      "capabilities": [
+        "Tester Pays Own Provider",
+        "Neural Lip Sync",
+        "Token-Authenticated Webhook"
+      ],
+      "supportsVoiceCloning": false,
+      "lastCheckedAt": null,
+      "notes": "Enter your own LivePortrait worker or HeyGen webhook URL + API token in your isolated session."
+    },
+    {
+      "id": "custom_paid_video_webhook",
+      "name": "Custom Paid AI Video API (Fal / Replicate / Runway — Tester Token)",
+      "category": "Avatar & Lip-Sync",
+      "tier": "premium",
+      "nodeKind": "http_node",
+      "description": "Bring Your Own Paid Video API (Fal.ai, Replicate, Runway, Kling, or custom GPU webhook). Uses your own API token so the provider bills YOU directly — $0.00 to developer.",
+      "configured": false,
+      "endpointUrl": "",
+      "httpMethod": "POST",
+      "authType": "bearer",
+      "authHeaderName": "Authorization",
+      "apiToken": "",
+      "customHeadersJson": "{\n  \"Content-Type\": \"application/json\"\n}",
+      "payloadTemplateJson": "{\n  \"prompt\": \"{{title}} — {{emotion}} studio presenter\",\n  \"script_text\": \"{{scriptText}}\",\n  \"image_url\": \"{{portraitUrl}}\",\n  \"audio_url\": \"{{audioUrl}}\",\n  \"aspect_ratio\": \"{{aspectRatio}}\",\n  \"duration_sec\": \"{{durationSec}}\"\n}",
+      "status": "unconfigured",
+      "capabilities": [
+        "BYO Paid Video Token",
+        "Bearer / X-API-Key Auth",
+        "FFmpeg Mastering Included"
+      ],
+      "supportsVoiceCloning": false,
+      "lastCheckedAt": null,
+      "notes": "Paste any video generation endpoint returning MP4 bytes or JSON { videoUrl / video_url / output }."
+    },
+    {
+      "id": "n8n_webhook",
+      "name": "n8n Workflow Orchestrator",
+      "category": "Automation",
+      "tier": "balanced",
+      "description": "HMAC-SHA256 signed webhook dispatch and callback receiver for automated multi-step publishing.",
+      "configured": false,
+      "endpointUrl": "",
+      "status": "unconfigured",
+      "capabilities": [
+        "Idempotent Job Dispatch",
+        "Retry Backoff",
+        "Execution Audit Logs"
+      ],
+      "supportsVoiceCloning": false,
+      "lastCheckedAt": null,
+      "notes": "Configure any webhook URL (e.g., your n8n production trigger) to dispatch live workflow events."
+    },
+    {
+      "id": "instagram_direct",
+      "name": "Instagram Graph API Direct Post",
+      "category": "Social Publishing",
+      "tier": "balanced",
+      "nodeKind": "instagram_graph",
+      "description": "Connect your Instagram Professional/Creator Account ID & Meta Access Token to create Reels containers and publish directly via Graph API v21.0.",
+      "configured": false,
+      "endpointUrl": "https://graph.facebook.com/v21.0",
+      "httpMethod": "POST",
+      "authType": "bearer",
+      "authHeaderName": "Authorization",
+      "apiToken": "",
+      "accountId": "",
+      "publicMediaBaseUrl": "",
+      "status": "unconfigured",
+      "capabilities": [
+        "Reels Media Container",
+        "Auto Caption & Hashtags",
+        "Graph API v21.0 Publish",
+        "Token & ID Verification"
+      ],
+      "supportsVoiceCloning": false,
+      "lastCheckedAt": null,
+      "notes": "Requires IG User ID, Meta Graph Access Token (instagram_content_publish), and an HTTPS public media URL so Meta servers can fetch the MP4."
+    },
+    {
+      "id": "facebook_direct",
+      "name": "Facebook Page Graph API Direct Post",
+      "category": "Social Publishing",
+      "tier": "balanced",
+      "nodeKind": "facebook_graph",
+      "description": "Connect your Facebook Page ID & Page Access Token to upload and publish Reels/Videos directly to your Page via Meta Graph API v21.0.",
+      "configured": false,
+      "endpointUrl": "https://graph.facebook.com/v21.0",
+      "httpMethod": "POST",
+      "authType": "bearer",
+      "authHeaderName": "Authorization",
+      "apiToken": "",
+      "accountId": "",
+      "publicMediaBaseUrl": "",
+      "status": "unconfigured",
+      "capabilities": [
+        "Direct Page Video Post",
+        "Reels Ready MP4",
+        "Page Token Auth",
+        "Live Response Receipt"
+      ],
+      "supportsVoiceCloning": false,
+      "lastCheckedAt": null,
+      "notes": "Enter your Facebook Page ID and long-lived Page Access Token with pages_manage_posts & publish_video permissions."
+    },
+    {
+      "id": "n8n_http_node",
+      "name": "n8n HTTP Request / Instagram API Node",
+      "category": "Automation",
+      "tier": "balanced",
+      "nodeKind": "http_node",
+      "description": "Configurable n8n-style HTTP Request Node supporting GET/POST/PUT/PATCH, Bearer/Header/Query auth tokens, custom headers JSON, and template variables ({{videoUrl}}, {{caption}}, {{hashtags}}).",
+      "configured": false,
+      "endpointUrl": "",
+      "httpMethod": "POST",
+      "authType": "bearer",
+      "authHeaderName": "Authorization",
+      "apiToken": "",
+      "customHeadersJson": "{\n  \"Content-Type\": \"application/json\",\n  \"X-Source\": \"TwinForge-Studio\"\n}",
+      "payloadTemplateJson": "{\n  \"title\": \"{{title}}\",\n  \"platform\": \"{{platform}}\",\n  \"videoUrl\": \"{{videoUrl}}\",\n  \"thumbnailUrl\": \"{{thumbnailUrl}}\",\n  \"caption\": \"{{caption}}\",\n  \"hashtags\": \"{{hashtags}}\",\n  \"aspectRatio\": \"{{aspectRatio}}\",\n  \"scheduledFor\": \"{{scheduledFor}}\"\n}",
+      "status": "unconfigured",
+      "capabilities": [
+        "Method GET/POST/PUT/PATCH",
+        "Bearer / API Key / Query Auth",
+        "Custom Headers JSON",
+        "Live Test Execution"
+      ],
+      "supportsVoiceCloning": false,
+      "lastCheckedAt": null,
+      "notes": "Works like an n8n HTTP Request node or Meta webhook bridge. Use Test Node to inspect live HTTP response codes and JSON body."
+    },
+    {
+      "id": "social_graph_connector",
+      "name": "Custom Social Publisher Webhook Bridge",
+      "category": "Social Publishing",
+      "tier": "balanced",
+      "nodeKind": "standard",
+      "description": "External publishing webhook bridge for TikTok, Make, Zapier, or custom schedulers. Items remain Draft/Scheduled until receipt is confirmed.",
+      "configured": false,
+      "endpointUrl": "",
+      "httpMethod": "POST",
+      "authType": "bearer",
+      "authHeaderName": "Authorization",
+      "status": "unconfigured",
+      "capabilities": [
+        "Reels / TikTok Prep",
+        "Cover Frame Export",
+        "Confirmed Receipt Tracking"
+      ],
+      "supportsVoiceCloning": false,
+      "lastCheckedAt": null,
+      "notes": "Connect any custom social publishing webhook URL."
+    }
+  ],
+  "auditLogs": [
+    {
+      "id": "aud_419d7e43",
+      "timestamp": "2026-11-26T08:37:40.546Z",
+      "actor": "Creator",
+      "category": "security",
+      "action": "Cleared Session PEXELS API Key",
+      "detail": "Credential updated cleanly in isolated server store (masked)."
+    },
+    {
+      "id": "aud_d2b82463",
+      "timestamp": "2026-11-26T08:37:40.487Z",
+      "actor": "Creator",
+      "category": "security",
+      "action": "Saved PEXELS API Key (Server-Only)",
+      "detail": "Credential updated cleanly in isolated server store (masked)."
+    },
+    {
+      "id": "audit_init",
+      "timestamp": "2026-11-26T08:37:40.483Z",
+      "actor": "System",
+      "category": "security",
+      "action": "Live Workspace Initialized",
+      "detail": "Clean single-creator workspace created with strict zero-fabrication defaults."
+    }
+  ],
+  "settings": {
+    "monthlyBudgetCapUsd": 25,
+    "currentMonthSpendUsd": 0,
+    "requireExplicitPaidApproval": true,
+    "defaultQualityTier": "local_free",
+    "aiDisclosureDefault": true,
+    "watermarkText": "AI DIGITAL TWIN · AUTHORIZED LIKENESS",
+    "sessionLockEnabled": false,
+    "creatorEmail": "Samymehra071213@gmail.com",
+    "rssFeeds": [
+      {
+        "id": "rss_techcrunch_ai",
+        "name": "TechCrunch AI",
+        "url": "https://techcrunch.com/category/artificial-intelligence/feed/",
+        "defaultCategory": "Technology",
+        "enabled": true
+      },
+      {
+        "id": "rss_sciencedaily_top",
+        "name": "ScienceDaily Top Science",
+        "url": "https://www.sciencedaily.com/rss/top/science.xml",
+        "defaultCategory": "Science",
+        "enabled": true
+      },
+      {
+        "id": "rss_smithsonian_smart",
+        "name": "Smithsonian Smart News",
+        "url": "https://www.smithsonianmag.com/rss/smart-news/",
+        "defaultCategory": "Knowledge",
+        "enabled": true
+      },
+      {
+        "id": "rss_verge",
+        "name": "The Verge",
+        "url": "https://www.theverge.com/rss/index.xml",
+        "defaultCategory": "Rising",
+        "enabled": true
+      },
+      {
+        "id": "rss_hn_front",
+        "name": "Hacker News Frontpage",
+        "url": "https://hnrss.org/frontpage?count=12",
+        "defaultCategory": "Business",
+        "enabled": true
+      }
+    ]
+  },
+  "capabilities": {
+    "geminiConfigured": false,
+    "ffmpegAvailable": true
+  }
+}
