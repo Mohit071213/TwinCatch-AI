@@ -8,6 +8,8 @@ import { createServer as createViteServer } from 'vite';
 import type {
   AccountVaultSummary,
   AnimationPresetMode,
+  AssetCategory,
+  AssetProvenanceSource,
   ColorGradePreset,
   ConnectorAuthType,
   ConnectorHttpMethod,
@@ -26,6 +28,7 @@ import type {
   TrendCategory,
   TrendItem,
   TwinLanguage,
+  UnifiedAssetRecord,
   VideoFormatType,
   VideoRenderJob,
   VisualProviderId,
@@ -33,7 +36,10 @@ import type {
   WorkspaceMode,
   WorkspaceState,
   WritingStyleMode,
+  YouTubeConnectionSummary,
+  YouTubePublishSession,
 } from './src/types.ts';
+import { decryptSecretSafe, sha256BufferHex } from './server/cryptoVault.ts';
 import {
   fetchOnlineViralIdeas,
   generateIntelligenceScripts,
@@ -46,6 +52,7 @@ import {
 } from './server/gemini.ts';
 import {
   MIN_VIDEO_DURATION_SEC,
+  createUploadImageThumbnail,
   getMediaDurationSec,
   muxAudioAndWatermarkOnVideoFFmpeg,
   renderTwinVideoFFmpeg,
@@ -67,12 +74,17 @@ import {
 } from './server/store.ts';
 import { VISUAL_PROMPT_LIBRARY } from './src/lib/promptLibrary.ts';
 import { SCENE_CACHE_DIR, planAndFetchScriptVisuals } from './server/visualDirector.ts';
+import { validateRenderedDocumentaryMp4 } from './server/documentaryRenderer.ts';
 import { registerDocumentaryRoutes } from './server/documentaryRunner.ts';
 import {
   authenticateEmailAccount,
+  checkAuthRateLimit,
+  clearAuthAttemptBucket,
   clearAuthSessionCookie,
+  extractAuthClientKey,
   extractAuthTokenFromRequest,
   issueAuthSessionToken,
+  recordAuthAttemptFailure,
   registerEmailAccount,
   resolveAccountOwnerKey,
   resolveAuthenticatedAccount,
@@ -85,6 +97,7 @@ import {
   getPersonalGeminiCredentialStatus,
   recordPersonalGeminiTestResult,
   resolvePersonalGeminiApiKey,
+  sanitizeWorkspaceForClient,
   setPersonalGeminiApiKey,
 } from './server/providerSecrets.ts';
 import {
@@ -96,6 +109,89 @@ import {
   isPaidVeoFlagEnabled,
   resolveSessionId,
 } from './server/billing.ts';
+import { safeOutboundFetch, validateSafeOutboundUrl } from './server/networkGuard.ts';
+import {
+  YOUTUBE_COST_CHANNELS_LIST,
+  YOUTUBE_COST_VIDEOS_INSERT,
+  YOUTUBE_SCOPE_READONLY,
+  YOUTUBE_SCOPE_UPLOAD,
+  YouTubeApiError,
+  encryptYouTubeRefreshToken,
+  ensureYouTubeQuotaAvailable,
+  exchangeBackendOAuthCode,
+  executeYouTubeResumableUpload,
+  getBackendOAuthConfig,
+  getYouTubeSetupGuide,
+  normalizeYouTubeQuota,
+  recordYouTubeQuotaUsage,
+  refreshBackendYouTubeAccessToken,
+  revokeGoogleOAuthTokenBestEffort,
+  validateYouTubePublishInput,
+  verifyYouTubeChannelFromAccessToken,
+} from './server/youtube.ts';
+
+const RUNTIME_WEBHOOK_FALLBACK_KEY = crypto.randomBytes(32).toString('hex');
+const YT_OAUTH_STATE_COOKIE = 'realm_yt_oauth_state';
+const activeYouTubeUploads = new Map<string, YouTubePublishSession>();
+const META_ID_REGEX = /^[a-zA-Z0-9._-]{3,80}$/;
+const INTERNAL_CONNECTOR_IDS = new Set([
+  'free_hindi_neural',
+  'gemini_intelligence',
+  'free_canvas_animator',
+  'ffmpeg_local',
+  'gemini_omni_veo',
+]);
+const ALLOWED_UPLOAD_EXTS = new Set([
+  '.jpg',
+  '.jpeg',
+  '.jfif',
+  '.png',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.tif',
+  '.tiff',
+  '.avif',
+  '.heic',
+  '.heif',
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.aac',
+  '.ogg',
+  '.flac',
+  '.webm',
+  '.mp4',
+  '.mov',
+]);
+const IMAGE_THUMB_EXTS = new Set([
+  '.jpg',
+  '.jpeg',
+  '.jfif',
+  '.png',
+  '.webp',
+  '.bmp',
+  '.tif',
+  '.tiff',
+  '.avif',
+  '.heic',
+  '.heif',
+]);
+const pendingThumbJobs = new Map<string, Promise<boolean>>();
+const BLOCKED_UPLOAD_EXTS = new Set([
+  '.svg',
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.xml',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.php',
+  '.sh',
+  '.bat',
+  '.cmd',
+]);
 
 function resolveMode(req: express.Request): WorkspaceMode {
   const header = req.headers['x-workspace-mode'];
@@ -178,7 +274,7 @@ async function writeReqWorkspace(
     personalGeminiMaskedKey: personalGemini.maskedKey,
   });
   applyAccountStateToWorkspace(saved, personalGemini);
-  return saved;
+  return sanitizeWorkspaceForClient(saved);
 }
 
 function safeFilename(original: string): string {
@@ -199,6 +295,26 @@ function resolveLocalAssetPath(mediaUrl: string | undefined): string | null {
   }
   if (mediaUrl.startsWith('/api/media/videos/')) {
     return path.join(VIDEOS_DIR, path.basename(mediaUrl));
+  }
+  if (mediaUrl.startsWith('/api/media/covers/')) {
+    return path.join(COVERS_DIR, path.basename(mediaUrl));
+  }
+  return null;
+}
+
+function extractGoogleAccessTokenHeader(req: express.Request): string {
+  const raw = req.headers['x-google-access-token'];
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+async function resolveYouTubeAccessToken(
+  req: express.Request,
+  connection?: YouTubeConnectionSummary | null
+): Promise<string | null> {
+  const headerTok = extractGoogleAccessTokenHeader(req);
+  if (headerTok) return headerTok;
+  if (connection?.encryptedRefreshToken) {
+    return refreshBackendYouTubeAccessToken(connection);
   }
   return null;
 }
@@ -423,12 +539,15 @@ async function dispatchExternalPaidVideoWorker(params: {
         ? renderHttpNodePayload(params.connector.payloadTemplateJson, params.vars)
         : JSON.stringify(params.defaultPayload);
 
-  const resp = await fetch(url, {
-    method,
-    headers,
-    body: bodyStr,
-    signal: AbortSignal.timeout(45000),
-  });
+  const resp = await safeOutboundFetch(
+    url,
+    {
+      method,
+      headers,
+      body: bodyStr,
+    },
+    { timeoutMs: 45000, maxRedirects: 2 }
+  );
 
   if (!resp.ok) {
     const errText = (await resp.text().catch(() => '')).slice(0, 220);
@@ -462,7 +581,7 @@ async function dispatchExternalPaidVideoWorker(params: {
     );
   }
 
-  const dlResp = await fetch(remoteVideoUrl, { signal: AbortSignal.timeout(30000) });
+  const dlResp = await safeOutboundFetch(remoteVideoUrl, {}, { timeoutMs: 30000, maxRedirects: 3 });
   if (!dlResp.ok) {
     throw new Error(`Failed to download rendered video from ${params.connector.name} (HTTP ${dlResp.status}).`);
   }
@@ -492,17 +611,144 @@ async function startServer() {
       destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
       filename: (_req, file, cb) => cb(null, safeFilename(file.originalname)),
     }),
-    limits: { fileSize: 50 * 1024 * 1024 },
+    limits: { fileSize: 100 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').toLowerCase();
+      const mime = String(file.mimetype || '').toLowerCase();
+      if (BLOCKED_UPLOAD_EXTS.has(ext) || mime.includes('svg') || mime.includes('html') || mime.includes('javascript')) {
+        return cb(new Error('Unsupported or unsafe file type for media upload.'));
+      }
+      const mimeOk =
+        mime.startsWith('image/') ||
+        mime.startsWith('audio/') ||
+        mime.startsWith('video/') ||
+        mime === 'application/octet-stream';
+      const extOk = !ext || ALLOWED_UPLOAD_EXTS.has(ext);
+      if (!mimeOk || !extOk) {
+        return cb(new Error('Only image, audio, and MP4/WebM/MOV media files are accepted.'));
+      }
+      cb(null, true);
+    },
   });
 
-  // Safe local media static routes
+  const ensureWorkspaceSessionCookie = (req: express.Request, res: express.Response) => {
+    const sid = resolveSessionId(req);
+    if (!sid) return;
+    const xfProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+    const isHttps = req.secure || xfProto.includes('https');
+    res.setHeader(
+      'Set-Cookie',
+      [
+        `tf_workspace_session=${encodeURIComponent(sid)}`,
+        'Path=/',
+        'Max-Age=1209600',
+        'HttpOnly',
+        ...(isHttps ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
+      ].join('; ')
+    );
+  };
+
+  const extractWorkspaceCookie = (req: express.Request): string | null => {
+    const cookieHeader = String(req.headers.cookie || '');
+    for (const part of cookieHeader.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      if (part.slice(0, idx).trim() === 'tf_workspace_session') {
+        const val = decodeURIComponent(part.slice(idx + 1).trim());
+        if (/^[a-zA-Z0-9_-]{8,64}$/.test(val)) return val;
+      }
+    }
+    return null;
+  };
+
+  const guardMediaAccess = async (
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    const cleanFile = path.basename(req.path || '');
+    if (cleanFile.startsWith('demo_')) {
+      return next();
+    }
+    const authUser = await resolveAuthenticatedAccount(req);
+    const sid = resolveSessionId(req) || extractWorkspaceCookie(req);
+    if (!authUser && !sid) {
+      return res.status(401).json({ error: 'Workspace session or sign-in required for media access.' });
+    }
+    if (authUser) {
+      const [liveWs, demoWs] = await Promise.all([
+        readWorkspace('live', authUser.id).catch(() => null),
+        readWorkspace('demo', authUser.id).catch(() => null),
+      ]);
+      const ownsFile = [liveWs, demoWs].some((ws) => {
+        if (!ws) return false;
+        const urls = [
+          ...ws.twin.faceAssets.map((f) => f.url),
+          ...ws.twin.voiceSamples.map((v) => v.url),
+          ...(ws.assets || []).map((a) => a.url),
+          ...ws.videos.flatMap((v) => [v.videoUrl, v.thumbnailUrl, v.audioUrl || '']),
+          ...ws.auditions.map((a) => a.audioUrl),
+        ];
+        return urls.some((u) => u && path.basename(u) === cleanFile);
+      });
+      if (!ownsFile) {
+        return res.status(403).json({ error: 'You do not have access to this media asset.' });
+      }
+    }
+    next();
+  };
+
+  // Safe local media static routes with nosniff & owner verification
   await fs.mkdir(SCENE_CACHE_DIR, { recursive: true });
-  app.use('/api/media/uploads', express.static(UPLOADS_DIR));
-  app.use('/api/media/audio', express.static(AUDIO_DIR));
-  app.use('/api/media/videos', express.static(VIDEOS_DIR));
-  app.use('/api/media/covers', express.static(COVERS_DIR));
-  app.use('/api/media/demo', express.static(DEMO_ASSETS_DIR));
-  app.use('/api/media/scenes', express.static(SCENE_CACHE_DIR));
+  const UPLOAD_THUMBS_DIR = path.join(UPLOADS_DIR, 'thumbs');
+  await fs.mkdir(UPLOAD_THUMBS_DIR, { recursive: true });
+  app.use('/api/media/uploads', guardMediaAccess, async (req, res, next) => {
+    if (req.query.thumb !== '1') return next();
+    const cleanFile = path.basename(req.path || '');
+    const ext = path.extname(cleanFile).toLowerCase();
+    if (!cleanFile || !IMAGE_THUMB_EXTS.has(ext)) return next();
+
+    const srcPath = path.join(UPLOADS_DIR, cleanFile);
+    const thumbPath = path.join(UPLOAD_THUMBS_DIR, `${cleanFile}.jpg`);
+    try {
+      await fs.access(srcPath);
+      const hasThumb = await fs
+        .access(thumbPath)
+        .then(() => true)
+        .catch(() => false);
+      if (!hasThumb) {
+        let inflight = pendingThumbJobs.get(cleanFile);
+        if (!inflight) {
+          inflight = createUploadImageThumbnail(srcPath, thumbPath).finally(() => {
+            pendingThumbJobs.delete(cleanFile);
+          });
+          pendingThumbJobs.set(cleanFile, inflight);
+        }
+        const ok = await inflight;
+        if (!ok) return next();
+      }
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      return res.sendFile(thumbPath);
+    } catch {
+      return next();
+    }
+  });
+  app.use('/api/media/uploads', guardMediaAccess, express.static(UPLOADS_DIR));
+  app.use('/api/media/audio', guardMediaAccess, express.static(AUDIO_DIR));
+  app.use('/api/media/videos', guardMediaAccess, express.static(VIDEOS_DIR));
+  app.use('/api/media/covers', guardMediaAccess, express.static(COVERS_DIR));
+  app.use('/api/media/scenes', guardMediaAccess, express.static(SCENE_CACHE_DIR));
+  app.use(
+    '/api/media/demo',
+    (_req, res, next) => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+      next();
+    },
+    express.static(DEMO_ASSETS_DIR)
+  );
 
   // Health check endpoint
   app.get('/api/health', (_req, res) => {
@@ -530,15 +776,13 @@ async function startServer() {
     }
   });
 
-  // Built-in Email & Password Accounts (Free Server JSON Store — $0.00 DB cost)
+  // Built-in Email & Password Accounts (HttpOnly cookie session — never echoes tokens in /me JSON)
   app.get('/api/auth/me', async (req, res) => {
     try {
       const authUser = await resolveAuthenticatedAccount(req);
-      const { token } = extractAuthTokenFromRequest(req);
       res.json({
         authenticated: Boolean(authUser),
         user: authUser,
-        bearerToken: authUser ? token : null,
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Failed to inspect auth session.' });
@@ -546,13 +790,25 @@ async function startServer() {
   });
 
   app.post('/api/auth/register', async (req, res) => {
+    const { email, password, displayName } = req.body || {};
+    const emailStr = String(email || '');
+    const ipKey = extractAuthClientKey(req);
+    const emailKey = extractAuthClientKey(req, emailStr);
+    const ipLimit = checkAuthRateLimit(ipKey, { maxAttempts: 20 });
+    const emailLimit = checkAuthRateLimit(emailKey, { maxAttempts: 10 });
+    if (!ipLimit.allowed || !emailLimit.allowed) {
+      const waitSec = ipLimit.retryAfterSec || emailLimit.retryAfterSec || 60;
+      return res.status(429).json({
+        error: `Too many account registration attempts. Please try again in ${Math.ceil(waitSec / 60)} minute(s).`,
+      });
+    }
     try {
-      const { email, password, displayName } = req.body || {};
       const user = await registerEmailAccount({
-        email: String(email || ''),
+        email: emailStr,
         password: String(password || ''),
         displayName: typeof displayName === 'string' ? displayName : undefined,
       });
+      clearAuthAttemptBucket(emailKey);
       const { token } = await issueAuthSessionToken(user.id);
       setAuthSessionCookie(res, req, token);
 
@@ -582,19 +838,33 @@ async function startServer() {
       });
       applyAccountStateToWorkspace(activeState, personalGemini);
 
-      res.status(201).json({ user, token, workspace: activeState });
+      res.status(201).json({ user, token, workspace: sanitizeWorkspaceForClient(activeState) });
     } catch (err: any) {
+      recordAuthAttemptFailure(ipKey);
+      recordAuthAttemptFailure(emailKey);
       res.status(err?.status || 400).json({ error: err.message || 'Registration failed.' });
     }
   });
 
   app.post('/api/auth/login', async (req, res) => {
+    const { email, password } = req.body || {};
+    const emailStr = String(email || '');
+    const ipKey = extractAuthClientKey(req);
+    const emailKey = extractAuthClientKey(req, emailStr);
+    const ipLimit = checkAuthRateLimit(ipKey, { maxAttempts: 25 });
+    const emailLimit = checkAuthRateLimit(emailKey, { maxAttempts: 10 });
+    if (!ipLimit.allowed || !emailLimit.allowed) {
+      const waitSec = ipLimit.retryAfterSec || emailLimit.retryAfterSec || 60;
+      return res.status(429).json({
+        error: `Too many sign-in attempts. Please try again in ${Math.ceil(waitSec / 60)} minute(s).`,
+      });
+    }
     try {
-      const { email, password } = req.body || {};
       const user = await authenticateEmailAccount({
-        email: String(email || ''),
+        email: emailStr,
         password: String(password || ''),
       });
+      clearAuthAttemptBucket(emailKey);
       const { token } = await issueAuthSessionToken(user.id);
       setAuthSessionCookie(res, req, token);
 
@@ -612,8 +882,10 @@ async function startServer() {
       });
       applyAccountStateToWorkspace(workspace, personalGemini);
 
-      res.json({ user, token, workspace });
+      res.json({ user, token, workspace: sanitizeWorkspaceForClient(workspace) });
     } catch (err: any) {
+      recordAuthAttemptFailure(ipKey);
+      recordAuthAttemptFailure(emailKey);
       res.status(err?.status || 401).json({ error: err.message || 'Sign in failed.' });
     }
   });
@@ -637,7 +909,7 @@ async function startServer() {
       });
       applyAccountStateToWorkspace(workspace, personalGemini);
 
-      res.json({ ok: true, workspace });
+      res.json({ ok: true, workspace: sanitizeWorkspaceForClient(workspace) });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Logout failed.' });
     }
@@ -707,7 +979,7 @@ async function startServer() {
         gemini: geminiStatus,
         footage: await getFootageCredentialsSummary(authUser.id),
       };
-      res.json({ vault, workspace: savedWorkspace });
+      res.json({ vault, workspace: sanitizeWorkspaceForClient(savedWorkspace) });
     } catch (err: any) {
       res.status(400).json({ error: err.message || 'Could not update personal Gemini API key.' });
     }
@@ -747,40 +1019,314 @@ async function startServer() {
     }
   });
 
-  // Get workspace state
+  // Get workspace state (also binds HttpOnly workspace session cookie for media tags)
   app.get('/api/workspace', async (req, res) => {
     try {
+      ensureWorkspaceSessionCookie(req, res);
       const { state } = await readReqWorkspace(req);
-      res.json(state);
+      res.json(sanitizeWorkspaceForClient(state));
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Failed to load workspace.' });
     }
   });
 
-  // Upload Face / Reference Clip
+  // Unified 15-Category Asset & Identity Vault (Module A, C05, C11)
+  const VALID_ASSET_CATEGORIES = new Set<AssetCategory>([
+    'face_photo',
+    'reference_video',
+    'voice_sample',
+    'cloned_voice_profile',
+    'avatar_preset',
+    'background_plate',
+    'stock_video',
+    'stock_image',
+    'music_track',
+    'sound_effect',
+    'brand_logo',
+    'watermark_badge',
+    'rendered_video',
+    'thumbnail',
+    'caption_template',
+  ]);
+
+  app.get('/api/assets', async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const cat = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      let items = state.assets || [];
+      if (cat && cat !== 'all') {
+        items = items.filter((a) => a.category === cat);
+      }
+      if (q) {
+        items = items.filter(
+          (a) =>
+            a.title.toLowerCase().includes(q) ||
+            a.licenseLabel.toLowerCase().includes(q) ||
+            a.ownerName.toLowerCase().includes(q)
+        );
+      }
+      res.json({ assets: items });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to list assets.' });
+    }
+  });
+
+  app.post('/api/assets/upload', upload.single('file'), async (req, res) => {
+    try {
+      if (!req.file) return res.status(400).json({ error: 'No media file received.' });
+      const rawCategory = String(req.body.category || 'face_photo').trim() as AssetCategory;
+      const category: AssetCategory = VALID_ASSET_CATEGORIES.has(rawCategory)
+        ? rawCategory
+        : 'face_photo';
+      const title = String(req.body.title || req.body.label || req.file.originalname).trim().slice(0, 140);
+      const fileBytes = await fs.readFile(req.file.path);
+      const sha256 = sha256BufferHex(fileBytes);
+
+      const { state, authUser } = await readReqWorkspace(req);
+      const existingDup = (state.assets || []).find(
+        (a) => a.sha256 === sha256 && a.category === category
+      );
+      if (existingDup) {
+        await fs.unlink(req.file.path).catch(() => {});
+        return res.json({
+          duplicateDetected: true,
+          asset: existingDup,
+          workspace: sanitizeWorkspaceForClient(state),
+        });
+      }
+
+      const url = `/api/media/uploads/${req.file.filename}`;
+      const isVideoOrAudio =
+        req.file.mimetype.startsWith('video/') || req.file.mimetype.startsWith('audio/');
+      const durationSec = isVideoOrAudio ? await getMediaDurationSec(req.file.path).catch(() => undefined) : undefined;
+      const now = new Date().toISOString();
+      const ownerName =
+        String(req.body.ownerName || state.twin.personality.creatorName || authUser?.displayName || 'Creator')
+          .trim()
+          .slice(0, 100);
+      const commercialUsePermitted = String(req.body.commercialUsePermitted ?? 'true') !== 'false';
+      const attributionRequired = String(req.body.attributionRequired ?? 'false') === 'true';
+      const attributionText = String(req.body.attributionText || '').trim().slice(0, 240);
+      const licenseLabel =
+        String(req.body.licenseLabel || 'Creator Uploaded Commercial Asset').trim().slice(0, 140);
+      const sourceType = (['user_upload', 'stock_pexels', 'stock_pixabay', 'studio_render', 'system_preset'].includes(
+        String(req.body.sourceType || '')
+      )
+        ? req.body.sourceType
+        : 'user_upload') as AssetProvenanceSource;
+
+      let linkedTwinId: string | undefined;
+      if (category === 'face_photo' || category === 'reference_video') {
+        const faceId = `face_${crypto.randomUUID().slice(0, 8)}`;
+        const faceCat = (req.body.faceCategory ||
+          (category === 'reference_video' ? 'reference_video' : 'front')) as FaceCategory;
+        state.twin.faceAssets.unshift({
+          id: faceId,
+          category: faceCat,
+          label: title,
+          url,
+          mimeType: req.file.mimetype,
+          filename: req.file.originalname,
+          sizeBytes: req.file.size,
+          uploadedAt: now,
+        });
+        linkedTwinId = `face:${faceId}`;
+      } else if (category === 'voice_sample') {
+        const voiceId = `voice_${crypto.randomUUID().slice(0, 8)}`;
+        state.twin.voiceSamples.unshift({
+          id: voiceId,
+          label: title,
+          language: (req.body.language || state.twin.personality.primaryLanguage || 'English') as TwinLanguage,
+          emotion: (req.body.emotion || 'Conversational') as any,
+          url,
+          mimeType: req.file.mimetype,
+          filename: req.file.originalname,
+          sizeBytes: req.file.size,
+          durationSec,
+          verified: false,
+          uploadedAt: now,
+        });
+        linkedTwinId = `voice:${voiceId}`;
+      }
+
+      const record: UnifiedAssetRecord = {
+        id: `ast_${crypto.randomUUID().slice(0, 10)}`,
+        category,
+        title,
+        url,
+        mimeType: req.file.mimetype,
+        filename: req.file.originalname,
+        sizeBytes: req.file.size,
+        sha256,
+        durationSec,
+        ownerName,
+        sourceType,
+        licenseLabel,
+        commercialUsePermitted,
+        attributionRequired,
+        attributionText: attributionText || undefined,
+        consentAttested: Boolean(state.twin.consent.attested),
+        usedInVideoIds: [],
+        linkedTwinId,
+        createdAt: now,
+        updatedAt: now,
+      };
+      state.assets = [record, ...(state.assets || [])];
+
+      appendAuditLog(state, {
+        actor: ownerName,
+        category: 'identity',
+        action: `Asset Uploaded (${category})`,
+        detail: `${title} · SHA-256 ${sha256.slice(0, 12)} · License: ${licenseLabel}`,
+      });
+
+      const saved = await writeReqWorkspace(req, state);
+      res.status(201).json({ duplicateDetected: false, asset: record, workspace: saved });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Asset upload failed.' });
+    }
+  });
+
+  app.patch('/api/assets/:id', async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const asset = (state.assets || []).find((a) => a.id === req.params.id);
+      if (!asset) return res.status(404).json({ error: 'Asset not found.' });
+      const b = req.body || {};
+      if (typeof b.title === 'string' && b.title.trim()) asset.title = b.title.trim().slice(0, 140);
+      if (typeof b.licenseLabel === 'string' && b.licenseLabel.trim()) {
+        asset.licenseLabel = b.licenseLabel.trim().slice(0, 140);
+      }
+      if (typeof b.commercialUsePermitted === 'boolean') {
+        asset.commercialUsePermitted = b.commercialUsePermitted;
+      }
+      if (typeof b.attributionRequired === 'boolean') {
+        asset.attributionRequired = b.attributionRequired;
+      }
+      if (typeof b.attributionText === 'string') {
+        asset.attributionText = b.attributionText.trim().slice(0, 240) || undefined;
+      }
+      asset.updatedAt = new Date().toISOString();
+      const saved = await writeReqWorkspace(req, state);
+      res.json({ asset, workspace: saved });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not update asset.' });
+    }
+  });
+
+  app.delete('/api/assets/:id', async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const target = (state.assets || []).find((a) => a.id === req.params.id);
+      if (!target) return res.status(404).json({ error: 'Asset not found.' });
+
+      const forceDelete = String(req.query.force || '') === 'true';
+      const dependentVideos = state.videos.filter(
+        (v) =>
+          target.usedInVideoIds.includes(v.id) ||
+          v.videoUrl === target.url ||
+          v.thumbnailUrl === target.url ||
+          v.audioUrl === target.url
+      );
+      const dependentDrafts = state.publishingDrafts.filter(
+        (d) => d.videoUrl === target.url || d.thumbnailUrl === target.url
+      );
+
+      if ((dependentVideos.length > 0 || dependentDrafts.length > 0) && !forceDelete) {
+        return res.status(409).json({
+          error: `Asset is referenced by ${dependentVideos.length} video(s) and ${dependentDrafts.length} publishing draft(s). Pass ?force=true to confirm removal.`,
+          dependencies: {
+            videos: dependentVideos.map((v) => ({ id: v.id, title: v.title })),
+            drafts: dependentDrafts.map((d) => ({ id: d.id, title: d.videoTitle })),
+          },
+        });
+      }
+
+      state.assets = (state.assets || []).filter((a) => a.id !== req.params.id);
+      if (target.linkedTwinId?.startsWith('face:')) {
+        const fid = target.linkedTwinId.slice('face:'.length);
+        state.twin.faceAssets = state.twin.faceAssets.filter((f) => f.id !== fid);
+      } else if (target.linkedTwinId?.startsWith('voice:')) {
+        const vid = target.linkedTwinId.slice('voice:'.length);
+        state.twin.voiceSamples = state.twin.voiceSamples.filter((v) => v.id !== vid);
+      }
+      if (target.url.startsWith('/api/media/uploads/')) {
+        const fname = path.basename(target.url);
+        await fs.unlink(path.join(UPLOADS_DIR, fname)).catch(() => {});
+        await fs.unlink(path.join(UPLOAD_THUMBS_DIR, `${fname}.jpg`)).catch(() => {});
+      }
+
+      appendAuditLog(state, {
+        actor: state.twin.personality.creatorName || 'Creator',
+        category: 'identity',
+        action: 'Asset Removed',
+        detail: `${target.title} (${target.category}) removed${forceDelete ? ' (forced)' : ''}.`,
+      });
+      res.json(await writeReqWorkspace(req, state));
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Upload Face / Reference Clip (SHA-256 deduplicated & synced with Asset Vault)
   app.post('/api/twin/upload-face', upload.single('file'), async (req, res) => {
     try {
       if (!req.file) return res.status(400).json({ error: 'No image or video file received.' });
       const category = (req.body.category || 'front') as FaceCategory;
       const label = String(req.body.label || req.file.originalname);
+      const fileBytes = await fs.readFile(req.file.path);
+      const sha256 = sha256BufferHex(fileBytes);
 
       const { state } = await readReqWorkspace(req);
+      const faceId = `face_${crypto.randomUUID().slice(0, 8)}`;
+      const url = `/api/media/uploads/${req.file.filename}`;
+      const now = new Date().toISOString();
       state.twin.faceAssets.unshift({
-        id: `face_${crypto.randomUUID().slice(0, 8)}`,
+        id: faceId,
         category,
         label,
-        url: `/api/media/uploads/${req.file.filename}`,
+        url,
         mimeType: req.file.mimetype,
         filename: req.file.originalname,
         sizeBytes: req.file.size,
-        uploadedAt: new Date().toISOString(),
+        uploadedAt: now,
       });
+
+      const assetCat: AssetCategory =
+        category === 'reference_video' || req.file.mimetype.startsWith('video/')
+          ? 'reference_video'
+          : 'face_photo';
+      state.assets = [
+        {
+          id: `ast_${faceId}`,
+          linkedTwinId: `face:${faceId}`,
+          category: assetCat,
+          title: label,
+          url,
+          mimeType: req.file.mimetype,
+          filename: req.file.originalname,
+          sizeBytes: req.file.size,
+          sha256,
+          faceCategory: category,
+          ownerName: state.twin.personality.creatorName || 'Creator',
+          sourceType: 'user_upload',
+          licenseLabel: 'Creator Owned Biometric / Reference Asset',
+          commercialUsePermitted: true,
+          attributionRequired: false,
+          consentAttested: Boolean(state.twin.consent.attested),
+          usedInVideoIds: [],
+          createdAt: now,
+          updatedAt: now,
+        },
+        ...(state.assets || []),
+      ];
 
       appendAuditLog(state, {
         actor: state.twin.personality.creatorName || 'Creator',
         category: 'identity',
         action: 'Face Reference Added',
-        detail: `${label} (${category}) uploaded to local identity vault.`,
+        detail: `${label} (${category}) uploaded to identity & asset vault (SHA-256 ${sha256.slice(0, 12)}).`,
       });
 
       const saved = await writeReqWorkspace(req, state);
@@ -795,8 +1341,13 @@ async function startServer() {
       const { state } = await readReqWorkspace(req);
       const target = state.twin.faceAssets.find((f) => f.id === req.params.id);
       state.twin.faceAssets = state.twin.faceAssets.filter((f) => f.id !== req.params.id);
+      state.assets = (state.assets || []).filter(
+        (a) => a.linkedTwinId !== `face:${req.params.id}` && a.id !== `ast_${req.params.id}`
+      );
       if (target && target.url.startsWith('/api/media/uploads/')) {
-        await fs.unlink(path.join(UPLOADS_DIR, path.basename(target.url))).catch(() => {});
+        const fname = path.basename(target.url);
+        await fs.unlink(path.join(UPLOADS_DIR, fname)).catch(() => {});
+        await fs.unlink(path.join(UPLOAD_THUMBS_DIR, `${fname}.jpg`)).catch(() => {});
       }
       appendAuditLog(state, {
         actor: state.twin.personality.creatorName || 'Creator',
@@ -925,9 +1476,45 @@ async function startServer() {
   app.put('/api/twin/personality', async (req, res) => {
     try {
       const { state } = await readReqWorkspace(req);
+      const b = (req.body || {}) as Record<string, any>;
+      const cur = state.twin.personality;
       state.twin.personality = {
-        ...state.twin.personality,
-        ...req.body,
+        ...cur,
+        creatorName: typeof b.creatorName === 'string' ? b.creatorName.slice(0, 100) : cur.creatorName,
+        handle: typeof b.handle === 'string' ? b.handle.slice(0, 80) : cur.handle,
+        niche: typeof b.niche === 'string' ? b.niche.slice(0, 240) : cur.niche,
+        speakingStyle: typeof b.speakingStyle === 'string' ? b.speakingStyle.slice(0, 500) : cur.speakingStyle,
+        vocabularyNotes: typeof b.vocabularyNotes === 'string' ? b.vocabularyNotes.slice(0, 500) : cur.vocabularyNotes,
+        humourStyle: typeof b.humourStyle === 'string' ? b.humourStyle.slice(0, 200) : cur.humourStyle,
+        formalityLevel:
+          ['Casual', 'Conversational Editorial', 'Authoritative', 'Executive'].includes(b.formalityLevel)
+            ? b.formalityLevel
+            : cur.formalityLevel,
+        accentAndPronunciation:
+          typeof b.accentAndPronunciation === 'string'
+            ? b.accentAndPronunciation.slice(0, 300)
+            : cur.accentAndPronunciation,
+        catchphrases: Array.isArray(b.catchphrases)
+          ? b.catchphrases.map((x: unknown) => String(x || '').trim()).filter(Boolean).slice(0, 20)
+          : cur.catchphrases,
+        primaryLanguage:
+          ['English', 'Hindi', 'Hinglish'].includes(b.primaryLanguage)
+            ? b.primaryLanguage
+            : cur.primaryLanguage,
+        preferredVoiceProvider:
+          typeof b.preferredVoiceProvider === 'string' ? (b.preferredVoiceProvider as any) : cur.preferredVoiceProvider,
+        preferredVoiceId:
+          typeof b.preferredVoiceId === 'string' ? b.preferredVoiceId.slice(0, 120) : cur.preferredVoiceId,
+        voiceProsodyPreset:
+          typeof b.voiceProsodyPreset === 'string' ? (b.voiceProsodyPreset as any) : cur.voiceProsodyPreset,
+        voicePitchWarmth:
+          ['warm', 'natural', 'bright'].includes(b.voicePitchWarmth) ? b.voicePitchWarmth : cur.voicePitchWarmth,
+        voicePace:
+          typeof b.voicePace === 'number' && Number.isFinite(b.voicePace)
+            ? Math.max(0.6, Math.min(1.6, b.voicePace))
+            : cur.voicePace,
+        naturalPausesEnabled:
+          typeof b.naturalPausesEnabled === 'boolean' ? b.naturalPausesEnabled : cur.naturalPausesEnabled,
       };
       appendAuditLog(state, {
         actor: state.twin.personality.creatorName || 'Creator',
@@ -978,13 +1565,13 @@ async function startServer() {
       await Promise.all(
         enabledFeeds.map(async (feed) => {
           try {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 7000);
-            const resp = await fetch(feed.url, {
-              signal: controller.signal,
-              headers: { 'User-Agent': 'TwinForgeStudio/1.0 (+RSS-Reader)' },
-            });
-            clearTimeout(timer);
+            const resp = await safeOutboundFetch(
+              feed.url,
+              {
+                headers: { 'User-Agent': 'TwinForgeStudio/1.0 (+RSS-Reader)' },
+              },
+              { timeoutMs: 7000, maxRedirects: 2 }
+            );
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             const xml = await resp.text();
             const parsed = parser.parse(xml);
@@ -1079,12 +1666,24 @@ async function startServer() {
       const rel = scoreNicheRelevance(`${topic} ${summary || ''}`, state.twin.personality.niche);
       const hasMetrics = Boolean((views && String(views).trim()) || (engagementRate && String(engagementRate).trim()));
 
+      let cleanSourceUrl = '';
+      if (typeof sourceUrl === 'string' && sourceUrl.trim()) {
+        try {
+          const parsedUrl = new URL(sourceUrl.trim());
+          if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
+            cleanSourceUrl = parsedUrl.toString();
+          }
+        } catch {
+          cleanSourceUrl = '';
+        }
+      }
+
       const item: TrendItem = {
         id: `trend_${crypto.randomUUID().slice(0, 8)}`,
         topic: String(topic).trim(),
         platform: platform || 'Manual',
         category: (category || 'Rising') as TrendCategory,
-        sourceUrl: String(sourceUrl || ''),
+        sourceUrl: cleanSourceUrl,
         sourceName: 'Creator Manual Import',
         sourceType: 'manual',
         discoveredAt: new Date().toISOString(),
@@ -1395,13 +1994,28 @@ async function startServer() {
       const idx = state.scripts.findIndex((s) => s.id === req.params.id);
       if (idx === -1) return res.status(404).json({ error: 'Script pack not found.' });
 
+      const cur = state.scripts[idx];
+      const b = (req.body || {}) as Record<string, any>;
+      const approvalStatus = ['draft', 'approved', 'rejected'].includes(b.approvalStatus)
+        ? b.approvalStatus
+        : cur.approvalStatus;
+
       state.scripts[idx] = {
-        ...state.scripts[idx],
-        ...req.body,
+        ...cur,
+        trendTopic: typeof b.trendTopic === 'string' ? b.trendTopic.slice(0, 240) : cur.trendTopic,
+        thesis: typeof b.thesis === 'string' ? b.thesis.slice(0, 600) : cur.thesis,
+        audiencePainPoint:
+          typeof b.audiencePainPoint === 'string' ? b.audiencePainPoint.slice(0, 600) : cur.audiencePainPoint,
+        ctaStrategy: typeof b.ctaStrategy === 'string' ? b.ctaStrategy.slice(0, 400) : cur.ctaStrategy,
+        language: ['English', 'Hindi', 'Hinglish'].includes(b.language) ? b.language : cur.language,
+        selectedVariantId:
+          typeof b.selectedVariantId === 'string' ? b.selectedVariantId.slice(0, 80) : cur.selectedVariantId,
+        variants: Array.isArray(b.variants) ? b.variants.slice(0, 6) : cur.variants,
+        approvalStatus,
         updatedAt: new Date().toISOString(),
       };
 
-      if (req.body.approvalStatus === 'approved') {
+      if (approvalStatus === 'approved' && cur.approvalStatus !== 'approved') {
         appendAuditLog(state, {
           actor: state.twin.personality.creatorName || 'Creator',
           category: 'intelligence',
@@ -1513,19 +2127,23 @@ async function startServer() {
               'Local Kokoro/Piper endpoint URL is not configured in Integrations. Switch to Free Natural Hindi Neural Voice ($0.00) or Gemini Speech.',
           });
         }
-        const resp = await fetch(connector.endpointUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text, voice: voiceIdentity, language }),
-        });
+        const resp = await safeOutboundFetch(
+          connector.endpointUrl,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text, voice: voiceIdentity, language }),
+          },
+          { timeoutMs: 25000, maxRedirects: 2 }
+        );
         if (!resp.ok) {
           return res.status(502).json({
-            error: `Local TTS endpoint returned HTTP ${resp.status}. Never silently substituting a different voice.`,
+            error: `TTS endpoint returned HTTP ${resp.status}. Never silently substituting a different voice.`,
           });
         }
         const buf = Buffer.from(await resp.arrayBuffer());
         await fs.writeFile(outPath, buf);
-        resolvedVoiceLabel = `${voiceIdentity || 'Kokoro Local'} (Self-Hosted)`;
+        resolvedVoiceLabel = `${voiceIdentity || 'Kokoro External'} (Configured Endpoint)`;
       } else if (provider === 'elevenlabs_webhook') {
         const connector = state.integrations.find((i) => i.id === 'elevenlabs_webhook');
         if (!connector?.endpointUrl) {
@@ -1535,18 +2153,21 @@ async function startServer() {
           });
         }
         const { url, headers, method } = buildHttpNodeRequestConfig(connector);
-        const resp = await fetch(url, {
-          method: method === 'GET' ? 'POST' : method,
-          headers,
-          body: JSON.stringify({
-            text,
-            model_id: 'eleven_multilingual_v2',
-            voiceIdentity,
-            language,
-            emotion,
-          }),
-          signal: AbortSignal.timeout(25000),
-        });
+        const resp = await safeOutboundFetch(
+          url,
+          {
+            method: method === 'GET' ? 'POST' : method,
+            headers,
+            body: JSON.stringify({
+              text,
+              model_id: 'eleven_multilingual_v2',
+              voiceIdentity,
+              language,
+              emotion,
+            }),
+          },
+          { timeoutMs: 25000, maxRedirects: 2 }
+        );
         if (!resp.ok) {
           const errText = (await resp.text().catch(() => '')).slice(0, 180);
           return res.status(502).json({
@@ -1995,18 +2616,21 @@ async function startServer() {
             });
           }
           const { url, headers, method } = buildHttpNodeRequestConfig(elConn);
-          const elResp = await fetch(url, {
-            method: method === 'GET' ? 'POST' : method,
-            headers,
-            body: JSON.stringify({
-              text: spokenText.slice(0, 1500),
-              model_id: 'eleven_multilingual_v2',
-              voiceIdentity,
-              language,
-              emotion,
-            }),
-            signal: AbortSignal.timeout(25000),
-          });
+          const elResp = await safeOutboundFetch(
+            url,
+            {
+              method: method === 'GET' ? 'POST' : method,
+              headers,
+              body: JSON.stringify({
+                text: spokenText.slice(0, 1500),
+                model_id: 'eleven_multilingual_v2',
+                voiceIdentity,
+                language,
+                emotion,
+              }),
+            },
+            { timeoutMs: 25000, maxRedirects: 2 }
+          );
           if (!elResp.ok) {
             const errTxt = (await elResp.text().catch(() => '')).slice(0, 180);
             return res.status(502).json({
@@ -2132,17 +2756,21 @@ async function startServer() {
                 'Free Hugging Face ZeroGPU Space URL is not configured in Integrations. Add a Gradio Space URL or choose Free Live Motion Animator / Multi-Scene FFmpeg Director.',
             });
           }
-          const resp = await fetch(connector.endpointUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              title,
-              scriptText,
-              aspectRatio,
-              emotion,
-              portraitUrl: chosenAsset?.url,
-            }),
-          });
+          const resp = await safeOutboundFetch(
+            connector.endpointUrl,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                title,
+                scriptText,
+                aspectRatio,
+                emotion,
+                portraitUrl: chosenAsset?.url,
+              }),
+            },
+            { timeoutMs: 20000, maxRedirects: 2 }
+          );
           if (!resp.ok) {
             return res.status(502).json({
               error: `Hugging Face Space returned HTTP ${resp.status}. Switch to Free Live Motion Animator or Multi-Scene FFmpeg Director for instant $0.00 output.`,
@@ -2207,6 +2835,13 @@ async function startServer() {
       const processingMs = Date.now() - startMs;
       const actualCostUsd = Number((actualVoiceCost + actualVisualCost).toFixed(4));
 
+      const studioQc = await validateRenderedDocumentaryMp4({
+        videoPath: outVideoPath,
+        expectAudio: Boolean(audioPath),
+        expectedAspectRatio: aspectRatio || '9:16',
+        minDurationSec: Math.max(2, Math.min(durationSec - 1.5, 4)),
+      });
+
       const job: VideoRenderJob = {
         id: jobId,
         title: title || 'Untitled Twin Production',
@@ -2245,6 +2880,7 @@ async function startServer() {
         thumbnailUrl: `/api/media/covers/${outThumbName}`,
         audioUrl: audioPath ? `/api/media/audio/${path.basename(audioPath)}` : undefined,
         provenanceNote,
+        qualityValidation: studioQc,
         createdAt: new Date().toISOString(),
       };
 
@@ -2313,6 +2949,13 @@ async function startServer() {
       const actualVoiceCost = Number(meta.actualVoiceCostUsd) || 0;
       const processingMs = Date.now() - startMs;
 
+      const canvasQc = await validateRenderedDocumentaryMp4({
+        videoPath: outVideoPath,
+        expectAudio: Boolean(audioPath),
+        expectedAspectRatio: (meta.aspectRatio as '9:16' | '1:1' | '16:9') || '9:16',
+        minDurationSec: Math.max(2, Math.min(transcoded.durationSec - 1.5, 4)),
+      });
+
       const job: VideoRenderJob = {
         id: jobId,
         title: meta.title || 'Free Live Motion Twin Video',
@@ -2355,6 +2998,7 @@ async function startServer() {
             : meta.voiceProvider === 'free_hindi_neural'
               ? `100% Free Hindi/Indian Neural Voice (${meta.voiceIdentity || 'Madhur'}) + Live Motion Animator ($0.00)`
               : '100% Free Live Motion & Expression Animator ($0.00) · FFmpeg H.264 Master',
+        qualityValidation: canvasQc,
         createdAt: new Date().toISOString(),
       };
 
@@ -2374,16 +3018,49 @@ async function startServer() {
     }
   });
 
+  app.post('/api/library/:id/qc', async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const video = state.videos.find((v) => v.id === req.params.id);
+      if (!video) return res.status(404).json({ error: 'Video not found.' });
+      const diskPath = resolveLocalAssetPath(video.videoUrl);
+      if (!diskPath) {
+        return res.status(400).json({ error: 'Local MP4 file missing for Quality Validation.' });
+      }
+      const qc = await validateRenderedDocumentaryMp4({
+        videoPath: diskPath,
+        expectAudio: false,
+        expectedAspectRatio: video.aspectRatio || '9:16',
+        minDurationSec: Math.max(2, Math.min((video.durationSec || 4) - 2, 4)),
+      });
+      video.qualityValidation = qc;
+      appendAuditLog(state, {
+        actor: state.twin.personality.creatorName || 'Creator',
+        category: 'render',
+        action: qc.passed ? 'Video QC PASS' : 'Video QC FAILED',
+        detail: `${video.title} · ${qc.notes}`,
+      });
+      const saved = await writeReqWorkspace(req, state);
+      res.json({ qualityValidation: qc, video, workspace: saved });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Quality validation failed.' });
+    }
+  });
+
   app.put('/api/library/:id/review', async (req, res) => {
     try {
       const { state } = await readReqWorkspace(req);
       const video = state.videos.find((v) => v.id === req.params.id);
       if (!video) return res.status(404).json({ error: 'Video not found.' });
-      video.reviewStatus = req.body.reviewStatus;
+      const nextStatus = req.body?.reviewStatus;
+      if (!['pending', 'approved', 'rejected'].includes(nextStatus)) {
+        return res.status(400).json({ error: 'Invalid reviewStatus value.' });
+      }
+      video.reviewStatus = nextStatus;
       appendAuditLog(state, {
         actor: state.twin.personality.creatorName || 'Creator',
         category: 'render',
-        action: `Video ${req.body.reviewStatus}`,
+        action: `Video ${nextStatus}`,
         detail: video.title,
       });
       res.json(await writeReqWorkspace(req, state));
@@ -2503,16 +3180,19 @@ async function startServer() {
           });
         }
         const { url, headers, method } = buildHttpNodeRequestConfig(elConn);
-        const resp = await fetch(url, {
-          method: method === 'GET' ? 'POST' : method,
-          headers,
-          body: JSON.stringify({
-            text: sampleScript,
-            model_id: 'eleven_multilingual_v2',
-            language: state.twin.personality.primaryLanguage || 'English',
-          }),
-          signal: AbortSignal.timeout(25000),
-        });
+        const resp = await safeOutboundFetch(
+          url,
+          {
+            method: method === 'GET' ? 'POST' : method,
+            headers,
+            body: JSON.stringify({
+              text: sampleScript,
+              model_id: 'eleven_multilingual_v2',
+              language: state.twin.personality.primaryLanguage || 'English',
+            }),
+          },
+          { timeoutMs: 25000, maxRedirects: 2 }
+        );
         if (!resp.ok) {
           return res.status(502).json({ error: `ElevenLabs benchmark returned HTTP ${resp.status}.` });
         }
@@ -2673,7 +3353,16 @@ async function startServer() {
       const { state } = await readReqWorkspace(req);
       const bm = state.benchmarks.find((b) => b.id === req.params.id);
       if (!bm) return res.status(404).json({ error: 'Benchmark not found.' });
-      bm.metrics = { ...bm.metrics, ...req.body.metrics };
+      const rawMetrics = req.body?.metrics || {};
+      const clampMetric = (v: unknown, cur: number | null) =>
+        v === null ? null : typeof v === 'number' && Number.isFinite(v) ? Math.min(5, Math.max(1, v)) : cur;
+      bm.metrics = {
+        faceSimilarity: clampMetric(rawMetrics.faceSimilarity, bm.metrics.faceSimilarity),
+        voiceSimilarity: clampMetric(rawMetrics.voiceSimilarity, bm.metrics.voiceSimilarity),
+        lipSync: clampMetric(rawMetrics.lipSync, bm.metrics.lipSync),
+        naturalExpressions: clampMetric(rawMetrics.naturalExpressions, bm.metrics.naturalExpressions),
+        renderingQuality: clampMetric(rawMetrics.renderingQuality, bm.metrics.renderingQuality),
+      };
       res.json(await writeReqWorkspace(req, state));
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -2691,7 +3380,7 @@ async function startServer() {
       const idempotencyKey = `idem_${crypto.randomUUID().slice(0, 12)}`;
       const bodyStr = JSON.stringify({ jobId, idempotencyKey, eventType, timestamp: new Date().toISOString(), payload });
       const sig = crypto
-        .createHmac('sha256', process.env.WEBHOOK_SECRET || 'twinforge-local-signing-key')
+        .createHmac('sha256', process.env.WEBHOOK_SECRET?.trim() || RUNTIME_WEBHOOK_FALLBACK_KEY)
         .update(bodyStr)
         .digest('hex');
 
@@ -2708,21 +3397,25 @@ async function startServer() {
         logs.push(`[${new Date().toLocaleTimeString()}] Dispatch halted: no target n8n webhook URL configured.`);
       } else {
         try {
-          const resp = await fetch(url, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-TwinForge-Signature': `sha256=${sig}`,
-              'X-Idempotency-Key': idempotencyKey,
+          const resp = await safeOutboundFetch(
+            url,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-TwinForge-Signature': `sha256=${sig}`,
+                'X-Idempotency-Key': idempotencyKey,
+              },
+              body: bodyStr,
             },
-            body: bodyStr,
-          });
+            { timeoutMs: 12000, maxRedirects: 2 }
+          );
           responseCode = resp.status;
           status = resp.ok ? 'succeeded' : 'failed';
           logs.push(`[${new Date().toLocaleTimeString()}] Target responded HTTP ${resp.status}`);
         } catch (err: any) {
           status = 'failed';
-          logs.push(`[${new Date().toLocaleTimeString()}] Network error: ${err.message}`);
+          logs.push(`[${new Date().toLocaleTimeString()}] Blocked or network error: ${err.message}`);
         }
       }
 
@@ -2769,11 +3462,15 @@ async function startServer() {
         job.logs.push(`[${new Date().toLocaleTimeString()}] Retry #${job.attempts} failed: target webhook URL missing.`);
       } else {
         try {
-          const resp = await fetch(job.targetWebhookUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'X-Idempotency-Key': job.idempotencyKey },
-            body: JSON.stringify({ jobId: job.id, retryAttempt: job.attempts }),
-          });
+          const resp = await safeOutboundFetch(
+            job.targetWebhookUrl,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Idempotency-Key': job.idempotencyKey },
+              body: JSON.stringify({ jobId: job.id, retryAttempt: job.attempts }),
+            },
+            { timeoutMs: 12000, maxRedirects: 2 }
+          );
           job.responseCode = resp.status;
           job.status = resp.ok ? 'succeeded' : 'failed';
           job.logs.push(`[${new Date().toLocaleTimeString()}] Retry #${job.attempts} -> HTTP ${resp.status}`);
@@ -2854,7 +3551,26 @@ async function startServer() {
       const { state } = await readReqWorkspace(req);
       const idx = state.publishingDrafts.findIndex((p) => p.id === req.params.id);
       if (idx === -1) return res.status(404).json({ error: 'Publishing draft not found.' });
-      state.publishingDrafts[idx] = { ...state.publishingDrafts[idx], ...req.body };
+      const cur = state.publishingDrafts[idx];
+      const b = (req.body || {}) as Record<string, any>;
+      state.publishingDrafts[idx] = {
+        ...cur,
+        platform:
+          ['YouTube', 'Instagram Reels', 'TikTok', 'Facebook Reels'].includes(b.platform) ? b.platform : cur.platform,
+        caption: typeof b.caption === 'string' ? b.caption.slice(0, 2200) : cur.caption,
+        hashtags: Array.isArray(b.hashtags)
+          ? b.hashtags.map((h: unknown) => String(h || '').trim()).filter(Boolean).slice(0, 30)
+          : cur.hashtags,
+        scheduledFor: typeof b.scheduledFor === 'string' ? b.scheduledFor.slice(0, 40) : cur.scheduledFor,
+        approvalStatus:
+          ['awaiting_approval', 'approved', 'rejected'].includes(b.approvalStatus)
+            ? b.approvalStatus
+            : cur.approvalStatus,
+        publishStatus:
+          ['draft', 'scheduled', 'dispatched', 'published', 'failed'].includes(b.publishStatus)
+            ? b.publishStatus
+            : cur.publishStatus,
+      };
       res.json(await writeReqWorkspace(req, state));
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -2899,10 +3615,13 @@ async function startServer() {
       if (chosenConnector.id === 'instagram_direct') {
         const igUserId = (chosenConnector.accountId || '').trim();
         const token = (chosenConnector.apiToken || '').trim();
-        if (!igUserId || !token) {
+        if (!igUserId || !token || !META_ID_REGEX.test(igUserId)) {
           return res.status(400).json({
-            error: 'Instagram Business Account ID and Meta Access Token are required in Publishing or Integrations.',
+            error: 'Valid Instagram Business Account ID and Meta Access Token are required in Publishing or Integrations.',
           });
+        }
+        if (chosenConnector.publicMediaBaseUrl) {
+          await validateSafeOutboundUrl(chosenConnector.publicMediaBaseUrl, { skipDnsCheck: true });
         }
         const mediaBase = (chosenConnector.publicMediaBaseUrl || reqOrigin).replace(/\/+$/, '');
         const publicVideoUrl = `${mediaBase}${draft.videoUrl}`;
@@ -2914,17 +3633,20 @@ async function startServer() {
         }
 
         const createUrl = `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`;
-        const createResp = await fetch(createUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            media_type: 'REELS',
-            video_url: publicVideoUrl,
-            caption: captionFull,
-            access_token: token,
-          }),
-          signal: AbortSignal.timeout(15000),
-        });
+        const createResp = await safeOutboundFetch(
+          createUrl,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              media_type: 'REELS',
+              video_url: publicVideoUrl,
+              caption: captionFull,
+              access_token: token,
+            }),
+          },
+          { requireHttps: true, timeoutMs: 15000, maxRedirects: 1 }
+        );
         const createData: any = await createResp.json().catch(() => ({}));
         if (!createResp.ok || !createData?.id) {
           draft.publishStatus = 'failed';
@@ -2933,15 +3655,18 @@ async function startServer() {
           // Allow brief processing delay then publish container
           await new Promise((r) => setTimeout(r, 1500));
           const pubUrl = `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media_publish`;
-          const pubResp = await fetch(pubUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              creation_id: createData.id,
-              access_token: token,
-            }),
-            signal: AbortSignal.timeout(15000),
-          });
+          const pubResp = await safeOutboundFetch(
+            pubUrl,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                creation_id: createData.id,
+                access_token: token,
+              }),
+            },
+            { requireHttps: true, timeoutMs: 15000, maxRedirects: 1 }
+          );
           const pubData: any = await pubResp.json().catch(() => ({}));
           if (pubResp.ok && pubData?.id) {
             draft.publishStatus = 'published';
@@ -2957,25 +3682,31 @@ async function startServer() {
       } else if (chosenConnector.id === 'facebook_direct') {
         const pageId = (chosenConnector.accountId || '').trim();
         const token = (chosenConnector.apiToken || '').trim();
-        if (!pageId || !token) {
+        if (!pageId || !token || !META_ID_REGEX.test(pageId)) {
           return res.status(400).json({
-            error: 'Facebook Page ID and Page Access Token are required in Publishing or Integrations.',
+            error: 'Valid Facebook Page ID and Page Access Token are required in Publishing or Integrations.',
           });
+        }
+        if (chosenConnector.publicMediaBaseUrl) {
+          await validateSafeOutboundUrl(chosenConnector.publicMediaBaseUrl, { skipDnsCheck: true });
         }
         const mediaBase = (chosenConnector.publicMediaBaseUrl || reqOrigin).replace(/\/+$/, '');
         const publicVideoUrl = `${mediaBase}${draft.videoUrl}`;
         const fbUrl = `https://graph.facebook.com/v21.0/${encodeURIComponent(pageId)}/videos`;
-        const fbResp = await fetch(fbUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            file_url: publicVideoUrl,
-            title: draft.videoTitle,
-            description: captionFull,
-            access_token: token,
-          }),
-          signal: AbortSignal.timeout(15000),
-        });
+        const fbResp = await safeOutboundFetch(
+          fbUrl,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              file_url: publicVideoUrl,
+              title: draft.videoTitle,
+              description: captionFull,
+              access_token: token,
+            }),
+          },
+          { requireHttps: true, timeoutMs: 15000, maxRedirects: 1 }
+        );
         const fbData: any = await fbResp.json().catch(() => ({}));
         if (fbResp.ok && fbData?.id) {
           draft.publishStatus = 'published';
@@ -2995,6 +3726,9 @@ async function startServer() {
           return res.json(await writeReqWorkspace(req, state));
         }
 
+        if (chosenConnector.publicMediaBaseUrl) {
+          await validateSafeOutboundUrl(chosenConnector.publicMediaBaseUrl, { skipDnsCheck: true });
+        }
         const mediaBase = (chosenConnector.publicMediaBaseUrl || reqOrigin).replace(/\/+$/, '');
         const vars = {
           id: draft.id,
@@ -3014,12 +3748,15 @@ async function startServer() {
               ? renderHttpNodePayload(chosenConnector.payloadTemplateJson, vars)
               : JSON.stringify({ ...draft, publicVideoUrl: vars.videoUrl });
 
-        const resp = await fetch(url, {
-          method,
-          headers,
-          body: bodyStr,
-          signal: AbortSignal.timeout(12000),
-        });
+        const resp = await safeOutboundFetch(
+          url,
+          {
+            method,
+            headers,
+            body: bodyStr,
+          },
+          { timeoutMs: 12000, maxRedirects: 2 }
+        );
         const respPreview = (await resp.text().catch(() => '')).slice(0, 180);
 
         if (resp.ok) {
@@ -3062,6 +3799,595 @@ async function startServer() {
       res.json(await writeReqWorkspace(req, state));
     } catch (err: any) {
       res.status(500).json({ error: err.message });
+    }
+  });
+
+  // YouTube Official OAuth Connection, Verification, Disconnect & QC-Gated Resumable Publishing
+  app.get('/api/integrations/youtube/status', async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const quota = normalizeYouTubeQuota(state);
+      const sanitized = sanitizeWorkspaceForClient(state);
+      res.json({
+        connections: sanitized.youtubeConnections || [],
+        quota,
+        backendOAuthEnabled: getBackendOAuthConfig().enabled,
+        setupGuide: getYouTubeSetupGuide(),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/integrations/youtube/connect', async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const accessToken = extractGoogleAccessTokenHeader(req);
+      if (!accessToken) {
+        return res.status(401).json({
+          error: 'Google OAuth sign-in is required. Click "Connect YouTube" to authorize your channel.',
+        });
+      }
+
+      const quotaCheck = ensureYouTubeQuotaAvailable(state, YOUTUBE_COST_CHANNELS_LIST);
+      if (!quotaCheck.ok) {
+        return res.status(429).json({ error: quotaCheck.error });
+      }
+
+      const channel = await verifyYouTubeChannelFromAccessToken(accessToken);
+      const quota = recordYouTubeQuotaUsage(state, YOUTUBE_COST_CHANNELS_LIST);
+
+      const requestedScopes = Array.isArray(req.body?.scopes)
+        ? req.body.scopes.map((s: unknown) => String(s || '').trim()).filter(Boolean)
+        : [YOUTUBE_SCOPE_READONLY];
+      const normalizedScopes = Array.from(new Set([YOUTUBE_SCOPE_READONLY, ...requestedScopes]));
+      const uploadScopeGranted = normalizedScopes.includes(YOUTUBE_SCOPE_UPLOAD);
+      const googleEmail =
+        typeof req.body?.googleAccountEmail === 'string'
+          ? req.body.googleAccountEmail.trim().slice(0, 160)
+          : undefined;
+
+      const list = state.youtubeConnections || [];
+      const existingIdx = list.findIndex((c) => c.channelId === channel.channelId);
+      const now = new Date().toISOString();
+      const summary: YouTubeConnectionSummary = {
+        id: existingIdx >= 0 ? list[existingIdx].id : `ytc_${crypto.randomUUID().slice(0, 8)}`,
+        channelId: channel.channelId,
+        channelTitle: channel.channelTitle,
+        channelHandle: channel.channelHandle,
+        thumbnailUrl: channel.thumbnailUrl,
+        googleAccountEmail: googleEmail || (existingIdx >= 0 ? list[existingIdx].googleAccountEmail : undefined),
+        authMode: existingIdx >= 0 && list[existingIdx].authMode === 'backend_oauth' ? 'backend_oauth' : 'hybrid_popup',
+        status: 'connected',
+        scopes: normalizedScopes,
+        uploadScopeGranted: uploadScopeGranted || (existingIdx >= 0 ? list[existingIdx].uploadScopeGranted : false),
+        lastCheckedAt: now,
+        connectedAt: existingIdx >= 0 ? list[existingIdx].connectedAt : now,
+        encryptedRefreshToken: existingIdx >= 0 ? list[existingIdx].encryptedRefreshToken : undefined,
+      };
+
+      if (existingIdx >= 0) {
+        list[existingIdx] = summary;
+      } else {
+        list.unshift(summary);
+      }
+      state.youtubeConnections = list;
+
+      appendAuditLog(state, {
+        actor: state.twin.personality.creatorName || 'Creator',
+        category: 'publishing',
+        action: 'YouTube Channel Connected',
+        detail: `${summary.channelTitle} (${summary.channelId}) · Scopes: ${
+          summary.uploadScopeGranted ? 'Read + Upload' : 'Read-Only'
+        }`,
+      });
+
+      const saved = await writeReqWorkspace(req, state);
+      const cleanConn = (saved.youtubeConnections || []).find((c) => c.channelId === channel.channelId);
+      res.json({ connection: cleanConn, quota, workspace: saved });
+    } catch (err: any) {
+      const statusCode = err instanceof YouTubeApiError ? err.statusCode : 500;
+      res.status(statusCode).json({ error: err.message || 'Failed to connect YouTube channel.' });
+    }
+  });
+
+  app.post('/api/integrations/youtube/check/:connectionId', async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const conn = (state.youtubeConnections || []).find(
+        (c) => c.id === req.params.connectionId || c.channelId === req.params.connectionId
+      );
+      if (!conn) return res.status(404).json({ error: 'YouTube connection not found.' });
+
+      const quotaCheck = ensureYouTubeQuotaAvailable(state, YOUTUBE_COST_CHANNELS_LIST);
+      if (!quotaCheck.ok) {
+        return res.status(429).json({ error: quotaCheck.error });
+      }
+
+      const accessToken = await resolveYouTubeAccessToken(req, conn);
+      if (!accessToken) {
+        conn.status = 'expired';
+        conn.lastCheckedAt = new Date().toISOString();
+        const saved = await writeReqWorkspace(req, state);
+        return res.status(401).json({
+          ok: false,
+          error: 'Google sign-in session expired in browser memory. Click Connect YouTube to refresh permissions.',
+          connection: (saved.youtubeConnections || []).find((c) => c.id === conn.id),
+          workspace: saved,
+        });
+      }
+
+      try {
+        const channel = await verifyYouTubeChannelFromAccessToken(accessToken);
+        const quota = recordYouTubeQuotaUsage(state, YOUTUBE_COST_CHANNELS_LIST);
+        conn.channelTitle = channel.channelTitle;
+        conn.channelHandle = channel.channelHandle;
+        conn.thumbnailUrl = channel.thumbnailUrl;
+        conn.status = 'connected';
+        conn.lastCheckedAt = new Date().toISOString();
+        const saved = await writeReqWorkspace(req, state);
+        return res.json({
+          ok: true,
+          message: `Verified active connection to ${channel.channelTitle} (${channel.channelId}).`,
+          connection: (saved.youtubeConnections || []).find((c) => c.id === conn.id),
+          quota,
+          workspace: saved,
+        });
+      } catch (ytErr: any) {
+        conn.status = ytErr?.code === 'PERMISSION_REVOKED' ? 'revoked' : 'expired';
+        conn.lastCheckedAt = new Date().toISOString();
+        const saved = await writeReqWorkspace(req, state);
+        return res.status(ytErr?.statusCode || 401).json({
+          ok: false,
+          error: ytErr?.message || 'YouTube connection check failed.',
+          connection: (saved.youtubeConnections || []).find((c) => c.id === conn.id),
+          workspace: saved,
+        });
+      }
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/integrations/youtube/disconnect/:connectionId', async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const list = state.youtubeConnections || [];
+      const target = list.find(
+        (c) => c.id === req.params.connectionId || c.channelId === req.params.connectionId
+      );
+      if (!target) return res.status(404).json({ error: 'YouTube connection not found.' });
+
+      if (target.encryptedRefreshToken) {
+        const rawRefresh = await decryptSecretSafe(target.encryptedRefreshToken);
+        await revokeGoogleOAuthTokenBestEffort(rawRefresh);
+        target.encryptedRefreshToken = undefined;
+      }
+      const headerTok = extractGoogleAccessTokenHeader(req);
+      if (headerTok) {
+        await revokeGoogleOAuthTokenBestEffort(headerTok);
+      }
+
+      state.youtubeConnections = list.filter((c) => c.id !== target.id);
+      appendAuditLog(state, {
+        actor: state.twin.personality.creatorName || 'Creator',
+        category: 'publishing',
+        action: 'YouTube Channel Disconnected',
+        detail: `Disconnected & revoked tokens for ${target.channelTitle} (${target.channelId})`,
+      });
+
+      const saved = await writeReqWorkspace(req, state);
+      res.json({ ok: true, quota: normalizeYouTubeQuota(saved), workspace: saved });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/integrations/youtube/oauth/start', async (req, res) => {
+    const cfg = getBackendOAuthConfig();
+    if (!cfg.enabled) {
+      return res.status(400).json({
+        error: 'Fixed-domain backend OAuth env vars are not set. Hybrid Google popup auth is active.',
+      });
+    }
+    const mode = resolveMode(req);
+    const sessionId = resolveSessionId(req) || 'default';
+    const wantUpload = req.query.upload === '1';
+    const scopes = wantUpload ? `${YOUTUBE_SCOPE_READONLY} ${YOUTUBE_SCOPE_UPLOAD}` : YOUTUBE_SCOPE_READONLY;
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const payload = Buffer.from(JSON.stringify({ nonce, mode, sessionId })).toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', process.env.WEBHOOK_SECRET?.trim() || RUNTIME_WEBHOOK_FALLBACK_KEY)
+      .update(payload)
+      .digest('base64url');
+    const stateParam = `${payload}.${sig}`;
+
+    res.cookie(YT_OAUTH_STATE_COOKIE, nonce, {
+      httpOnly: true,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: 10 * 60 * 1000,
+    });
+
+    const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+    authUrl.searchParams.set('client_id', cfg.clientId);
+    authUrl.searchParams.set('redirect_uri', cfg.redirectUri);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('access_type', 'offline');
+    authUrl.searchParams.set('prompt', 'consent select_account');
+    authUrl.searchParams.set('include_granted_scopes', 'true');
+    authUrl.searchParams.set('scope', scopes);
+    authUrl.searchParams.set('state', stateParam);
+    res.redirect(authUrl.toString());
+  });
+
+  app.get('/api/integrations/youtube/oauth/callback', async (req, res) => {
+    try {
+      const rawState = String(req.query.state || '');
+      const code = String(req.query.code || '');
+      const [payload, sig] = rawState.split('.');
+      const expectedSig = crypto
+        .createHmac('sha256', process.env.WEBHOOK_SECRET?.trim() || RUNTIME_WEBHOOK_FALLBACK_KEY)
+        .update(payload || '')
+        .digest('base64url');
+      if (!payload || !sig || sig !== expectedSig) {
+        return res.status(403).send('Invalid OAuth state signature.');
+      }
+      const parsedState = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+      const cookieNonce = String((req.cookies as Record<string, string> | undefined)?.[YT_OAUTH_STATE_COOKIE] || '');
+      if (!cookieNonce || cookieNonce !== parsedState.nonce) {
+        return res.status(403).send('OAuth browser state mismatch.');
+      }
+      res.clearCookie(YT_OAUTH_STATE_COOKIE, { path: '/' });
+      if (!code) {
+        return res.status(400).send('Authorization was cancelled or missing code.');
+      }
+
+      const tokens = await exchangeBackendOAuthCode(code);
+      const channel = await verifyYouTubeChannelFromAccessToken(tokens.accessToken);
+      const { ownerKey, state } = await readReqWorkspace(req);
+      const list = state.youtubeConnections || [];
+      const existingIdx = list.findIndex((c) => c.channelId === channel.channelId);
+      const encryptedRefreshToken = await encryptYouTubeRefreshToken(tokens.refreshToken);
+      const now = new Date().toISOString();
+      const summary: YouTubeConnectionSummary = {
+        id: existingIdx >= 0 ? list[existingIdx].id : `ytc_${crypto.randomUUID().slice(0, 8)}`,
+        channelId: channel.channelId,
+        channelTitle: channel.channelTitle,
+        channelHandle: channel.channelHandle,
+        thumbnailUrl: channel.thumbnailUrl,
+        authMode: 'backend_oauth',
+        status: 'connected',
+        scopes: tokens.scopes,
+        uploadScopeGranted: tokens.scopes.includes(YOUTUBE_SCOPE_UPLOAD),
+        lastCheckedAt: now,
+        connectedAt: existingIdx >= 0 ? list[existingIdx].connectedAt : now,
+        encryptedRefreshToken:
+          encryptedRefreshToken || (existingIdx >= 0 ? list[existingIdx].encryptedRefreshToken : undefined),
+      };
+      if (existingIdx >= 0) list[existingIdx] = summary;
+      else list.unshift(summary);
+      state.youtubeConnections = list;
+      recordYouTubeQuotaUsage(state, YOUTUBE_COST_CHANNELS_LIST);
+      await writeWorkspace(resolveMode(req), state, ownerKey);
+
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(
+        '<!doctype html><html><body><script>if(window.opener){window.opener.postMessage({type:"realm:youtube-oauth-done",ok:true},"*");}window.close();</script><p>YouTube connected. You can close this window.</p></body></html>'
+      );
+    } catch (err: any) {
+      res.status(400).send(String(err?.message || 'OAuth callback error').replace(/[<>&]/g, ''));
+    }
+  });
+
+  app.get('/api/publishing/youtube/sessions', async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const quota = normalizeYouTubeQuota(state);
+      const sanitized = sanitizeWorkspaceForClient(state);
+      const sessions = (sanitized.youtubePublishSessions || []).map((s) => {
+        const live = activeYouTubeUploads.get(s.id);
+        return live ? { ...s, ...live } : s;
+      });
+      res.json({
+        sessions,
+        quota,
+        connections: sanitized.youtubeConnections || [],
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/publishing/youtube/sessions/:sessionId', async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const quota = normalizeYouTubeQuota(state);
+      const live = activeYouTubeUploads.get(req.params.sessionId);
+      const stored = (state.youtubePublishSessions || []).find((s) => s.id === req.params.sessionId);
+      const session = live || stored;
+      if (!session) return res.status(404).json({ error: 'YouTube publish session not found.' });
+      res.json({ session, quota });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  const launchYouTubeUploadBackground = (params: {
+    mode: WorkspaceMode;
+    ownerKey: string | null;
+    session: YouTubePublishSession;
+    videoDiskPath: string;
+    thumbnailDiskPath?: string;
+    accessToken: string;
+    connectionId: string;
+  }) => {
+    const { mode, ownerKey, session, videoDiskPath, thumbnailDiskPath, accessToken, connectionId } = params;
+    activeYouTubeUploads.set(session.id, { ...session });
+
+    void (async () => {
+      try {
+        const result = await executeYouTubeResumableUpload({
+          session,
+          videoDiskPath,
+          thumbnailDiskPath,
+          accessToken,
+          onProgress: (snap) => {
+            activeYouTubeUploads.set(session.id, { ...snap });
+          },
+          onQuotaUnits: async (units) => {
+            const latestState = await readWorkspace(mode, ownerKey);
+            recordYouTubeQuotaUsage(latestState, units);
+            await writeWorkspace(mode, latestState, ownerKey);
+          },
+        });
+
+        const latestState = await readWorkspace(mode, ownerKey);
+        const list = latestState.youtubePublishSessions || [];
+        const idx = list.findIndex((s) => s.id === session.id);
+        if (idx >= 0) list[idx] = { ...result.session };
+        else list.unshift({ ...result.session });
+        latestState.youtubePublishSessions = list;
+
+        const conn = (latestState.youtubeConnections || []).find((c) => c.id === connectionId);
+        if (conn) {
+          conn.uploadScopeGranted = true;
+          if (!conn.scopes.includes(YOUTUBE_SCOPE_UPLOAD)) {
+            conn.scopes.push(YOUTUBE_SCOPE_UPLOAD);
+          }
+          conn.status = 'connected';
+          conn.lastCheckedAt = new Date().toISOString();
+        }
+
+        if (result.session.status === 'published' && result.session.youtubeVideoId) {
+          const matchedVid = latestState.videos.find((v) => v.id === result.session.videoId);
+          latestState.publishingDrafts.unshift({
+            id: `pub_${crypto.randomUUID().slice(0, 8)}`,
+            videoId: result.session.videoId,
+            videoTitle: result.session.title,
+            thumbnailUrl: result.session.thumbnailUrl || matchedVid?.thumbnailUrl || '',
+            videoUrl: matchedVid?.videoUrl || '',
+            aspectRatio: matchedVid?.aspectRatio || '16:9',
+            platform: 'YouTube',
+            caption: result.session.description || result.session.title,
+            hashtags: result.session.tags.map((t) => `#${t.replace(/^#/, '')}`),
+            scheduledFor: result.session.publishAt || result.session.publishedAt || new Date().toISOString(),
+            approvalStatus: 'approved',
+            publishStatus: 'published',
+            receiptId: result.session.youtubeVideoId,
+            receiptConfirmedAt: result.session.publishedAt,
+            statusNote:
+              result.thumbnailWarning ||
+              `Uploaded to YouTube (${result.session.visibility}) · ${result.session.youtubeWatchUrl}`,
+          });
+          appendAuditLog(latestState, {
+            actor: latestState.twin.personality.creatorName || 'Creator',
+            category: 'publishing',
+            action: 'Published Video to YouTube',
+            detail: `${result.session.title} -> ${result.session.youtubeWatchUrl} (${result.session.visibility})`,
+          });
+        }
+
+        await writeWorkspace(mode, latestState, ownerKey);
+        activeYouTubeUploads.set(session.id, { ...result.session });
+      } catch (err: any) {
+        session.status = 'failed';
+        session.error = err?.message || 'YouTube upload failed.';
+        session.updatedAt = new Date().toISOString();
+        activeYouTubeUploads.set(session.id, { ...session });
+
+        const latestState = await readWorkspace(mode, ownerKey).catch(() => null);
+        if (latestState) {
+          const list = latestState.youtubePublishSessions || [];
+          const idx = list.findIndex((s) => s.id === session.id);
+          if (idx >= 0) list[idx] = { ...session };
+          else list.unshift({ ...session });
+          latestState.youtubePublishSessions = list;
+
+          const conn = (latestState.youtubeConnections || []).find((c) => c.id === connectionId);
+          if (conn && err instanceof YouTubeApiError) {
+            if (err.code === 'TOKEN_EXPIRED') conn.status = 'expired';
+            if (err.code === 'PERMISSION_REVOKED') conn.status = 'revoked';
+          }
+
+          appendAuditLog(latestState, {
+            actor: latestState.twin.personality.creatorName || 'Creator',
+            category: 'publishing',
+            action: 'YouTube Upload Failed',
+            detail: `${session.title}: ${session.error}`,
+          });
+          await writeWorkspace(mode, latestState, ownerKey);
+        }
+      }
+    })();
+  };
+
+  app.post('/api/publishing/youtube/upload', async (req, res) => {
+    try {
+      const { mode, ownerKey, state } = await readReqWorkspace(req);
+      const validated = await validateYouTubePublishInput({
+        state,
+        body: (req.body || {}) as Record<string, any>,
+        resolveVideoDiskPath: resolveLocalAssetPath,
+        resolveCoverDiskPath: resolveLocalAssetPath,
+      });
+
+      const existing = (state.youtubePublishSessions || []).find(
+        (s) => s.idempotencyKey === validated.idempotencyKey
+      );
+      if (existing) {
+        const liveExisting = activeYouTubeUploads.get(existing.id) || existing;
+        if (
+          liveExisting.status === 'published' ||
+          liveExisting.status === 'uploading' ||
+          liveExisting.status === 'reconciling'
+        ) {
+          return res.json({
+            duplicatePrevented: true,
+            session: liveExisting,
+            quota: normalizeYouTubeQuota(state),
+            workspace: sanitizeWorkspaceForClient(state),
+          });
+        }
+      }
+
+      const accessToken = await resolveYouTubeAccessToken(req, validated.connection);
+      if (!accessToken) {
+        return res.status(401).json({
+          code: 'UPLOAD_AUTH_REQUIRED',
+          error: 'YouTube upload permission is required. Approve upload access in the Google popup.',
+        });
+      }
+
+      const quotaCheck = ensureYouTubeQuotaAvailable(state, YOUTUBE_COST_VIDEOS_INSERT);
+      if (!quotaCheck.ok) {
+        return res.status(429).json({ error: quotaCheck.error });
+      }
+
+      const now = new Date().toISOString();
+      const session: YouTubePublishSession = {
+        id: `ytp_${crypto.randomUUID().slice(0, 10)}`,
+        idempotencyKey: validated.idempotencyKey,
+        videoId: validated.video.id,
+        channelId: validated.connection.channelId,
+        channelTitle: validated.connection.channelTitle,
+        title: validated.title,
+        description: validated.description,
+        tags: validated.tags,
+        categoryId: validated.categoryId,
+        visibility: validated.visibility,
+        madeForKids: validated.madeForKids,
+        publishAt: validated.publishAt,
+        thumbnailUrl: validated.thumbnailUrl,
+        qcPassedAtCreation: true,
+        status: 'pending',
+        progressPct: 0,
+        bytesUploaded: 0,
+        totalBytes: validated.totalBytes,
+        quotaUnitsEstimated: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      state.youtubePublishSessions = [session, ...(state.youtubePublishSessions || [])].slice(0, 60);
+      const saved = await writeReqWorkspace(req, state);
+
+      launchYouTubeUploadBackground({
+        mode,
+        ownerKey,
+        session,
+        videoDiskPath: validated.videoDiskPath,
+        thumbnailDiskPath: validated.thumbnailDiskPath,
+        accessToken,
+        connectionId: validated.connection.id,
+      });
+
+      res.status(202).json({
+        session,
+        quota: normalizeYouTubeQuota(saved),
+        workspace: saved,
+      });
+    } catch (err: any) {
+      const statusCode = err instanceof YouTubeApiError ? err.statusCode : 500;
+      res.status(statusCode).json({ error: err.message || 'Failed to start YouTube upload.' });
+    }
+  });
+
+  app.post('/api/publishing/youtube/retry/:sessionId', async (req, res) => {
+    try {
+      const { mode, ownerKey, state } = await readReqWorkspace(req);
+      const session = (state.youtubePublishSessions || []).find((s) => s.id === req.params.sessionId);
+      if (!session) {
+        return res.status(404).json({ error: 'YouTube publish session not found.' });
+      }
+      const liveSession = activeYouTubeUploads.get(session.id) || session;
+      if (liveSession.status === 'published' && liveSession.youtubeVideoId) {
+        return res.json({
+          duplicatePrevented: true,
+          session: liveSession,
+          quota: normalizeYouTubeQuota(state),
+          workspace: sanitizeWorkspaceForClient(state),
+        });
+      }
+      if (liveSession.status === 'uploading' || liveSession.status === 'reconciling') {
+        return res.json({
+          duplicatePrevented: true,
+          session: liveSession,
+          quota: normalizeYouTubeQuota(state),
+          workspace: sanitizeWorkspaceForClient(state),
+        });
+      }
+
+      const video = state.videos.find((v) => v.id === session.videoId);
+      if (!video || !video.qualityValidation?.passed) {
+        return res.status(400).json({
+          error: 'Target video must exist and hold a verified QC PASS status before retrying YouTube upload.',
+        });
+      }
+      const videoDiskPath = resolveLocalAssetPath(video.videoUrl);
+      if (!videoDiskPath) {
+        return res.status(404).json({ error: 'Video MP4 file missing on disk.' });
+      }
+      const connection = (state.youtubeConnections || []).find((c) => c.channelId === session.channelId);
+      if (!connection) {
+        return res.status(400).json({ error: 'Connected YouTube channel was removed. Connect the channel again.' });
+      }
+      const accessToken = await resolveYouTubeAccessToken(req, connection);
+      if (!accessToken) {
+        return res.status(401).json({
+          code: 'UPLOAD_AUTH_REQUIRED',
+          error: 'Google upload permission session expired. Re-authorize in the popup to retry safely.',
+        });
+      }
+
+      if (!session.resumableUploadUri) {
+        const quotaCheck = ensureYouTubeQuotaAvailable(state, YOUTUBE_COST_VIDEOS_INSERT);
+        if (!quotaCheck.ok) return res.status(429).json({ error: quotaCheck.error });
+      }
+
+      session.status = 'reconciling';
+      session.error = undefined;
+      session.updatedAt = new Date().toISOString();
+      const saved = await writeReqWorkspace(req, state);
+
+      launchYouTubeUploadBackground({
+        mode,
+        ownerKey,
+        session: structuredClone(session),
+        videoDiskPath,
+        thumbnailDiskPath: resolveLocalAssetPath(session.thumbnailUrl || video.thumbnailUrl) || undefined,
+        accessToken,
+        connectionId: connection.id,
+      });
+
+      res.status(202).json({
+        session,
+        quota: normalizeYouTubeQuota(saved),
+        workspace: saved,
+      });
+    } catch (err: any) {
+      const statusCode = err instanceof YouTubeApiError ? err.statusCode : 500;
+      res.status(statusCode).json({ error: err.message || 'Failed to retry YouTube upload.' });
     }
   });
 
@@ -3162,37 +4488,71 @@ async function startServer() {
       const item = state.integrations.find((i) => i.id === req.params.id);
       if (!item) return res.status(404).json({ error: 'Integration not found.' });
 
-      if (typeof req.body.endpointUrl === 'string') {
-        item.endpointUrl = req.body.endpointUrl.trim();
+      if (typeof req.body.endpointUrl === 'string' && !INTERNAL_CONNECTOR_IDS.has(item.id)) {
+        const cleanEndpoint = req.body.endpointUrl.trim();
+        if (cleanEndpoint) {
+          try {
+            await validateSafeOutboundUrl(cleanEndpoint, { skipDnsCheck: true });
+          } catch (urlErr: any) {
+            return res.status(400).json({ error: urlErr.message || 'Invalid external endpoint URL.' });
+          }
+        }
+        item.endpointUrl = cleanEndpoint;
       }
-      if (typeof req.body.httpMethod === 'string') {
+      if (
+        typeof req.body.httpMethod === 'string' &&
+        ['POST', 'PUT', 'PATCH', 'GET'].includes(req.body.httpMethod)
+      ) {
         item.httpMethod = req.body.httpMethod as ConnectorHttpMethod;
       }
-      if (typeof req.body.authType === 'string') {
+      if (
+        typeof req.body.authType === 'string' &&
+        ['none', 'bearer', 'header_key', 'query_token', 'basic'].includes(req.body.authType)
+      ) {
         item.authType = req.body.authType as ConnectorAuthType;
       }
       if (typeof req.body.authHeaderName === 'string') {
-        item.authHeaderName = req.body.authHeaderName.trim();
+        item.authHeaderName = req.body.authHeaderName.trim().slice(0, 80);
       }
-      if (typeof req.body.apiToken === 'string') {
-        item.apiToken = req.body.apiToken.trim();
+      if (req.body.clearApiToken === true) {
+        item.apiToken = '';
+      } else if (typeof req.body.apiToken === 'string') {
+        const trimmedTok = req.body.apiToken.trim();
+        if (trimmedTok && !trimmedTok.startsWith('••••')) {
+          if (trimmedTok.length > 1024) {
+            return res.status(400).json({ error: 'API token exceeds maximum allowed length.' });
+          }
+          item.apiToken = trimmedTok;
+        }
       }
       if (typeof req.body.accountId === 'string') {
-        item.accountId = req.body.accountId.trim();
+        const cleanAcc = req.body.accountId.trim();
+        if (cleanAcc && !META_ID_REGEX.test(cleanAcc)) {
+          return res.status(400).json({ error: 'Account ID contains invalid characters.' });
+        }
+        item.accountId = cleanAcc;
       }
       if (typeof req.body.publicMediaBaseUrl === 'string') {
-        item.publicMediaBaseUrl = req.body.publicMediaBaseUrl.trim();
+        const cleanBase = req.body.publicMediaBaseUrl.trim();
+        if (cleanBase) {
+          try {
+            await validateSafeOutboundUrl(cleanBase, { skipDnsCheck: true });
+          } catch (baseErr: any) {
+            return res.status(400).json({ error: baseErr.message || 'Invalid Public Media Base URL.' });
+          }
+        }
+        item.publicMediaBaseUrl = cleanBase;
       }
       if (typeof req.body.customHeadersJson === 'string') {
-        item.customHeadersJson = req.body.customHeadersJson;
+        item.customHeadersJson = req.body.customHeadersJson.slice(0, 4000);
       }
       if (typeof req.body.payloadTemplateJson === 'string') {
-        item.payloadTemplateJson = req.body.payloadTemplateJson;
+        item.payloadTemplateJson = req.body.payloadTemplateJson.slice(0, 8000);
       }
 
       if (item.nodeKind === 'instagram_graph' || item.nodeKind === 'facebook_graph') {
         item.configured = Boolean(item.accountId && item.apiToken);
-      } else {
+      } else if (!INTERNAL_CONNECTOR_IDS.has(item.id)) {
         item.configured = Boolean(item.endpointUrl);
       }
       item.status = item.configured ? 'connected' : 'unconfigured';
@@ -3253,17 +4613,17 @@ async function startServer() {
           testedAt: now,
         };
       } else if (item.id === 'instagram_direct') {
-        if (!item.accountId || !item.apiToken) {
+        if (!item.accountId || !item.apiToken || !META_ID_REGEX.test(item.accountId)) {
           item.status = 'unconfigured';
           item.lastTestResult = {
             ok: false,
-            message: 'Enter both IG Business Account ID and Meta Graph Access Token first.',
+            message: 'Enter a valid IG Business Account ID and Meta Graph Access Token first.',
             testedAt: now,
           };
         } else {
           try {
             const url = `https://graph.facebook.com/v21.0/${encodeURIComponent(item.accountId)}?fields=id,username,name&access_token=${encodeURIComponent(item.apiToken)}`;
-            const resp = await fetch(url, { signal: AbortSignal.timeout(8000) });
+            const resp = await safeOutboundFetch(url, {}, { requireHttps: true, timeoutMs: 8000, maxRedirects: 1 });
             const bodyText = await resp.text();
             item.status = resp.ok ? 'connected' : 'unreachable';
             item.lastTestResult = {
@@ -3285,17 +4645,17 @@ async function startServer() {
           }
         }
       } else if (item.id === 'facebook_direct') {
-        if (!item.accountId || !item.apiToken) {
+        if (!item.accountId || !item.apiToken || !META_ID_REGEX.test(item.accountId)) {
           item.status = 'unconfigured';
           item.lastTestResult = {
             ok: false,
-            message: 'Enter both Facebook Page ID and Page Access Token first.',
+            message: 'Enter a valid Facebook Page ID and Page Access Token first.',
             testedAt: now,
           };
         } else {
           try {
             const url = `https://graph.facebook.com/v21.0/${encodeURIComponent(item.accountId)}?fields=id,name&access_token=${encodeURIComponent(item.apiToken)}`;
-            const resp = await fetch(url, { signal: AbortSignal.timeout(8000) });
+            const resp = await safeOutboundFetch(url, {}, { requireHttps: true, timeoutMs: 8000, maxRedirects: 1 });
             const bodyText = await resp.text();
             item.status = resp.ok ? 'connected' : 'unreachable';
             item.lastTestResult = {
@@ -3341,12 +4701,15 @@ async function startServer() {
             ? undefined
             : renderHttpNodePayload(item.payloadTemplateJson, testVars);
         try {
-          const resp = await fetch(url, {
-            method,
-            headers,
-            body,
-            signal: AbortSignal.timeout(8000),
-          });
+          const resp = await safeOutboundFetch(
+            url,
+            {
+              method,
+              headers,
+              body,
+            },
+            { timeoutMs: 8000, maxRedirects: 2 }
+          );
           const respText = await resp.text().catch(() => '');
           item.status = resp.ok ? 'connected' : resp.status < 500 ? 'reachable' : 'unreachable';
           item.lastTestResult = {
@@ -3382,7 +4745,11 @@ async function startServer() {
           };
         } else {
           try {
-            const resp = await fetch(url, { method: 'HEAD', headers, signal: AbortSignal.timeout(6000) });
+            const resp = await safeOutboundFetch(
+              url,
+              { method: 'HEAD', headers },
+              { timeoutMs: 6000, maxRedirects: 2 }
+            );
             item.status = resp.ok || resp.status < 500 ? 'connected' : 'unreachable';
             item.lastTestResult = {
               ok: resp.ok || resp.status < 500,
@@ -3401,7 +4768,11 @@ async function startServer() {
         }
       } else {
         try {
-          const resp = await fetch(item.endpointUrl, { method: 'HEAD', signal: AbortSignal.timeout(6000) });
+          const resp = await safeOutboundFetch(
+            item.endpointUrl,
+            { method: 'HEAD' },
+            { timeoutMs: 6000, maxRedirects: 2 }
+          );
           item.status = resp.ok || resp.status < 500 ? 'reachable' : 'unreachable';
           item.lastTestResult = {
             ok: resp.ok || resp.status < 500,
@@ -3428,7 +4799,56 @@ async function startServer() {
   app.put('/api/settings', async (req, res) => {
     try {
       const { state } = await readReqWorkspace(req);
-      state.settings = { ...state.settings, ...req.body };
+      const b = (req.body || {}) as Record<string, any>;
+      const cur = state.settings;
+
+      let validatedFeeds = cur.rssFeeds;
+      if (Array.isArray(b.rssFeeds)) {
+        const nextFeeds = [];
+        for (const rawFeed of b.rssFeeds.slice(0, 25)) {
+          if (!rawFeed || typeof rawFeed !== 'object') continue;
+          const url = String(rawFeed.url || '').trim();
+          if (!url) continue;
+          try {
+            await validateSafeOutboundUrl(url, { skipDnsCheck: true });
+          } catch (feedErr: any) {
+            return res.status(400).json({ error: `Invalid RSS feed URL: ${feedErr.message}` });
+          }
+          nextFeeds.push({
+            id: String(rawFeed.id || `rss_${crypto.randomUUID().slice(0, 6)}`).slice(0, 60),
+            name: String(rawFeed.name || 'RSS Feed').slice(0, 120),
+            url,
+            defaultCategory: (rawFeed.defaultCategory || 'Rising') as TrendCategory,
+            enabled: Boolean(rawFeed.enabled),
+          });
+        }
+        validatedFeeds = nextFeeds;
+      }
+
+      state.settings = {
+        ...cur,
+        monthlyBudgetCapUsd:
+          typeof b.monthlyBudgetCapUsd === 'number' && Number.isFinite(b.monthlyBudgetCapUsd)
+            ? Math.max(1, Math.min(10000, b.monthlyBudgetCapUsd))
+            : cur.monthlyBudgetCapUsd,
+        requireExplicitPaidApproval:
+          typeof b.requireExplicitPaidApproval === 'boolean'
+            ? b.requireExplicitPaidApproval
+            : cur.requireExplicitPaidApproval,
+        defaultQualityTier:
+          ['local_free', 'balanced', 'premium'].includes(b.defaultQualityTier)
+            ? b.defaultQualityTier
+            : cur.defaultQualityTier,
+        aiDisclosureDefault:
+          typeof b.aiDisclosureDefault === 'boolean' ? b.aiDisclosureDefault : cur.aiDisclosureDefault,
+        watermarkText:
+          typeof b.watermarkText === 'string' ? b.watermarkText.slice(0, 120) : cur.watermarkText,
+        sessionLockEnabled:
+          typeof b.sessionLockEnabled === 'boolean' ? b.sessionLockEnabled : cur.sessionLockEnabled,
+        creatorEmail:
+          typeof b.creatorEmail === 'string' ? b.creatorEmail.trim().slice(0, 160) : cur.creatorEmail,
+        rssFeeds: validatedFeeds,
+      };
       res.json(await writeReqWorkspace(req, state));
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -3439,7 +4859,7 @@ async function startServer() {
     try {
       const { mode, state } = await readReqWorkspace(req);
       res.setHeader('Content-Disposition', `attachment; filename="twinforge_${mode}_export.json"`);
-      res.json(state);
+      res.json(sanitizeWorkspaceForClient(state));
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -3465,13 +4885,25 @@ async function startServer() {
         personalGeminiMaskedKey: personalGemini.maskedKey,
       });
       applyAccountStateToWorkspace(fresh, personalGemini);
-      res.json(fresh);
+      res.json(sanitizeWorkspaceForClient(fresh));
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
   });
 
   await registerDocumentaryRoutes(app);
+
+  // Ensure Multer / upload / body-parser errors always return clean JSON instead of HTML 500
+  app.use('/api', (err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const code = String(err?.code || '');
+    if (code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({
+        error: 'Uploaded file exceeds the 100 MB limit. Please upload a smaller or compressed file.',
+      });
+    }
+    const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 400;
+    return res.status(status).json({ error: err?.message || 'Upload or API request failed.' });
+  });
 
   // Vite middleware in dev / static dist in production
   let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;

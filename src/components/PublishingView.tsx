@@ -1,18 +1,65 @@
-import React, { useEffect, useState } from 'react';
-import { Calendar, CheckCircle2, Link2, RefreshCw, Send, Share2, Workflow } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Calendar,
+  CheckCircle2,
+  ExternalLink,
+  Link2,
+  RefreshCw,
+  Send,
+  Share2,
+  ShieldCheck,
+  UploadCloud,
+  Workflow,
+  Youtube,
+} from 'lucide-react';
 import type {
   ConnectorAuthType,
   ConnectorHttpMethod,
   WorkspaceMode,
   WorkspaceState,
+  YouTubePublishSession,
+  YouTubeVisibility,
 } from '../types';
-import { apiRequest } from '../lib/api';
+import {
+  apiRequest,
+  formatDateShort,
+  getYouTubeUploadSession,
+  retryYouTubeUpload,
+  runVideoQualityCheck,
+  safeExternalHref,
+  startYouTubeUpload,
+} from '../lib/api';
+import {
+  getCachedYouTubeAccessToken,
+  hasYouTubeUploadScopeInMemory,
+  requestYouTubeUploadPermissionPopup,
+} from '../lib/youtubeAuth';
+import { YouTubeConnectionCard } from './YouTubeConnectionCard';
 
 interface PublishingViewProps {
   workspace: WorkspaceState;
   mode: WorkspaceMode;
   preselectedVideoId?: string;
   onUpdateWorkspace: (w: WorkspaceState) => void;
+}
+
+const YOUTUBE_CATEGORY_OPTIONS: Array<{ id: string; name: string }> = [
+  { id: '22', name: 'People & Blogs' },
+  { id: '28', name: 'Science & Technology' },
+  { id: '27', name: 'Education' },
+  { id: '24', name: 'Entertainment' },
+  { id: '23', name: 'Comedy' },
+  { id: '26', name: 'Howto & Style' },
+  { id: '1', name: 'Film & Animation' },
+  { id: '25', name: 'News & Politics' },
+  { id: '10', name: 'Music' },
+  { id: '20', name: 'Gaming' },
+  { id: '17', name: 'Sports' },
+];
+
+function formatMb(bytes: number): string {
+  return `${(Math.max(0, bytes) / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export const PublishingView: React.FC<PublishingViewProps> = ({
@@ -22,9 +69,11 @@ export const PublishingView: React.FC<PublishingViewProps> = ({
   onUpdateWorkspace,
 }) => {
   const [videoId, setVideoId] = useState(preselectedVideoId || workspace.videos[0]?.id || '');
-  const [platform, setPlatform] = useState<'Instagram Reels' | 'TikTok' | 'Facebook Reels'>('Instagram Reels');
+  const [platform, setPlatform] = useState<'YouTube' | 'Instagram Reels' | 'TikTok' | 'Facebook Reels'>(
+    'YouTube'
+  );
   const [caption, setCaption] = useState('');
-  const [hashtags, setHashtags] = useState('#DigitalTwin, #CreatorStudio, #ContentWorkflow');
+  const [hashtags, setHashtags] = useState('#DigitalTwin, #CreatorStudio, #REALM');
   const [scheduledFor, setScheduledFor] = useState(
     new Date(Date.now() + 86400000).toISOString().slice(0, 16)
   );
@@ -33,46 +82,236 @@ export const PublishingView: React.FC<PublishingViewProps> = ({
   const [channelNotice, setChannelNotice] = useState('');
   const [error, setError] = useState('');
 
-  const igConnector = workspace.integrations.find((i) => i.id === 'instagram_direct');
-  const fbConnector = workspace.integrations.find((i) => i.id === 'facebook_direct');
-  const n8nConnector = workspace.integrations.find((i) => i.id === 'n8n_http_node');
+  // Direct YouTube Publishing State
+  const ytConnections = workspace.youtubeConnections || [];
+  const ytSessions = workspace.youtubePublishSessions || [];
+  const [ytChannelId, setYtChannelId] = useState<string>(ytConnections[0]?.channelId || '');
+  const [ytTitle, setYtTitle] = useState('');
+  const [ytDescription, setYtDescription] = useState('');
+  const [ytTags, setYtTags] = useState('REALM, CreatorStudio, Video');
+  const [ytCategoryId, setYtCategoryId] = useState('22');
+  const [ytVisibility, setYtVisibility] = useState<YouTubeVisibility>('private');
+  const [ytMadeForKids, setYtMadeForKids] = useState(false);
+  const [ytPublishAt, setYtPublishAt] = useState('');
+  const [ytThumbUrl, setYtThumbUrl] = useState('');
+  const [ytReviewOpen, setYtReviewOpen] = useState(false);
+  const [ytUploading, setYtUploading] = useState(false);
+  const [ytRunningQc, setYtRunningQc] = useState(false);
+  const [ytIdempotencyKey, setYtIdempotencyKey] = useState(
+    () => `yt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+  );
+  const [activeSession, setActiveSession] = useState<YouTubePublishSession | null>(null);
 
-  const [igAccountId, setIgAccountId] = useState(igConnector?.accountId || '');
-  const [igToken, setIgToken] = useState(igConnector?.apiToken || '');
-  const [igBaseUrl, setIgBaseUrl] = useState(igConnector?.publicMediaBaseUrl || '');
+  const selectedVideo = useMemo(
+    () => workspace.videos.find((v) => v.id === videoId) || workspace.videos[0] || null,
+    [workspace.videos, videoId]
+  );
 
-  const [fbPageId, setFbPageId] = useState(fbConnector?.accountId || '');
-  const [fbToken, setFbToken] = useState(fbConnector?.apiToken || '');
-  const [fbBaseUrl, setFbBaseUrl] = useState(fbConnector?.publicMediaBaseUrl || '');
-
-  const [n8nUrl, setN8nUrl] = useState(n8nConnector?.endpointUrl || '');
-  const [n8nMethod, setN8nMethod] = useState<ConnectorHttpMethod>(n8nConnector?.httpMethod || 'POST');
-  const [n8nAuthType, setN8nAuthType] = useState<ConnectorAuthType>(n8nConnector?.authType || 'bearer');
-  const [n8nToken, setN8nToken] = useState(n8nConnector?.apiToken || '');
-  const [nodeBusyId, setNodeBusyId] = useState<string | null>(null);
+  const thumbnailAssets = useMemo(
+    () => (workspace.assets || []).filter((a) => a.category === 'thumbnail' && a.url),
+    [workspace.assets]
+  );
 
   useEffect(() => {
     if (preselectedVideoId) setVideoId(preselectedVideoId);
   }, [preselectedVideoId]);
 
   useEffect(() => {
+    if (selectedVideo) {
+      setYtTitle((prev) => (prev ? prev : selectedVideo.title.slice(0, 100)));
+      setYtThumbUrl(selectedVideo.thumbnailUrl || '');
+      if (!ytDescription) {
+        setYtDescription(
+          `${selectedVideo.title}\n\nProduced in REALM Creator Studio (${selectedVideo.aspectRatio}, ${selectedVideo.durationSec}s).`
+        );
+      }
+    }
+  }, [selectedVideo?.id]);
+
+  useEffect(() => {
+    if (!ytChannelId && ytConnections.length > 0) {
+      setYtChannelId(ytConnections[0].channelId);
+    } else if (ytChannelId && !ytConnections.some((c) => c.channelId === ytChannelId)) {
+      setYtChannelId(ytConnections[0]?.channelId || '');
+    }
+  }, [ytConnections, ytChannelId]);
+
+  // Poll active YouTube upload session until terminal status
+  useEffect(() => {
+    if (
+      !activeSession ||
+      !['pending', 'uploading', 'reconciling'].includes(activeSession.status)
+    ) {
+      return;
+    }
+    let active = true;
+    const timer = setInterval(async () => {
+      try {
+        const res = await getYouTubeUploadSession(mode, activeSession.id);
+        if (!active) return;
+        setActiveSession(res.session);
+        if (res.session.status === 'published' || res.session.status === 'failed') {
+          const fresh = await apiRequest<WorkspaceState>(`/api/workspace?mode=${mode}`, mode);
+          if (active) onUpdateWorkspace(fresh);
+          if (res.session.status === 'published' && res.session.youtubeWatchUrl) {
+            setChannelNotice(
+              `YouTube upload confirmed: "${res.session.title}" is now ${res.session.visibility} at ${res.session.youtubeWatchUrl}`
+            );
+          } else if (res.session.status === 'failed' && res.session.error) {
+            setError(res.session.error);
+          }
+        }
+      } catch {
+        // transient poll hiccup ignored until next interval
+      }
+    }, 700);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [activeSession?.id, activeSession?.status, mode]);
+
+  const igConnector = workspace.integrations.find((i) => i.id === 'instagram_direct');
+  const fbConnector = workspace.integrations.find((i) => i.id === 'facebook_direct');
+  const n8nConnector = workspace.integrations.find((i) => i.id === 'n8n_http_node');
+
+  const [igAccountId, setIgAccountId] = useState(igConnector?.accountId || '');
+  const [igToken, setIgToken] = useState('');
+  const [igBaseUrl, setIgBaseUrl] = useState(igConnector?.publicMediaBaseUrl || '');
+
+  const [fbPageId, setFbPageId] = useState(fbConnector?.accountId || '');
+  const [fbToken, setFbToken] = useState('');
+  const [fbBaseUrl, setFbBaseUrl] = useState(fbConnector?.publicMediaBaseUrl || '');
+
+  const [n8nUrl, setN8nUrl] = useState(n8nConnector?.endpointUrl || '');
+  const [n8nMethod, setN8nMethod] = useState<ConnectorHttpMethod>(n8nConnector?.httpMethod || 'POST');
+  const [n8nAuthType, setN8nAuthType] = useState<ConnectorAuthType>(n8nConnector?.authType || 'bearer');
+  const [n8nToken, setN8nToken] = useState('');
+  const [nodeBusyId, setNodeBusyId] = useState<string | null>(null);
+
+  useEffect(() => {
     if (igConnector) {
       setIgAccountId(igConnector.accountId || '');
-      setIgToken(igConnector.apiToken || '');
+      setIgToken('');
       setIgBaseUrl(igConnector.publicMediaBaseUrl || '');
     }
     if (fbConnector) {
       setFbPageId(fbConnector.accountId || '');
-      setFbToken(fbConnector.apiToken || '');
+      setFbToken('');
       setFbBaseUrl(fbConnector.publicMediaBaseUrl || '');
     }
     if (n8nConnector) {
       setN8nUrl(n8nConnector.endpointUrl || '');
       setN8nMethod(n8nConnector.httpMethod || 'POST');
       setN8nAuthType(n8nConnector.authType || 'bearer');
-      setN8nToken(n8nConnector.apiToken || '');
+      setN8nToken('');
     }
   }, [igConnector, fbConnector, n8nConnector]);
+
+  const handleRunVideoQc = async () => {
+    if (!selectedVideo) return;
+    setError('');
+    setChannelNotice('');
+    setYtRunningQc(true);
+    try {
+      const res = await runVideoQualityCheck(mode, selectedVideo.id);
+      onUpdateWorkspace(res.workspace);
+      if (res.qualityValidation?.passed) {
+        setChannelNotice(`QC PASS verified for "${selectedVideo.title}": ${res.qualityValidation.notes}`);
+      } else {
+        setError(`QC check failed: ${res.qualityValidation?.notes || 'Video validation failed.'}`);
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Failed to run REALM quality check.');
+    } finally {
+      setYtRunningQc(false);
+    }
+  };
+
+  const handleConfirmYouTubeUpload = async () => {
+    if (!selectedVideo) {
+      setError('Select a rendered QC PASS video first.');
+      return;
+    }
+    if (!selectedVideo.qualityValidation?.passed) {
+      setError('Only videos with verified QC PASS can be uploaded to YouTube.');
+      return;
+    }
+    const chosenChannel =
+      ytConnections.find((c) => c.channelId === ytChannelId) || ytConnections[0] || null;
+    if (!chosenChannel) {
+      setError('Connect a YouTube channel above before publishing.');
+      return;
+    }
+
+    setError('');
+    setChannelNotice('');
+    setYtUploading(true);
+    try {
+      let token = getCachedYouTubeAccessToken();
+      if (chosenChannel.authMode !== 'backend_oauth' && (!token || !hasYouTubeUploadScopeInMemory())) {
+        const authRes = await requestYouTubeUploadPermissionPopup();
+        token = authRes.accessToken;
+      }
+
+      const tagsList = ytTags
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean);
+
+      const res = await startYouTubeUpload(
+        mode,
+        {
+          videoId: selectedVideo.id,
+          channelId: chosenChannel.channelId,
+          title: ytTitle.trim() || selectedVideo.title,
+          description: ytDescription.trim(),
+          tags: tagsList,
+          categoryId: ytCategoryId,
+          visibility: ytVisibility,
+          madeForKids: ytMadeForKids,
+          publishAt: ytVisibility === 'private' && ytPublishAt ? new Date(ytPublishAt).toISOString() : undefined,
+          thumbnailUrl: ytThumbUrl || selectedVideo.thumbnailUrl,
+          explicitUserConfirmation: true,
+          idempotencyKey: ytIdempotencyKey,
+        },
+        token || undefined
+      );
+
+      onUpdateWorkspace(res.workspace);
+      setActiveSession(res.session);
+      setYtReviewOpen(false);
+      setYtIdempotencyKey(`yt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
+      if (res.duplicatePrevented) {
+        setChannelNotice('Duplicate upload prevented: linked existing YouTube upload session.');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Failed to start YouTube upload.');
+    } finally {
+      setYtUploading(false);
+    }
+  };
+
+  const handleRetryYouTube = async (session: YouTubePublishSession) => {
+    setError('');
+    setChannelNotice('');
+    try {
+      const conn = ytConnections.find((c) => c.channelId === session.channelId);
+      let token = getCachedYouTubeAccessToken();
+      if (conn?.authMode !== 'backend_oauth' && (!token || !hasYouTubeUploadScopeInMemory())) {
+        const authRes = await requestYouTubeUploadPermissionPopup();
+        token = authRes.accessToken;
+      }
+      const res = await retryYouTubeUpload(mode, session.id, token || undefined);
+      onUpdateWorkspace(res.workspace);
+      setActiveSession(res.session);
+      if (res.duplicatePrevented && res.session.youtubeWatchUrl) {
+        setChannelNotice(`Reconciled existing YouTube upload: ${res.session.youtubeWatchUrl}`);
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Retry failed.');
+    }
+  };
 
   const handleSaveAndTestConnector = async (connectorId: string) => {
     setError('');
@@ -158,16 +397,20 @@ export const PublishingView: React.FC<PublishingViewProps> = ({
     }
   };
 
+  const qcPassed = Boolean(selectedVideo?.qualityValidation?.passed);
+  const selectedChannel =
+    ytConnections.find((c) => c.channelId === ytChannelId) || ytConnections[0] || null;
+
   return (
     <div className="space-y-6">
       <div className="border-b border-[#E4DDD0] pb-6">
         <div className="text-[11px] font-mono uppercase tracking-[0.16em] text-[#B69A65] font-semibold">
-          Direct Social APIs · n8n HTTP Node · Human Sign-Off
+          YouTube Official API · Direct Social Graph · n8n HTTP Node
         </div>
         <h1 className="font-editorial text-[34px] text-[#242421] mt-1">Publishing</h1>
         <p className="text-[14px] text-[#77766F] mt-1">
-          Connect Instagram Graph API &amp; Facebook Page API directly with access tokens, or dispatch through an
-          n8n-style HTTP Request Node. Drafts never report published without HTTP confirmation.
+          Publish QC-approved REALM videos directly to YouTube via official Google OAuth 2.0 resumable uploads,
+          or dispatch Reels &amp; webhook campaigns to Instagram, Facebook, and n8n.
         </p>
       </div>
 
@@ -181,6 +424,423 @@ export const PublishingView: React.FC<PublishingViewProps> = ({
           {channelNotice}
         </div>
       )}
+
+      {/* YouTube Channel Connection Summary Card */}
+      <YouTubeConnectionCard
+        mode={mode}
+        workspace={workspace}
+        onUpdateWorkspace={onUpdateWorkspace}
+        compact
+      />
+
+      {/* Direct Publish to YouTube Workspace */}
+      <section className="bg-[#FFFFFF] border border-[#E4DDD0] rounded-sm p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#E4DDD0] pb-3">
+          <div>
+            <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.14em] text-[#B69A65] font-semibold">
+              <Youtube className="w-3.5 h-3.5" />
+              <span>Direct Video Publishing · Default Private + Mandatory QC Pass</span>
+            </div>
+            <h2 className="font-editorial text-[24px] text-[#242421] mt-0.5">Publish to YouTube</h2>
+          </div>
+
+          {selectedVideo && (
+            <div className="flex items-center gap-2">
+              {qcPassed ? (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#E9ECE4] border border-[#777D68]/40 text-[#242421] text-[11.5px] font-mono font-semibold rounded-sm">
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#777D68]" />
+                  <span>QC PASS · Ready to Publish</span>
+                </span>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#9E3B33]/10 border border-[#9E3B33]/35 text-[#9E3B33] text-[11.5px] font-mono font-semibold rounded-sm">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    <span>QC Required (Blocked)</span>
+                  </span>
+                  <button
+                    type="button"
+                    disabled={ytRunningQc}
+                    onClick={() => void handleRunVideoQc()}
+                    className="px-3 py-1 bg-[#242421] text-[#F6F3EC] text-[11.5px] font-semibold rounded-sm inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${ytRunningQc ? 'animate-spin' : ''}`} />
+                    <span>{ytRunningQc ? 'Running QC...' : 'Run REALM QC'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* Left Column: Video, Channel & Metadata */}
+          <div className="lg:col-span-8 space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-[11px] font-semibold uppercase tracking-[0.08em] text-[#77766F] mb-1">
+                  1. Select Studio Video
+                </label>
+                <select
+                  value={selectedVideo?.id || ''}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setVideoId(nextId);
+                    const found = workspace.videos.find((v) => v.id === nextId);
+                    if (found) {
+                      setYtTitle(found.title.slice(0, 100));
+                      setYtThumbUrl(found.thumbnailUrl || '');
+                    }
+                    setYtReviewOpen(false);
+                  }}
+                  className="w-full px-3 py-2 border border-[#E4DDD0] bg-[#FAF8F4] text-[13px] rounded-sm"
+                >
+                  {workspace.videos.length === 0 ? (
+                    <option value="">No rendered videos yet</option>
+                  ) : (
+                    workspace.videos.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.qualityValidation?.passed ? '[QC PASS]' : '[Needs QC]'} [{v.aspectRatio}] {v.title}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold uppercase tracking-[0.08em] text-[#77766F] mb-1">
+                  2. Target YouTube Channel
+                </label>
+                <select
+                  value={ytChannelId}
+                  onChange={(e) => setYtChannelId(e.target.value)}
+                  disabled={ytConnections.length === 0}
+                  className="w-full px-3 py-2 border border-[#E4DDD0] bg-[#FAF8F4] text-[13px] rounded-sm disabled:opacity-60"
+                >
+                  {ytConnections.length === 0 ? (
+                    <option value="">Connect YouTube channel above first</option>
+                  ) : (
+                    ytConnections.map((c) => (
+                      <option key={c.id} value={c.channelId}>
+                        {c.channelTitle} ({c.status})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#77766F]">
+                  Video Title
+                </label>
+                <span className="text-[10.5px] font-mono text-[#77766F]">{ytTitle.length}/100</span>
+              </div>
+              <input
+                type="text"
+                maxLength={100}
+                value={ytTitle}
+                onChange={(e) => setYtTitle(e.target.value)}
+                placeholder="Enter compelling YouTube video title..."
+                className="w-full px-3 py-2 border border-[#E4DDD0] bg-[#FFFFFF] text-[13.5px] rounded-sm"
+              />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#77766F]">
+                  Description
+                </label>
+                <span className="text-[10.5px] font-mono text-[#77766F]">{ytDescription.length}/5000</span>
+              </div>
+              <textarea
+                rows={4}
+                maxLength={5000}
+                value={ytDescription}
+                onChange={(e) => setYtDescription(e.target.value)}
+                placeholder="Video summary, timestamps, and credits..."
+                className="w-full px-3 py-2 border border-[#E4DDD0] bg-[#FFFFFF] text-[13px] rounded-sm"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-[11px] font-semibold uppercase tracking-[0.08em] text-[#77766F] mb-1">
+                  Tags (comma separated)
+                </label>
+                <input
+                  type="text"
+                  value={ytTags}
+                  onChange={(e) => setYtTags(e.target.value)}
+                  placeholder="ai video, explainer, science"
+                  className="w-full px-3 py-2 border border-[#E4DDD0] bg-[#FFFFFF] text-[12.5px] font-mono rounded-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold uppercase tracking-[0.08em] text-[#77766F] mb-1">
+                  Category
+                </label>
+                <select
+                  value={ytCategoryId}
+                  onChange={(e) => setYtCategoryId(e.target.value)}
+                  className="w-full px-3 py-2 border border-[#E4DDD0] bg-[#FFFFFF] text-[13px] rounded-sm"
+                >
+                  {YOUTUBE_CATEGORY_OPTIONS.map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-[11px] font-semibold uppercase tracking-[0.08em] text-[#77766F] mb-1">
+                  Visibility (Default Private)
+                </label>
+                <select
+                  value={ytVisibility}
+                  onChange={(e) => setYtVisibility(e.target.value as YouTubeVisibility)}
+                  className="w-full px-3 py-2 border border-[#E4DDD0] bg-[#FFFFFF] text-[13px] font-semibold rounded-sm"
+                >
+                  <option value="private">Private (Recommended Safe Default)</option>
+                  <option value="unlisted">Unlisted</option>
+                  <option value="public">Public</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold uppercase tracking-[0.08em] text-[#77766F] mb-1">
+                  Audience Setting
+                </label>
+                <select
+                  value={ytMadeForKids ? 'yes' : 'no'}
+                  onChange={(e) => setYtMadeForKids(e.target.value === 'yes')}
+                  className="w-full px-3 py-2 border border-[#E4DDD0] bg-[#FFFFFF] text-[13px] rounded-sm"
+                >
+                  <option value="no">No, not made for kids</option>
+                  <option value="yes">Yes, made for kids</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold uppercase tracking-[0.08em] text-[#77766F] mb-1">
+                  Optional Scheduled Publish
+                </label>
+                <input
+                  type="datetime-local"
+                  disabled={ytVisibility !== 'private'}
+                  value={ytPublishAt}
+                  onChange={(e) => setYtPublishAt(e.target.value)}
+                  className="w-full px-3 py-2 border border-[#E4DDD0] bg-[#FFFFFF] text-[12.5px] rounded-sm disabled:opacity-50"
+                  title="YouTube scheduled publish requires Visibility = Private"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Right Column: Thumbnail + Explicit Review & Upload Progress */}
+          <div className="lg:col-span-4 space-y-4">
+            <div className="bg-[#FAF8F4] border border-[#E4DDD0] rounded-sm p-4 space-y-3">
+              <div className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#77766F]">
+                Thumbnail Preview
+              </div>
+              <div className="aspect-video bg-[#1A1917] border border-[#E4DDD0] rounded-sm overflow-hidden flex items-center justify-center">
+                {ytThumbUrl || selectedVideo?.thumbnailUrl ? (
+                  <img
+                    src={ytThumbUrl || selectedVideo?.thumbnailUrl}
+                    alt={ytTitle || 'Thumbnail'}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <span className="text-[11.5px] font-mono text-[#77766F]">No poster frame</span>
+                )}
+              </div>
+              {thumbnailAssets.length > 0 && (
+                <select
+                  value={ytThumbUrl}
+                  onChange={(e) => setYtThumbUrl(e.target.value)}
+                  className="w-full px-2.5 py-1.5 border border-[#E4DDD0] bg-[#FFFFFF] text-[12px] rounded-sm"
+                >
+                  {selectedVideo?.thumbnailUrl && (
+                    <option value={selectedVideo.thumbnailUrl}>Video Default Cover</option>
+                  )}
+                  {thumbnailAssets.map((a) => (
+                    <option key={a.id} value={a.url}>
+                      {a.title}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {selectedVideo?.qualityValidation && (
+                <div className="text-[11px] font-mono text-[#77766F] leading-snug">
+                  QC Note: {selectedVideo.qualityValidation.notes}
+                </div>
+              )}
+            </div>
+
+            {!ytReviewOpen ? (
+              <button
+                type="button"
+                disabled={!selectedVideo || !qcPassed || !selectedChannel}
+                onClick={() => setYtReviewOpen(true)}
+                className="w-full py-2.5 px-4 bg-[#242421] hover:bg-[#3A3934] disabled:opacity-45 text-[#F6F3EC] text-[13px] font-semibold rounded-sm inline-flex items-center justify-center gap-2"
+              >
+                <UploadCloud className="w-4 h-4 text-[#B69A65]" />
+                <span>Review Metadata &amp; Publish to YouTube</span>
+              </button>
+            ) : (
+              <div className="p-4 bg-[#EFE8D8]/70 border border-[#B69A65] rounded-sm space-y-3 text-[12px]">
+                <div className="font-semibold text-[#242421]">Confirm Explicit YouTube Publish</div>
+                <ul className="space-y-1 text-[#242421] font-mono text-[11px]">
+                  <li>Channel: {selectedChannel?.channelTitle}</li>
+                  <li>Title: {(ytTitle || selectedVideo?.title || '').slice(0, 48)}</li>
+                  <li>Visibility: {ytVisibility.toUpperCase()}</li>
+                  <li>Audience: {ytMadeForKids ? 'Made for kids' : 'Not made for kids'}</li>
+                  <li>QC Status: PASS Verified</li>
+                </ul>
+                <div className="flex gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={ytUploading}
+                    onClick={() => void handleConfirmYouTubeUpload()}
+                    className="flex-1 py-2 px-3 bg-[#242421] text-[#F6F3EC] text-[12px] font-semibold rounded-sm"
+                  >
+                    {ytUploading ? 'Starting Upload...' : 'Confirm & Upload MP4'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={ytUploading}
+                    onClick={() => setYtReviewOpen(false)}
+                    className="px-3 py-2 border border-[#E4DDD0] bg-[#FFFFFF] text-[#242421] text-[12px] rounded-sm"
+                  >
+                    Edit
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Live Upload Progress Box */}
+            {activeSession && (
+              <div className="p-4 bg-[#FAF8F4] border border-[#E4DDD0] rounded-sm space-y-2 text-[12px]">
+                <div className="flex items-center justify-between font-mono text-[11px]">
+                  <span className="font-semibold text-[#242421] uppercase">
+                    Status: {activeSession.status}
+                  </span>
+                  <span className="tabular-nums text-[#77766F]">{activeSession.progressPct}%</span>
+                </div>
+                <div className="w-full h-2 bg-[#E4DDD0] rounded-sm overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-300 ${
+                      activeSession.status === 'failed'
+                        ? 'bg-[#9E3B33]'
+                        : activeSession.status === 'published'
+                          ? 'bg-[#777D68]'
+                          : 'bg-[#B69A65]'
+                    }`}
+                    style={{ width: `${activeSession.progressPct}%` }}
+                  />
+                </div>
+                <div className="text-[11px] font-mono text-[#77766F] tabular-nums">
+                  {formatMb(activeSession.bytesUploaded)} / {formatMb(activeSession.totalBytes)}
+                </div>
+                {activeSession.youtubeWatchUrl && safeExternalHref(activeSession.youtubeWatchUrl) && (
+                  <a
+                    href={safeExternalHref(activeSession.youtubeWatchUrl)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#242421] hover:text-[#B69A65] underline"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open on YouTube ({activeSession.youtubeVideoId})</span>
+                  </a>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Persistent YouTube Publishing History */}
+        <div className="pt-4 border-t border-[#E4DDD0] space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="font-editorial text-[20px] text-[#242421]">YouTube Publishing History</h3>
+            <span className="text-[11.5px] font-mono text-[#77766F]">
+              {ytSessions.length} upload session{ytSessions.length === 1 ? '' : 's'}
+            </span>
+          </div>
+
+          {ytSessions.length === 0 ? (
+            <div className="p-4 bg-[#FAF8F4] border border-[#E4DDD0] rounded-sm text-[12.5px] text-[#77766F]">
+              No YouTube uploads executed yet. Only confirmed uploads appear here with real YouTube video URLs.
+            </div>
+          ) : (
+            <div className="divide-y divide-[#E4DDD0] border border-[#E4DDD0] rounded-sm bg-[#FAF8F4]">
+              {ytSessions.map((s) => {
+                const href = safeExternalHref(s.youtubeWatchUrl);
+                return (
+                  <div
+                    key={s.id}
+                    className="p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3 text-[12.5px]"
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] uppercase">
+                        <span
+                          className={`font-semibold ${
+                            s.status === 'published'
+                              ? 'text-[#777D68]'
+                              : s.status === 'failed'
+                                ? 'text-[#9E3B33]'
+                                : 'text-[#A66E1E]'
+                          }`}
+                        >
+                          {s.status}
+                        </span>
+                        <span>·</span>
+                        <span>{s.visibility}</span>
+                        <span>·</span>
+                        <span>{s.channelTitle}</span>
+                        <span>·</span>
+                        <span>{formatDateShort(s.updatedAt)}</span>
+                      </div>
+                      <div className="font-semibold text-[#242421] truncate">{s.title}</div>
+                      {s.error && <div className="text-[11.5px] text-[#9E3B33]">{s.error}</div>}
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {href ? (
+                        <a
+                          href={href}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="px-3 py-1.5 bg-[#FFFFFF] border border-[#242421] text-[#242421] text-[12px] font-semibold rounded-sm inline-flex items-center gap-1.5 hover:bg-[#EFE8D8]"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5 text-[#B69A65]" />
+                          <span>View ({s.youtubeVideoId})</span>
+                        </a>
+                      ) : s.status === 'failed' ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleRetryYouTube(s)}
+                          className="px-3 py-1.5 bg-[#242421] text-[#F6F3EC] text-[12px] font-semibold rounded-sm inline-flex items-center gap-1.5"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5 text-[#B69A65]" />
+                          <span>Retry Safely (No Duplicate)</span>
+                        </button>
+                      ) : (
+                        <span className="text-[11.5px] font-mono text-[#77766F] tabular-nums">
+                          {s.progressPct}% ({formatMb(s.bytesUploaded)})
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
 
       {/* Direct Instagram, Facebook & n8n HTTP Node Quick Connect Bar */}
       <section className="bg-[#FFFFFF] border border-[#E4DDD0] rounded-sm p-5 space-y-4">
@@ -278,7 +938,11 @@ export const PublishingView: React.FC<PublishingViewProps> = ({
                 type="password"
                 value={igToken}
                 onChange={(e) => setIgToken(e.target.value)}
-                placeholder="EAAG..."
+                placeholder={
+                  igConnector?.hasApiToken
+                    ? `Saved (${igConnector.maskedApiToken || '••••'}) — paste new to replace`
+                    : 'EAAG...'
+                }
                 className="w-full px-3 py-1.5 border border-[#E4DDD0] bg-[#FFFFFF] text-[12.5px] font-mono rounded-sm"
               />
             </div>
@@ -330,7 +994,11 @@ export const PublishingView: React.FC<PublishingViewProps> = ({
                 type="password"
                 value={fbToken}
                 onChange={(e) => setFbToken(e.target.value)}
-                placeholder="EAAG..."
+                placeholder={
+                  fbConnector?.hasApiToken
+                    ? `Saved (${fbConnector.maskedApiToken || '••••'}) — paste new to replace`
+                    : 'EAAG...'
+                }
                 className="w-full px-3 py-1.5 border border-[#E4DDD0] bg-[#FFFFFF] text-[12.5px] font-mono rounded-sm"
               />
             </div>
@@ -409,7 +1077,11 @@ export const PublishingView: React.FC<PublishingViewProps> = ({
                 type="password"
                 value={n8nToken}
                 onChange={(e) => setN8nToken(e.target.value)}
-                placeholder="Token..."
+                placeholder={
+                  n8nConnector?.hasApiToken
+                    ? `Saved (${n8nConnector.maskedApiToken || '••••'})`
+                    : 'Token...'
+                }
                 className="w-full px-3 py-1.5 border border-[#E4DDD0] bg-[#FFFFFF] text-[12.5px] font-mono rounded-sm"
               />
             </div>
@@ -461,6 +1133,7 @@ export const PublishingView: React.FC<PublishingViewProps> = ({
               onChange={(e) => setPlatform(e.target.value as any)}
               className="w-full px-3 py-2 border border-[#E4DDD0] text-[13px] rounded-sm"
             >
+              <option value="YouTube">YouTube</option>
               <option value="Instagram Reels">Instagram Reels</option>
               <option value="Facebook Reels">Facebook Reels</option>
               <option value="TikTok">TikTok</option>
@@ -573,7 +1246,7 @@ export const PublishingView: React.FC<PublishingViewProps> = ({
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     <span>{draft.approvalStatus === 'approved' ? 'Human Approved' : 'Approve Draft'}</span>
                   </button>
-                  {draft.platform !== 'TikTok' && (
+                  {draft.platform !== 'TikTok' && draft.platform !== 'YouTube' && (
                     <button
                       type="button"
                       disabled={dispatchBusyId === `${draft.id}:${directTargetId}`}

@@ -4,7 +4,13 @@ import type {
   FootageCredentialsSummary,
   FootageProviderCredentialStatus,
   PersonalGeminiCredentialStatus,
+  WorkspaceState,
 } from '../src/types.ts';
+import {
+  decryptSecretSafe,
+  encryptSecretValue,
+  isEncryptedSecret,
+} from './cryptoVault.ts';
 
 export type StockFootageProvider = 'pexels' | 'pixabay';
 export type VaultSecretProvider = StockFootageProvider | 'gemini';
@@ -57,12 +63,44 @@ export function maskSecretKey(rawKey?: string | null): string {
   return `••••${trimmed.slice(-4)}`;
 }
 
+export function sanitizeWorkspaceForClient(state: WorkspaceState): WorkspaceState {
+  const cloned: WorkspaceState = structuredClone(state);
+  if (Array.isArray(cloned.integrations)) {
+    cloned.integrations = cloned.integrations.map((conn) => {
+      const rawToken = typeof conn.apiToken === 'string' ? conn.apiToken.trim() : '';
+      return {
+        ...conn,
+        apiToken: '',
+        hasApiToken: Boolean(rawToken),
+        maskedApiToken: rawToken ? maskSecretKey(rawToken) : '',
+      };
+    });
+  }
+  if (Array.isArray(cloned.youtubeConnections)) {
+    cloned.youtubeConnections = cloned.youtubeConnections.map((yt) => ({
+      ...yt,
+      encryptedRefreshToken: undefined,
+    }));
+  }
+  return cloned;
+}
+
 async function readSecretsLedger(customFilePath?: string): Promise<Record<string, StoredSessionSecrets>> {
   const filePath = getSecretsFilePath(customFilePath);
   try {
     const raw = await fs.readFile(filePath, 'utf-8');
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, StoredSessionSecrets> = {};
+    for (const [bucketKey, bucketVal] of Object.entries(parsed as Record<string, any>)) {
+      if (!bucketVal || typeof bucketVal !== 'object') continue;
+      const entry: StoredSessionSecrets = { ...bucketVal };
+      if (entry.geminiApiKey) entry.geminiApiKey = await decryptSecretSafe(entry.geminiApiKey);
+      if (entry.pexelsApiKey) entry.pexelsApiKey = await decryptSecretSafe(entry.pexelsApiKey);
+      if (entry.pixabayApiKey) entry.pixabayApiKey = await decryptSecretSafe(entry.pixabayApiKey);
+      out[bucketKey] = entry;
+    }
+    return out;
   } catch {
     return {};
   }
@@ -74,8 +112,22 @@ async function writeSecretsLedger(
 ): Promise<void> {
   const filePath = getSecretsFilePath(customFilePath);
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${Date.now()}.tmp`;
-  await fs.writeFile(tmpPath, JSON.stringify(ledger, null, 2), { mode: 0o600 });
+  const encryptedLedger: Record<string, StoredSessionSecrets> = {};
+  for (const [bucketKey, bucketVal] of Object.entries(ledger)) {
+    const entry: StoredSessionSecrets = { ...bucketVal };
+    if (entry.geminiApiKey && !isEncryptedSecret(entry.geminiApiKey)) {
+      entry.geminiApiKey = await encryptSecretValue(entry.geminiApiKey);
+    }
+    if (entry.pexelsApiKey && !isEncryptedSecret(entry.pexelsApiKey)) {
+      entry.pexelsApiKey = await encryptSecretValue(entry.pexelsApiKey);
+    }
+    if (entry.pixabayApiKey && !isEncryptedSecret(entry.pixabayApiKey)) {
+      entry.pixabayApiKey = await encryptSecretValue(entry.pixabayApiKey);
+    }
+    encryptedLedger[bucketKey] = entry;
+  }
+  const tmpPath = `${filePath}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  await fs.writeFile(tmpPath, JSON.stringify(encryptedLedger, null, 2), { mode: 0o600 });
   await fs.rename(tmpPath, filePath);
 }
 

@@ -19,7 +19,7 @@ import type {
   WorkspaceState,
   WritingStyleMode,
 } from '../types';
-import { apiRequest } from '../lib/api';
+import { apiRequest, safeExternalHref } from '../lib/api';
 
 interface ContentIntelligenceViewProps {
   workspace: WorkspaceState;
@@ -476,11 +476,11 @@ export const ContentIntelligenceView: React.FC<ContentIntelligenceViewProps> = (
                       <span className="text-[#B69A65] font-semibold">
                         {idea.genre} · {idea.language}
                       </span>
-                      {idea.sourceUrl && (
+                      {safeExternalHref(idea.sourceUrl) && (
                         <a
-                          href={idea.sourceUrl}
+                          href={safeExternalHref(idea.sourceUrl)}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noreferrer noopener"
                           className="text-[#77766F] hover:text-[#242421] inline-flex items-center gap-1"
                         >
                           <span>Source</span>
@@ -704,11 +704,11 @@ export const ContentIntelligenceView: React.FC<ContentIntelligenceViewProps> = (
                       {activeScript.writingStyle ? `${activeScript.writingStyle} · ` : ''}
                       {activeScript.language} · {activeScript.recommendedFormat}
                     </span>
-                    {activeScript.sourceUrl && (
+                    {safeExternalHref(activeScript.sourceUrl) && (
                       <a
-                        href={activeScript.sourceUrl}
+                        href={safeExternalHref(activeScript.sourceUrl)}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noreferrer noopener"
                         className="text-[#77766F] hover:text-[#242421] inline-flex items-center gap-1 normal-case"
                       >
                         <span>Grounded Source</span>

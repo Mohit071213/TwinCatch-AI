@@ -8,7 +8,11 @@ import type {
   TwinLanguage,
   WritingStyleMode,
 } from '../src/types.ts';
-import { type FetchLike, searchFootageWithProviderOrder } from './footageProviders.ts';
+import {
+  type FetchLike,
+  prefetchFootageQueries,
+  searchFootageWithProviderOrder,
+} from './footageProviders.ts';
 
 function getGeminiClient(overrideApiKey?: string | null): GoogleGenAI | null {
   const cleaned = typeof overrideApiKey === 'string' ? overrideApiKey.trim() : '';
@@ -366,7 +370,7 @@ ${params.chunks.map((c, i) => `Scene ${i} (${c.startSec}s–${c.endSec}s): "${c.
           },
         },
       }),
-      12000,
+      7000,
       'Documentary visual director Gemini timeout'
     );
 
@@ -476,8 +480,7 @@ export async function planDocumentaryProduction(params: {
   const warningSet = new Set<string>();
   const scenes: DocumentaryScenePlan[] = [];
 
-  for (let idx = 0; idx < chunks.length; idx++) {
-    const chunk = chunks[idx];
+  const scenePlanConfigs = chunks.map((chunk, idx) => {
     const heuristic = inferDocumentarySceneHeuristic(chunk.narrationText, params.title, idx);
     const aiScene = geminiScenes?.[idx];
 
@@ -488,7 +491,31 @@ export async function planDocumentaryProduction(params: {
       ? aiScene.alternativeKeywords
       : heuristic.alternativeKeywords;
 
-    const allQueries = Array.from(new Set([...searchKeywords, ...alternativeKeywords]));
+    return {
+      chunk,
+      idx,
+      heuristic,
+      aiScene,
+      searchKeywords,
+      alternativeKeywords,
+      allQueries: Array.from(new Set([...searchKeywords, ...alternativeKeywords])),
+    };
+  });
+
+  // Warm primary queries concurrently (4 workers) before deterministic per-scene deduplication
+  await prefetchFootageQueries({
+    queries: scenePlanConfigs.map((s) => s.searchKeywords[0]).filter(Boolean),
+    aspectRatio: params.aspectRatio,
+    targetDurationSec: chunks[0]?.durationSec || 4,
+    pexelsApiKey: params.pexelsApiKey,
+    pixabayApiKey: params.pixabayApiKey,
+    cacheRoot: params.cacheRoot,
+    fetchFn: params.fetchFn,
+    skipDnsCheck: params.skipDnsCheck,
+  });
+
+  for (const cfg of scenePlanConfigs) {
+    const { chunk, idx, heuristic, aiScene, searchKeywords, alternativeKeywords, allQueries } = cfg;
     const searchRes = await searchFootageWithProviderOrder({
       queries: allQueries,
       aspectRatio: params.aspectRatio,

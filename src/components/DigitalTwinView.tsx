@@ -10,8 +10,10 @@ import {
   Volume2,
 } from 'lucide-react';
 import type {
+  AssetCategory,
   FaceCategory,
   TwinLanguage,
+  UnifiedAssetRecord,
   VoiceAudition,
   VoicePitchWarmth,
   VoiceProsodyPreset,
@@ -20,6 +22,7 @@ import type {
   WorkspaceState,
 } from '../types';
 import { apiRequest } from '../lib/api';
+import { prepareUploadImage } from '../lib/imagePrep';
 import {
   FREE_HINDI_VOICES,
   GEMINI_STUDIO_VOICES,
@@ -34,6 +37,7 @@ interface DigitalTwinViewProps {
   workspace: WorkspaceState;
   mode: WorkspaceMode;
   onUpdateWorkspace: (w: WorkspaceState) => void;
+  onOpenGuide?: () => void;
 }
 
 const FACE_SLOTS: Array<{ id: FaceCategory; title: string; hint: string }> = [
@@ -47,13 +51,42 @@ const FACE_SLOTS: Array<{ id: FaceCategory; title: string; hint: string }> = [
   { id: 'reference_video', title: 'Short Reference Video', hint: '5–15s MP4/WebM head movement clip' },
 ];
 
+const ASSET_CATEGORY_LABELS: Array<{ id: AssetCategory; label: string }> = [
+  { id: 'face_photo', label: 'Face Photo' },
+  { id: 'reference_video', label: 'Presenter Video Clip' },
+  { id: 'voice_sample', label: 'Voice Sample' },
+  { id: 'cloned_voice_profile', label: 'Cloned Voice Profile' },
+  { id: 'avatar_preset', label: 'Avatar Preset' },
+  { id: 'background_plate', label: 'Background Plate' },
+  { id: 'stock_video', label: 'Stock Video' },
+  { id: 'stock_image', label: 'Stock Image' },
+  { id: 'music_track', label: 'Music Track' },
+  { id: 'sound_effect', label: 'Sound Effect' },
+  { id: 'brand_logo', label: 'Brand Logo' },
+  { id: 'watermark_badge', label: 'Watermark Badge' },
+  { id: 'rendered_video', label: 'Rendered Video' },
+  { id: 'thumbnail', label: 'Thumbnail' },
+  { id: 'caption_template', label: 'Caption Template' },
+];
+
 export const DigitalTwinView: React.FC<DigitalTwinViewProps> = ({
   workspace,
   mode,
   onUpdateWorkspace,
+  onOpenGuide,
 }) => {
   const { twin } = workspace;
+  const allAssets: UnifiedAssetRecord[] = workspace.assets || [];
   const [selectedFaceCategory, setSelectedFaceCategory] = useState<FaceCategory>('front');
+  const [vaultFilter, setVaultFilter] = useState<'all' | AssetCategory>('all');
+  const [vaultUploadCat, setVaultUploadCat] = useState<AssetCategory>('reference_video');
+  const [vaultUploadTitle, setVaultUploadTitle] = useState('');
+  const [vaultLicense, setVaultLicense] = useState('Creator Owned Commercial Asset');
+  const [vaultCommercialOk, setVaultCommercialOk] = useState(true);
+  const [pendingForceDelete, setPendingForceDelete] = useState<{
+    assetId: string;
+    message: string;
+  } | null>(null);
   const [voiceLabel, setVoiceLabel] = useState('Studio Conversational Sample');
   const [voiceLang, setVoiceLang] = useState<TwinLanguage>(twin.personality.primaryLanguage || 'English');
   const [voiceEmotion, setVoiceEmotion] = useState<'Conversational' | 'Authoritative' | 'Warm' | 'Energetic' | 'Reflective'>('Conversational');
@@ -124,10 +157,11 @@ export const DigitalTwinView: React.FC<DigitalTwinViewProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     setError('');
-    setBusyMsg(`Uploading ${file.name}...`);
+    setBusyMsg(`Preparing & uploading ${file.name}...`);
     try {
+      const prepared = await prepareUploadImage(file);
       const fd = new FormData();
-      fd.append('file', file);
+      fd.append('file', prepared);
       fd.append('category', category);
       fd.append('label', `${FACE_SLOTS.find((s) => s.id === category)?.title || category} · ${file.name}`);
       const updated = await apiRequest<WorkspaceState>('/api/twin/upload-face', mode, {
@@ -307,6 +341,61 @@ export const DigitalTwinView: React.FC<DigitalTwinViewProps> = ({
     }
   };
 
+  const handleUnifiedAssetUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError('');
+    setSavedNotice('');
+    setBusyMsg(`Preparing & uploading ${file.name} to Unified Asset Vault...`);
+    try {
+      const prepared = await prepareUploadImage(file);
+      const fd = new FormData();
+      fd.append('file', prepared);
+      fd.append('category', vaultUploadCat);
+      fd.append('title', vaultUploadTitle.trim() || file.name);
+      fd.append('licenseLabel', vaultLicense.trim() || 'Creator Owned Commercial Asset');
+      fd.append('commercialUsePermitted', String(vaultCommercialOk));
+      const res = await apiRequest<{
+        duplicateDetected: boolean;
+        asset: UnifiedAssetRecord;
+        workspace: WorkspaceState;
+      }>('/api/assets/upload', mode, {
+        method: 'POST',
+        body: fd,
+      });
+      onUpdateWorkspace(res.workspace);
+      setVaultUploadTitle('');
+      setSavedNotice(
+        res.duplicateDetected
+          ? `SHA-256 matched existing asset "${res.asset.title}" — linked without duplicate disk storage.`
+          : `Saved "${res.asset.title}" (${res.asset.sha256.slice(0, 12)}) to Asset Vault.`
+      );
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusyMsg('');
+      e.target.value = '';
+    }
+  };
+
+  const handleDeleteUnifiedAsset = async (assetId: string, force = false) => {
+    setError('');
+    setPendingForceDelete(null);
+    try {
+      const suffix = force ? '?force=true' : '';
+      const updated = await apiRequest<WorkspaceState>(`/api/assets/${assetId}${suffix}`, mode, {
+        method: 'DELETE',
+      });
+      onUpdateWorkspace(updated);
+    } catch (err: any) {
+      if (err.status === 409) {
+        setPendingForceDelete({ assetId, message: err.message });
+      } else {
+        setError(err.message);
+      }
+    }
+  };
+
   return (
     <div className="space-y-8">
       {/* Page Title & Honest Readiness Strip */}
@@ -320,6 +409,15 @@ export const DigitalTwinView: React.FC<DigitalTwinViewProps> = ({
             Private vault for authorized face references, multilingual voice samples, speaking persona, and
             biometric provenance.
           </p>
+          {onOpenGuide && (
+            <button
+              type="button"
+              onClick={onOpenGuide}
+              className="mt-2.5 text-[12px] font-semibold text-[#8A5A1A] hover:underline"
+            >
+              How to use your chest/waist-up photo to make videos without acting →
+            </button>
+          )}
         </div>
         <div className="bg-[#FFFFFF] border border-[#E4DDD0] px-5 py-3 rounded-sm text-right shrink-0">
           <div className="text-[11px] uppercase tracking-[0.12em] text-[#77766F]">
@@ -426,11 +524,22 @@ export const DigitalTwinView: React.FC<DigitalTwinViewProps> = ({
               <div key={asset.id} className="border border-[#E4DDD0] rounded-sm overflow-hidden bg-[#FAF8F4]">
                 <div className="aspect-[3/4] bg-[#1A1917] relative overflow-hidden">
                   {asset.mimeType.startsWith('video/') ? (
-                    <video src={asset.url} controls className="w-full h-full object-cover" />
+                    <video
+                      src={asset.url}
+                      controls
+                      preload="metadata"
+                      className="w-full h-full object-cover"
+                    />
                   ) : (
                     <img
-                      src={asset.url}
+                      src={
+                        asset.url.startsWith('/api/media/uploads/')
+                          ? `${asset.url}?thumb=1`
+                          : asset.url
+                      }
                       alt={asset.label}
+                      loading="lazy"
+                      decoding="async"
                       className="w-full h-full object-cover"
                     />
                   )}
@@ -1058,6 +1167,175 @@ export const DigitalTwinView: React.FC<DigitalTwinViewProps> = ({
           </div>
         </form>
       </div>
+
+      {/* 4. Unified 15-Category Asset & Provenance Vault (Module A + C11) */}
+      <section className="bg-[#FFFFFF] border border-[#E4DDD0] rounded-sm p-6 space-y-5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-[#E4DDD0] pb-4">
+          <div>
+            <h2 className="font-editorial text-[24px] text-[#242421]">
+              Unified Asset &amp; Provenance Vault
+            </h2>
+            <p className="text-[13px] text-[#77766F]">
+              SHA-256 deduplicated library across all 15 creator asset categories with licensing,
+              presenter video clips, and dependency-checked removal.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={vaultUploadCat}
+              onChange={(e) => setVaultUploadCat(e.target.value as AssetCategory)}
+              className="px-3 py-2 border border-[#E4DDD0] bg-[#F6F3EC] text-[12.5px] rounded-sm"
+            >
+              {ASSET_CATEGORY_LABELS.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              value={vaultUploadTitle}
+              onChange={(e) => setVaultUploadTitle(e.target.value)}
+              placeholder="Optional asset title"
+              className="px-3 py-2 border border-[#E4DDD0] bg-[#FFFFFF] text-[12.5px] rounded-sm w-44"
+            />
+            <input
+              type="text"
+              value={vaultLicense}
+              onChange={(e) => setVaultLicense(e.target.value)}
+              placeholder="License / rights note"
+              className="px-3 py-2 border border-[#E4DDD0] bg-[#FFFFFF] text-[12.5px] rounded-sm w-48"
+            />
+            <label className="inline-flex items-center gap-1.5 text-[12px] text-[#242421] px-2">
+              <input
+                type="checkbox"
+                checked={vaultCommercialOk}
+                onChange={(e) => setVaultCommercialOk(e.target.checked)}
+                className="accent-[#242421]"
+              />
+              <span>Commercial OK</span>
+            </label>
+            <label className="px-4 py-2 bg-[#242421] text-[#F6F3EC] text-[12.5px] font-semibold rounded-sm cursor-pointer inline-flex items-center gap-2 hover:bg-[#3A3934] whitespace-nowrap shrink-0">
+              <Upload className="w-3.5 h-3.5 text-[#B69A65]" />
+              <span>Add Vault Asset</span>
+              <input
+                type="file"
+                accept="image/*,video/*,audio/*"
+                onChange={handleUnifiedAssetUpload}
+                className="hidden"
+              />
+            </label>
+          </div>
+        </div>
+
+        {/* Category Filter Bar */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setVaultFilter('all')}
+            className={`px-3 py-1.5 text-[12px] font-medium rounded-sm border transition-colors whitespace-nowrap shrink-0 ${
+              vaultFilter === 'all'
+                ? 'bg-[#242421] text-[#F6F3EC] border-[#242421]'
+                : 'bg-[#FAF8F4] text-[#77766F] border-[#E4DDD0] hover:text-[#242421]'
+            }`}
+          >
+            All ({allAssets.length})
+          </button>
+          {ASSET_CATEGORY_LABELS.map((cat) => {
+            const count = allAssets.filter((a) => a.category === cat.id).length;
+            if (count === 0 && vaultFilter !== cat.id) return null;
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => setVaultFilter(cat.id)}
+                className={`px-3 py-1.5 text-[12px] font-medium rounded-sm border transition-colors whitespace-nowrap shrink-0 ${
+                  vaultFilter === cat.id
+                    ? 'bg-[#242421] text-[#F6F3EC] border-[#242421]'
+                    : 'bg-[#FAF8F4] text-[#77766F] border-[#E4DDD0] hover:text-[#242421]'
+                }`}
+              >
+                {cat.label} ({count})
+              </button>
+            );
+          })}
+        </div>
+
+        {pendingForceDelete && (
+          <div className="p-3.5 bg-[#9E3B33]/10 border border-[#9E3B33]/30 rounded-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <span className="text-[12.5px] text-[#9E3B33]">{pendingForceDelete.message}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setPendingForceDelete(null)}
+                className="px-3 py-1.5 border border-[#E4DDD0] bg-[#FFFFFF] text-[12px] font-semibold rounded-sm"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDeleteUnifiedAsset(pendingForceDelete.assetId, true)}
+                className="px-3 py-1.5 bg-[#9E3B33] text-[#FFFFFF] text-[12px] font-semibold rounded-sm"
+              >
+                Confirm Remove
+              </button>
+            </div>
+          </div>
+        )}
+
+        {allAssets.filter((a) => vaultFilter === 'all' || a.category === vaultFilter).length === 0 ? (
+          <div className="py-8 text-center text-[13px] text-[#77766F] border border-dashed border-[#E4DDD0] rounded-sm">
+            No assets matching this category yet.
+          </div>
+        ) : (
+          <div className="divide-y divide-[#E4DDD0] border border-[#E4DDD0] rounded-sm">
+            {allAssets
+              .filter((a) => vaultFilter === 'all' || a.category === vaultFilter)
+              .map((asset) => {
+                const catLabel =
+                  ASSET_CATEGORY_LABELS.find((c) => c.id === asset.category)?.label || asset.category;
+                return (
+                  <div
+                    key={asset.id}
+                    className="p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-[13.5px] font-semibold text-[#242421] truncate">
+                        {asset.title}
+                      </div>
+                      <div className="text-[12px] text-[#77766F] font-mono tabular-nums flex flex-wrap items-center gap-x-2">
+                        <span>{catLabel}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{asset.licenseLabel}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {asset.commercialUsePermitted ? 'Commercial Permitted' : 'Non-Commercial'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>SHA {asset.sha256.slice(0, 10)}</span>
+                        {asset.usedInVideoIds.length > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>Used in {asset.usedInVideoIds.length} export(s)</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteUnifiedAsset(asset.id, false)}
+                        className="px-2.5 py-1 text-[12px] text-[#9E3B33] border border-[#E4DDD0] hover:border-[#9E3B33] rounded-sm inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Remove
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+          </div>
+        )}
+      </section>
     </div>
   );
 };

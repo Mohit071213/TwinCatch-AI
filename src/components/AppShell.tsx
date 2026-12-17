@@ -35,6 +35,7 @@ interface AppShellProps {
 const NAV_ITEMS: Array<{ id: NavSection; label: string; group: 'studio' | 'pipeline' | 'system'; icon: any }> = [
   { id: 'overview', label: 'Overview', group: 'studio', icon: Activity },
   { id: 'twin', label: 'My Digital Twin', group: 'studio', icon: UserCheck },
+  { id: 'guide', label: 'Creator Guide', group: 'studio', icon: BookOpen },
   { id: 'trends', label: 'Trend Radar', group: 'pipeline', icon: Compass },
   { id: 'intelligence', label: 'Content Intelligence', group: 'pipeline', icon: Sparkles },
   { id: 'studio', label: 'Video Studio', group: 'pipeline', icon: Film },

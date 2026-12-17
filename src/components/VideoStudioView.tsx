@@ -464,9 +464,9 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
         let finished: DocumentaryRenderProgress | null = null;
         let transientRetries = 0;
         let polls = 0;
-        while (polls < 150) {
+        while (polls < 200) {
           const delayMs =
-            transientRetries > 0 ? Math.min(10000, 3500 + transientRetries * 1500) : 2400;
+            transientRetries > 0 ? Math.min(8000, 2000 + transientRetries * 1200) : 1200;
           await new Promise((r) => setTimeout(r, delayMs));
           polls++;
           try {
@@ -1902,6 +1902,23 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
                   <div className="absolute bottom-3 left-3 right-3 bg-[#1A1917]/90 border border-[#B69A65]/50 px-3 py-2 rounded-sm flex items-center justify-between text-[11.5px] font-mono text-[#F6F3EC]">
                     <span>{canvasProgress.phase}</span>
                     <span className="text-[#B69A65]">{canvasProgress.pct}%</span>
+                  </div>
+                )}
+                {renderBusy && docRenderProgress && docRenderProgress.stage !== 'completed' && docRenderProgress.stage !== 'failed' && (
+                  <div className="absolute inset-x-3 bottom-3 z-10 bg-[#1A1917]/95 border border-[#B69A65]/60 p-3 rounded-sm space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-mono text-[#F6F3EC] tabular-nums">
+                      <span className="text-[#D8B36A] font-semibold">
+                        Step {docRenderProgress.stepIndex}/{docRenderProgress.totalSteps} · {docRenderProgress.stageLabel}
+                      </span>
+                      <span>{docRenderProgress.pct}%</span>
+                    </div>
+                    <div className="w-full h-1.5 bg-[#2E2C28] rounded-sm overflow-hidden">
+                      <div
+                        className="h-full bg-[#B69A65] transition-all duration-300"
+                        style={{ width: `${docRenderProgress.pct}%` }}
+                      />
+                    </div>
+                    <div className="text-[11px] text-[#BDB7AA] truncate">{docRenderProgress.detail}</div>
                   </div>
                 )}
                 {!(renderBusy && visualProvider === 'free_canvas_animator') &&

@@ -134,10 +134,17 @@ test('documentary routes protect footage secrets, enforce faceless consent behav
     const startJson: any = await startResp.json();
     assert.ok(startJson.jobId);
 
+    const crossSessionPoll = await fetch(`${srv.baseUrl}/api/studio/render-jobs/${startJson.jobId}`, {
+      headers: { 'x-workspace-session': 'other_session_12345' },
+    });
+    assert.equal(crossSessionPoll.status, 403);
+
     let finalProgress: any = null;
     for (let attempt = 0; attempt < 150; attempt++) {
       await new Promise((r) => setTimeout(r, 600));
-      const pollResp = await fetch(`${srv.baseUrl}/api/studio/render-jobs/${startJson.jobId}`);
+      const pollResp = await fetch(`${srv.baseUrl}/api/studio/render-jobs/${startJson.jobId}`, {
+        headers: { 'x-workspace-session': testSessionId },
+      });
       assert.equal(pollResp.status, 200);
       const pollJson: any = await pollResp.json();
       if (pollJson.stage === 'completed' || pollJson.stage === 'failed') {

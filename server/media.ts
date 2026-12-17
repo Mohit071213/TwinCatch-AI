@@ -1016,3 +1016,30 @@ export async function muxAudioAndWatermarkOnVideoFFmpeg(opts: {
     processingMs: Date.now() - start,
   };
 }
+
+export async function createUploadImageThumbnail(srcPath: string, thumbPath: string): Promise<boolean> {
+  try {
+    await fs.mkdir(path.dirname(thumbPath), { recursive: true });
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        srcPath,
+        '-vf',
+        "scale='min(640,iw)':-2",
+        '-frames:v',
+        '1',
+        '-q:v',
+        '4',
+        thumbPath,
+      ],
+      { timeout: 15000 }
+    );
+    const stat = await fs.stat(thumbPath).catch(() => null);
+    return Boolean(stat && stat.size > 100);
+  } catch {
+    return false;
+  }
+}
+

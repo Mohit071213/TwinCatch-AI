@@ -1,17 +1,115 @@
 // server.ts
-import crypto7 from "node:crypto";
-import fs11 from "node:fs/promises";
-import path11 from "node:path";
+import crypto9 from "node:crypto";
+import fs13 from "node:fs/promises";
+import path12 from "node:path";
 import express2 from "express";
 import { XMLParser } from "fast-xml-parser";
 import multer from "multer";
 import { createServer as createViteServer } from "vite";
 
+// server/cryptoVault.ts
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+var DATA_ROOT = path.resolve(process.cwd(), "data");
+var VAULT_KEY_PATH = path.join(DATA_ROOT, ".vault-master.key");
+var CIPHER_PREFIX = "enc:v1:";
+var cachedMasterKey = null;
+var keyInitPromise = null;
+function deriveKeyFromSecret(secret) {
+  return crypto.createHash("sha256").update(secret, "utf8").digest();
+}
+async function getVaultMasterKey(overrideKey) {
+  if (overrideKey) {
+    if (Buffer.isBuffer(overrideKey)) {
+      if (overrideKey.length === 32) return overrideKey;
+      return crypto.createHash("sha256").update(overrideKey).digest();
+    }
+    return deriveKeyFromSecret(overrideKey);
+  }
+  const envSecret = String(
+    process.env.REALM_ENCRYPTION_KEY || process.env.ENCRYPTION_KEY || ""
+  ).trim();
+  if (envSecret.length >= 16) {
+    return deriveKeyFromSecret(envSecret);
+  }
+  if (cachedMasterKey) return cachedMasterKey;
+  if (!keyInitPromise) {
+    keyInitPromise = (async () => {
+      try {
+        const existingHex = (await fs.readFile(VAULT_KEY_PATH, "utf8")).trim();
+        if (/^[0-9a-f]{64}$/i.test(existingHex)) {
+          cachedMasterKey = Buffer.from(existingHex, "hex");
+          return cachedMasterKey;
+        }
+      } catch {
+      }
+      await fs.mkdir(DATA_ROOT, { recursive: true });
+      const fresh = crypto.randomBytes(32);
+      const tmp = `${VAULT_KEY_PATH}.${Date.now()}.tmp`;
+      await fs.writeFile(tmp, fresh.toString("hex"), { mode: 384 });
+      await fs.rename(tmp, VAULT_KEY_PATH);
+      cachedMasterKey = fresh;
+      return fresh;
+    })();
+  }
+  return keyInitPromise;
+}
+function isEncryptedSecret(value) {
+  return typeof value === "string" && value.startsWith(CIPHER_PREFIX);
+}
+async function encryptSecretValue(plaintext, overrideKey) {
+  const clean = String(plaintext || "");
+  if (!clean) return "";
+  if (isEncryptedSecret(clean)) return clean;
+  const key = await getVaultMasterKey(overrideKey);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(clean, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${CIPHER_PREFIX}${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
+}
+async function decryptSecretValue(storedValue, overrideKey) {
+  if (typeof storedValue !== "string") return "";
+  const trimmed = storedValue.trim();
+  if (!trimmed) return "";
+  if (!isEncryptedSecret(trimmed)) {
+    return trimmed;
+  }
+  const payload = trimmed.slice(CIPHER_PREFIX.length);
+  const parts = payload.split(":");
+  if (parts.length !== 3) {
+    throw new Error("Malformed encrypted vault payload.");
+  }
+  const [ivHex, tagHex, dataHex] = parts;
+  const iv = Buffer.from(ivHex, "hex");
+  const tag = Buffer.from(tagHex, "hex");
+  const data = Buffer.from(dataHex, "hex");
+  if (iv.length !== 12 || tag.length !== 16) {
+    throw new Error("Invalid vault cipher parameters.");
+  }
+  const key = await getVaultMasterKey(overrideKey);
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAuthTag(tag);
+  const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+  return decrypted.toString("utf8");
+}
+async function decryptSecretSafe(storedValue, overrideKey) {
+  try {
+    return await decryptSecretValue(storedValue, overrideKey);
+  } catch {
+    return "";
+  }
+}
+function sha256BufferHex(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
 // server/gemini.ts
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { execFile } from "node:child_process";
-import fs from "node:fs/promises";
-import path from "node:path";
+import fs2 from "node:fs/promises";
+import path2 from "node:path";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile);
 function getAiClient(overrideApiKey) {
@@ -554,9 +652,9 @@ async function synthesizeGeminiSpeechWav(params) {
     header.writeUInt32LE(rawBuffer.length, 40);
     finalWav = Buffer.concat([header, rawBuffer]);
   }
-  await fs.mkdir(path.dirname(params.outputWavPath), { recursive: true });
+  await fs2.mkdir(path2.dirname(params.outputWavPath), { recursive: true });
   const rawTmpPath = `${params.outputWavPath}.raw.wav`;
-  await fs.writeFile(rawTmpPath, finalWav);
+  await fs2.writeFile(rawTmpPath, finalWav);
   try {
     await execFileAsync(
       "ffmpeg",
@@ -576,14 +674,14 @@ async function synthesizeGeminiSpeechWav(params) {
       ],
       { timeout: 15e3 }
     );
-    await fs.unlink(rawTmpPath).catch(() => {
+    await fs2.unlink(rawTmpPath).catch(() => {
     });
   } catch {
-    await fs.rename(rawTmpPath, params.outputWavPath).catch(async () => {
-      await fs.writeFile(params.outputWavPath, finalWav);
+    await fs2.rename(rawTmpPath, params.outputWavPath).catch(async () => {
+      await fs2.writeFile(params.outputWavPath, finalWav);
     });
   }
-  const stat = await fs.stat(params.outputWavPath).catch(() => ({ size: finalWav.length }));
+  const stat = await fs2.stat(params.outputWavPath).catch(() => ({ size: finalWav.length }));
   return {
     wavPath: params.outputWavPath,
     byteLength: stat.size,
@@ -592,7 +690,7 @@ async function synthesizeGeminiSpeechWav(params) {
 }
 async function transcribeUploadedAudio(params) {
   const ai = getAiClient(params.geminiApiKey);
-  const raw = await fs.readFile(params.audioFilePath);
+  const raw = await fs2.readFile(params.audioFilePath);
   const b64 = raw.toString("base64");
   const safeMime = params.mimeType && params.mimeType.startsWith("audio/") ? params.mimeType : "audio/wav";
   try {
@@ -628,8 +726,8 @@ async function transcribeUploadedAudio(params) {
 }
 async function generatePremiumVeoClip(params) {
   const ai = getAiClient(params.geminiApiKey);
-  const imgBuf = await fs.readFile(params.portraitImagePath);
-  const ext = path.extname(params.portraitImagePath).toLowerCase();
+  const imgBuf = await fs2.readFile(params.portraitImagePath);
+  const ext = path2.extname(params.portraitImagePath).toLowerCase();
   const mimeType = ext === ".png" ? "image/png" : "image/jpeg";
   const clampedSec = Math.max(3, Math.min(Math.round(params.durationSec || 6), 10));
   const interaction = await ai.interactions.create(
@@ -663,15 +761,15 @@ async function generatePremiumVeoClip(params) {
     throw new Error("Gemini Omni / Veo did not return a video payload.");
   }
   const videoBuffer = Buffer.from(videoPart.data, "base64");
-  await fs.mkdir(path.dirname(params.outputRawMp4Path), { recursive: true });
-  await fs.writeFile(params.outputRawMp4Path, videoBuffer);
+  await fs2.mkdir(path2.dirname(params.outputRawMp4Path), { recursive: true });
+  await fs2.writeFile(params.outputRawMp4Path, videoBuffer);
   return { rawVideoPath: params.outputRawMp4Path };
 }
 
 // server/media.ts
 import { execFile as execFile2, spawn } from "node:child_process";
-import fs2 from "node:fs/promises";
-import path2 from "node:path";
+import fs3 from "node:fs/promises";
+import path3 from "node:path";
 import { promisify as promisify2 } from "node:util";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 var execFileAsync2 = promisify2(execFile2);
@@ -730,7 +828,7 @@ async function getMediaDurationSec(filePath) {
   }
 }
 async function synthesizeAmbientStudioWav(params) {
-  await fs2.mkdir(path2.dirname(params.outputWavPath), { recursive: true });
+  await fs3.mkdir(path3.dirname(params.outputWavPath), { recursive: true });
   const dur = Math.max(4, Math.min(45, Math.round(params.durationSec || 8)));
   await execFileAsync2(
     "ffmpeg",
@@ -846,7 +944,7 @@ function segmentConversationalPhrases(rawText, preset, naturalPauses) {
   return phrases.length > 0 ? phrases : [{ text: cleaned, pauseAfterMs: 45 }];
 }
 async function synthesizeEdgeNeuralSpeechWav(params) {
-  await fs2.mkdir(path2.dirname(params.outputWavPath), { recursive: true });
+  await fs3.mkdir(path3.dirname(params.outputWavPath), { recursive: true });
   const voiceUsed = ALLOWED_FREE_HINDI_VOICES.includes(params.voiceIdentity) ? params.voiceIdentity : params.language === "English" ? "en-US-AvaMultilingualNeural" : "en-US-AndrewMultilingualNeural";
   const preset = params.prosodyPreset || "warm_storyteller";
   const presetDefaults = preset === "calm_mentor" ? { pace: 1, warmth: "warm" } : preset === "lively_creator" ? { pace: 1.15, warmth: "bright" } : preset === "friendly_explainer" ? { pace: 1.1, warmth: "natural" } : { pace: 1.05, warmth: "warm" };
@@ -905,7 +1003,7 @@ async function synthesizeEdgeNeuralSpeechWav(params) {
     throw new Error("Free Neural Hindi TTS returned insufficient audio.");
   }
   const tmpPcm = `${params.outputWavPath}.tmp.pcm`;
-  await fs2.writeFile(tmpPcm, combinedPcm);
+  await fs3.writeFile(tmpPcm, combinedPcm);
   try {
     await execFileAsync2(
       "ffmpeg",
@@ -932,10 +1030,10 @@ async function synthesizeEdgeNeuralSpeechWav(params) {
       { timeout: 25e3 }
     );
   } finally {
-    await fs2.unlink(tmpPcm).catch(() => {
+    await fs3.unlink(tmpPcm).catch(() => {
     });
   }
-  const stat = await fs2.stat(params.outputWavPath);
+  const stat = await fs3.stat(params.outputWavPath);
   return {
     wavPath: params.outputWavPath,
     voiceUsed,
@@ -983,8 +1081,8 @@ function dimensionsForAspect(aspectRatio) {
 }
 async function renderTwinVideoFFmpeg(opts) {
   const start = Date.now();
-  await fs2.mkdir(path2.dirname(opts.outputVideoPath), { recursive: true });
-  await fs2.mkdir(path2.dirname(opts.outputThumbPath), { recursive: true });
+  await fs3.mkdir(path3.dirname(opts.outputVideoPath), { recursive: true });
+  await fs3.mkdir(path3.dirname(opts.outputThumbPath), { recursive: true });
   const { w, h } = dimensionsForAspect(opts.aspectRatio);
   const speed = Math.max(0.75, Math.min(1.35, Number(opts.speakingSpeed) || 1));
   let targetDuration = Math.max(MIN_VIDEO_DURATION_SEC, Math.min(opts.durationSec || MIN_VIDEO_DURATION_SEC, 120));
@@ -1002,7 +1100,7 @@ async function renderTwinVideoFFmpeg(opts) {
   for (const p of [opts.portraitPath, ...opts.sceneImagePaths || []]) {
     if (p && !/\.(mp4|mov|webm)$/i.test(p) && !uniqueImages.includes(p)) {
       try {
-        await fs2.access(p);
+        await fs3.access(p);
         uniqueImages.push(p);
       } catch {
       }
@@ -1012,7 +1110,7 @@ async function renderTwinVideoFFmpeg(opts) {
   for (const p of opts.sceneBackgroundPaths || []) {
     if (p && !/\.(mp4|mov|webm)$/i.test(p) && !bgImages.includes(p)) {
       try {
-        await fs2.access(p);
+        await fs3.access(p);
         bgImages.push(p);
       } catch {
       }
@@ -1292,8 +1390,8 @@ async function renderTwinVideoFFmpeg(opts) {
 }
 async function transcodeUploadedVideoFFmpeg(opts) {
   const start = Date.now();
-  await fs2.mkdir(path2.dirname(opts.outputVideoPath), { recursive: true });
-  await fs2.mkdir(path2.dirname(opts.outputThumbPath), { recursive: true });
+  await fs3.mkdir(path3.dirname(opts.outputVideoPath), { recursive: true });
+  await fs3.mkdir(path3.dirname(opts.outputThumbPath), { recursive: true });
   const probedVideoDur = await getMediaDurationSec(opts.inputMediaPath);
   const fullDur = Math.max(MIN_VIDEO_DURATION_SEC, probedVideoDur || opts.targetDurationSec || MIN_VIDEO_DURATION_SEC);
   const args = ["-y", "-i", opts.inputMediaPath];
@@ -1339,8 +1437,8 @@ async function transcodeUploadedVideoFFmpeg(opts) {
 }
 async function muxAudioAndWatermarkOnVideoFFmpeg(opts) {
   const start = Date.now();
-  await fs2.mkdir(path2.dirname(opts.outputVideoPath), { recursive: true });
-  await fs2.mkdir(path2.dirname(opts.outputThumbPath), { recursive: true });
+  await fs3.mkdir(path3.dirname(opts.outputVideoPath), { recursive: true });
+  await fs3.mkdir(path3.dirname(opts.outputThumbPath), { recursive: true });
   const drawtextSupported = await hasDrawtextFilter();
   const args = ["-y", "-i", opts.sourceVideoPath];
   if (opts.audioPath) {
@@ -1389,21 +1487,40 @@ async function muxAudioAndWatermarkOnVideoFFmpeg(opts) {
 }
 
 // server/store.ts
-import crypto from "node:crypto";
-import fs3 from "node:fs/promises";
-import path3 from "node:path";
-var DATA_ROOT = path3.resolve(process.cwd(), "data");
-var SESSIONS_DIR = path3.join(DATA_ROOT, "sessions");
-var UPLOADS_DIR = path3.join(DATA_ROOT, "uploads");
-var AUDIO_DIR = path3.join(DATA_ROOT, "audio");
-var VIDEOS_DIR = path3.join(DATA_ROOT, "videos");
-var COVERS_DIR = path3.join(DATA_ROOT, "covers");
-var DEMO_ASSETS_DIR = path3.join(DATA_ROOT, "demo-assets");
-var LIVE_DB_PATH = path3.join(DATA_ROOT, "live-workspace.json");
-var DEMO_DB_PATH = path3.join(DATA_ROOT, "demo-workspace.json");
+import crypto2 from "node:crypto";
+import fs4 from "node:fs/promises";
+import path4 from "node:path";
+var DATA_ROOT2 = path4.resolve(process.cwd(), "data");
+var SESSIONS_DIR = path4.join(DATA_ROOT2, "sessions");
+var UPLOADS_DIR = path4.join(DATA_ROOT2, "uploads");
+var AUDIO_DIR = path4.join(DATA_ROOT2, "audio");
+var VIDEOS_DIR = path4.join(DATA_ROOT2, "videos");
+var COVERS_DIR = path4.join(DATA_ROOT2, "covers");
+var DEMO_ASSETS_DIR = path4.join(DATA_ROOT2, "demo-assets");
+var LIVE_DB_PATH = path4.join(DATA_ROOT2, "live-workspace.json");
+var DEMO_DB_PATH = path4.join(DATA_ROOT2, "demo-workspace.json");
+var workspaceWriteQueues = /* @__PURE__ */ new Map();
+function serializeWorkspaceWrite(targetPath, fn) {
+  const prev = workspaceWriteQueues.get(targetPath) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  workspaceWriteQueues.set(
+    targetPath,
+    next.then(
+      () => void 0,
+      () => void 0
+    )
+  );
+  return next;
+}
+async function writeJsonAtomic(targetPath, payload) {
+  await fs4.mkdir(path4.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  await fs4.writeFile(tmpPath, JSON.stringify(payload, null, 2), { mode: 384 });
+  await fs4.rename(tmpPath, targetPath);
+}
 function resolveWorkspacePath(mode, sessionId) {
   if (sessionId && /^[a-zA-Z0-9_-]{8,64}$/.test(sessionId)) {
-    return path3.join(SESSIONS_DIR, `${mode}_${sessionId}.json`);
+    return path4.join(SESSIONS_DIR, `${mode}_${sessionId}.json`);
   }
   return mode === "demo" ? DEMO_DB_PATH : LIVE_DB_PATH;
 }
@@ -2000,7 +2117,7 @@ function createInitialLiveState(geminiOk, ffmpegOk) {
       aiDisclosureDefault: true,
       watermarkText: "AI DIGITAL TWIN \xB7 AUTHORIZED LIKENESS",
       sessionLockEnabled: false,
-      creatorEmail: "Samymehra071213@gmail.com",
+      creatorEmail: "",
       rssFeeds: defaultRssFeeds()
     },
     capabilities: {
@@ -2433,7 +2550,7 @@ function createInitialDemoState(geminiOk, ffmpegOk) {
       aiDisclosureDefault: true,
       watermarkText: "AI DIGITAL TWIN \xB7 AUTHORIZED LIKENESS",
       sessionLockEnabled: false,
-      creatorEmail: "Samymehra071213@gmail.com",
+      creatorEmail: "demo-creator@example.com",
       rssFeeds: defaultRssFeeds()
     },
     capabilities: {
@@ -2443,64 +2560,64 @@ function createInitialDemoState(geminiOk, ffmpegOk) {
   };
 }
 async function copyDemoImagesIfNeeded() {
-  await fs3.mkdir(DEMO_ASSETS_DIR, { recursive: true });
-  const imgDir = path3.resolve(process.cwd(), "src", "assets", "images");
+  await fs4.mkdir(DEMO_ASSETS_DIR, { recursive: true });
+  const imgDir = path4.resolve(process.cwd(), "src", "assets", "images");
   try {
-    const files = await fs3.readdir(imgDir);
+    const files = await fs4.readdir(imgDir);
     const frontFile = files.find((f) => f.startsWith("twin_portrait_front"));
     const talkFile = files.find((f) => f.startsWith("twin_portrait_talking"));
     const bannerFile = files.find((f) => f.startsWith("studio_editorial_banner"));
     if (frontFile) {
-      await fs3.copyFile(path3.join(imgDir, frontFile), path3.join(DEMO_ASSETS_DIR, "twin_portrait_front.jpg"));
+      await fs4.copyFile(path4.join(imgDir, frontFile), path4.join(DEMO_ASSETS_DIR, "twin_portrait_front.jpg"));
     }
     if (talkFile) {
-      await fs3.copyFile(path3.join(imgDir, talkFile), path3.join(DEMO_ASSETS_DIR, "twin_portrait_talking.jpg"));
+      await fs4.copyFile(path4.join(imgDir, talkFile), path4.join(DEMO_ASSETS_DIR, "twin_portrait_talking.jpg"));
     }
     if (bannerFile) {
-      await fs3.copyFile(path3.join(imgDir, bannerFile), path3.join(DEMO_ASSETS_DIR, "studio_editorial_banner.jpg"));
+      await fs4.copyFile(path4.join(imgDir, bannerFile), path4.join(DEMO_ASSETS_DIR, "studio_editorial_banner.jpg"));
     }
   } catch {
   }
 }
 async function ensureInitialized() {
   await Promise.all([
-    fs3.mkdir(DATA_ROOT, { recursive: true }),
-    fs3.mkdir(SESSIONS_DIR, { recursive: true }),
-    fs3.mkdir(UPLOADS_DIR, { recursive: true }),
-    fs3.mkdir(AUDIO_DIR, { recursive: true }),
-    fs3.mkdir(VIDEOS_DIR, { recursive: true }),
-    fs3.mkdir(COVERS_DIR, { recursive: true }),
+    fs4.mkdir(DATA_ROOT2, { recursive: true }),
+    fs4.mkdir(SESSIONS_DIR, { recursive: true }),
+    fs4.mkdir(UPLOADS_DIR, { recursive: true }),
+    fs4.mkdir(AUDIO_DIR, { recursive: true }),
+    fs4.mkdir(VIDEOS_DIR, { recursive: true }),
+    fs4.mkdir(COVERS_DIR, { recursive: true }),
     copyDemoImagesIfNeeded()
   ]);
   const geminiOk = isGeminiConfigured();
   const ffmpegOk = await checkFfmpegAvailable();
   try {
-    await fs3.access(LIVE_DB_PATH);
+    await fs4.access(LIVE_DB_PATH);
   } catch {
-    await fs3.writeFile(LIVE_DB_PATH, JSON.stringify(createInitialLiveState(geminiOk, ffmpegOk), null, 2));
+    await fs4.writeFile(LIVE_DB_PATH, JSON.stringify(createInitialLiveState(geminiOk, ffmpegOk), null, 2));
   }
   try {
-    await fs3.access(DEMO_DB_PATH);
+    await fs4.access(DEMO_DB_PATH);
   } catch {
-    await fs3.writeFile(DEMO_DB_PATH, JSON.stringify(createInitialDemoState(geminiOk, ffmpegOk), null, 2));
+    await fs4.writeFile(DEMO_DB_PATH, JSON.stringify(createInitialDemoState(geminiOk, ffmpegOk), null, 2));
   }
   if (ffmpegOk) {
     void preRenderDemoVideos();
   }
 }
 async function preRenderDemoVideos() {
-  const portraitFront = path3.join(DEMO_ASSETS_DIR, "twin_portrait_front.jpg");
-  const portraitTalking = path3.join(DEMO_ASSETS_DIR, "twin_portrait_talking.jpg");
-  const studioBanner = path3.join(DEMO_ASSETS_DIR, "studio_editorial_banner.jpg");
-  const reelOut = path3.join(VIDEOS_DIR, "demo_reel_portrait.mp4");
-  const reelThumb = path3.join(COVERS_DIR, "demo_reel_portrait.jpg");
-  const wideOut = path3.join(VIDEOS_DIR, "demo_presenter_wide.mp4");
-  const wideThumb = path3.join(COVERS_DIR, "demo_presenter_wide.jpg");
-  const markerPath = path3.join(VIDEOS_DIR, ".demo_v3_hindi_30s");
+  const portraitFront = path4.join(DEMO_ASSETS_DIR, "twin_portrait_front.jpg");
+  const portraitTalking = path4.join(DEMO_ASSETS_DIR, "twin_portrait_talking.jpg");
+  const studioBanner = path4.join(DEMO_ASSETS_DIR, "studio_editorial_banner.jpg");
+  const reelOut = path4.join(VIDEOS_DIR, "demo_reel_portrait.mp4");
+  const reelThumb = path4.join(COVERS_DIR, "demo_reel_portrait.jpg");
+  const wideOut = path4.join(VIDEOS_DIR, "demo_presenter_wide.mp4");
+  const wideThumb = path4.join(COVERS_DIR, "demo_presenter_wide.jpg");
+  const markerPath = path4.join(VIDEOS_DIR, ".demo_v3_hindi_30s");
   try {
-    await fs3.access(markerPath);
-    await fs3.access(reelOut);
-    await fs3.access(wideOut);
+    await fs4.access(markerPath);
+    await fs4.access(reelOut);
+    await fs4.access(wideOut);
     return;
   } catch {
   }
@@ -2512,10 +2629,10 @@ async function preRenderDemoVideos() {
   const hindiReelScript = "\u0938\u0940\u0927\u0947 \u092A\u0949\u0907\u0902\u091F \u092A\u0930 \u0906\u0924\u0947 \u0939\u0948\u0902\u0964 \u0906\u092A\u0915\u0940 \u0930\u0940\u0932 \u0932\u094B\u0917 \u0926\u094B \u0938\u0947\u0915\u0902\u0921 \u092E\u0947\u0902 \u0938\u094D\u0915\u094D\u0930\u0949\u0932 \u0915\u094D\u092F\u094B\u0902 \u0915\u0930 \u0926\u0947\u0924\u0947 \u0939\u0948\u0902? \u091C\u093C\u094D\u092F\u093E\u0926\u093E\u0924\u0930 \u0915\u094D\u0930\u093F\u090F\u091F\u0930\u094D\u0938 \u092E\u0939\u0902\u0917\u0947 \u0915\u0948\u092E\u0930\u0947 \u0914\u0930 \u0932\u093E\u0907\u091F\u093F\u0902\u0917 \u0938\u0947\u091F\u0905\u092A \u092A\u0930 \u0918\u0902\u091F\u094B\u0902 \u0916\u0930\u094D\u091A \u0915\u0930\u0924\u0947 \u0939\u0948\u0902, \u0932\u0947\u0915\u093F\u0928 \u0905\u0938\u0932\u0940 \u092B\u0930\u094D\u0915 \u0938\u093E\u092B\u093C \u0935\u093F\u091A\u093E\u0930 \u0914\u0930 \u092A\u094D\u0930\u093E\u0915\u0943\u0924\u093F\u0915 \u0939\u093F\u0902\u0926\u0940 \u0938\u094D\u091F\u094B\u0930\u0940\u091F\u0947\u0932\u093F\u0902\u0917 \u0938\u0947 \u092A\u0921\u093C\u0924\u093E \u0939\u0948\u0964 \u091C\u092C \u0906\u092A\u0915\u093E \u0921\u093F\u091C\u093F\u091F\u0932 \u091F\u094D\u0935\u093F\u0928 \u0906\u092A\u0915\u0940 \u0905\u092A\u0928\u0940 \u0936\u0948\u0932\u0940, \u0938\u0939\u0940 \u0935\u093F\u0930\u093E\u092E \u0914\u0930 \u0938\u094D\u092A\u0937\u094D\u091F \u0909\u091A\u094D\u091A\u093E\u0930\u0923 \u0915\u0947 \u0938\u093E\u0925 \u0915\u092E \u0938\u0947 \u0915\u092E \u0924\u0940\u0938 \u0938\u0947\u0915\u0902\u0921 \u0924\u0915 \u090F\u0915 \u0920\u094B\u0938 \u0906\u0907\u0921\u093F\u092F\u093E \u0938\u092E\u091D\u093E\u0924\u093E \u0939\u0948, \u0924\u094B \u0926\u0930\u094D\u0936\u0915 \u0905\u0902\u0924 \u0924\u0915 \u091C\u0941\u0921\u093C\u0947 \u0930\u0939\u0924\u0947 \u0939\u0948\u0902\u0964";
   const wideEnglishScript = "Every creator digital twin should begin with verified biometric consent, transparent provenance watermarking, and genuine editorial perspective. Instead of burning hours on repetitive camera setups, structured thirty-second explainers combine multi-angle motion choreography, synchronized audio waveforms, and multilingual accessibility while keeping cost and quality transparent.";
   try {
-    await fs3.access(portraitFront);
+    await fs4.access(portraitFront);
     let reelAudioPath;
     try {
-      const wavPath = path3.join(AUDIO_DIR, "demo_reel_voice.wav");
+      const wavPath = path4.join(AUDIO_DIR, "demo_reel_voice.wav");
       await synthesizeEdgeNeuralSpeechWav({
         text: hindiReelScript,
         voiceIdentity: "hi-IN-MadhurNeural",
@@ -2527,7 +2644,7 @@ async function preRenderDemoVideos() {
     } catch {
       if (isGeminiConfigured()) {
         try {
-          const wavPath = path3.join(AUDIO_DIR, "demo_reel_voice.wav");
+          const wavPath = path4.join(AUDIO_DIR, "demo_reel_voice.wav");
           await synthesizeGeminiSpeechWav({
             text: "Seedha point pe aate hain. Aapki reel log do second mein scroll kyun karte hain? Kyunki camera se zyada clarity aur natural Hinglish storytelling matter karti hai. Kam se kam tees second tak ek clear idea deliver karein.",
             provider: "gemini_lite_tts",
@@ -2563,10 +2680,10 @@ async function preRenderDemoVideos() {
   } catch {
   }
   try {
-    await fs3.access(portraitTalking);
+    await fs4.access(portraitTalking);
     let wideAudioPath;
     try {
-      const wavPath = path3.join(AUDIO_DIR, "demo_wide_voice.wav");
+      const wavPath = path4.join(AUDIO_DIR, "demo_wide_voice.wav");
       await synthesizeEdgeNeuralSpeechWav({
         text: wideEnglishScript,
         voiceIdentity: "en-IN-PrabhatNeural",
@@ -2578,7 +2695,7 @@ async function preRenderDemoVideos() {
     } catch {
       if (isGeminiConfigured()) {
         try {
-          const wavPath = path3.join(AUDIO_DIR, "demo_wide_voice.wav");
+          const wavPath = path4.join(AUDIO_DIR, "demo_wide_voice.wav");
           await synthesizeGeminiSpeechWav({
             text: wideEnglishScript,
             provider: "gemini_flash_tts",
@@ -2614,7 +2731,7 @@ async function preRenderDemoVideos() {
   } catch {
   }
   try {
-    const raw = await fs3.readFile(DEMO_DB_PATH, "utf8");
+    const raw = await fs4.readFile(DEMO_DB_PATH, "utf8");
     const demoState = JSON.parse(raw);
     const v1 = demoState.videos.find((v) => v.id === "demo_video_1");
     if (v1) {
@@ -2636,22 +2753,183 @@ async function preRenderDemoVideos() {
       v2.actualCostUsd = 0;
       v2.provenanceNote = wideSpoken ? "Free Indian Neural Voice (Prabhat) + 6-Shot FFmpeg Motion Director ($0.00)" : "6-Shot FFmpeg Motion Director \xB7 Minimum 30s Demo ($0.00)";
     }
-    await fs3.writeFile(DEMO_DB_PATH, JSON.stringify(demoState, null, 2));
-    await fs3.writeFile(markerPath, (/* @__PURE__ */ new Date()).toISOString());
+    await fs4.writeFile(DEMO_DB_PATH, JSON.stringify(demoState, null, 2));
+    await fs4.writeFile(markerPath, (/* @__PURE__ */ new Date()).toISOString());
   } catch {
+  }
+}
+function inferAssetCategoryFromFace(cat, mime) {
+  if (cat === "reference_video" || mime.startsWith("video/")) return "reference_video";
+  return "face_photo";
+}
+function syncWorkspaceAssets(state) {
+  const existing = Array.isArray(state.assets) ? [...state.assets] : [];
+  const byLinkedOrId = /* @__PURE__ */ new Map();
+  for (const item of existing) {
+    byLinkedOrId.set(item.linkedTwinId || item.id, item);
+  }
+  const owner = state.twin.personality.creatorName || (state.mode === "demo" ? "Demo Creator" : "Creator");
+  const consentOk = Boolean(state.twin.consent?.attested);
+  for (const face of state.twin.faceAssets || []) {
+    const key = `face:${face.id}`;
+    if (!byLinkedOrId.has(key) && !byLinkedOrId.has(face.id)) {
+      const rec = {
+        id: `ast_${face.id}`,
+        linkedTwinId: key,
+        category: inferAssetCategoryFromFace(face.category, face.mimeType),
+        title: face.label,
+        url: face.url,
+        mimeType: face.mimeType,
+        filename: face.filename,
+        sizeBytes: face.sizeBytes,
+        sha256: `legacy_${face.id}`,
+        width: face.width,
+        height: face.height,
+        faceCategory: face.category,
+        ownerName: owner,
+        sourceType: "user_upload",
+        licenseLabel: "Creator Owned Biometric / Reference Asset",
+        commercialUsePermitted: true,
+        attributionRequired: false,
+        consentAttested: consentOk,
+        usedInVideoIds: [],
+        createdAt: face.uploadedAt,
+        updatedAt: face.uploadedAt
+      };
+      byLinkedOrId.set(key, rec);
+    } else {
+      const cur = byLinkedOrId.get(key) || byLinkedOrId.get(face.id);
+      cur.consentAttested = consentOk;
+    }
+  }
+  for (const voice of state.twin.voiceSamples || []) {
+    const key = `voice:${voice.id}`;
+    if (!byLinkedOrId.has(key) && !byLinkedOrId.has(voice.id)) {
+      const rec = {
+        id: `ast_${voice.id}`,
+        linkedTwinId: key,
+        category: "voice_sample",
+        title: voice.label,
+        url: voice.url,
+        mimeType: voice.mimeType,
+        filename: voice.filename,
+        sizeBytes: voice.sizeBytes,
+        sha256: `legacy_${voice.id}`,
+        durationSec: voice.durationSec,
+        language: voice.language,
+        ownerName: owner,
+        sourceType: "user_upload",
+        licenseLabel: "Creator Owned Voice Sample",
+        commercialUsePermitted: true,
+        attributionRequired: false,
+        consentAttested: consentOk,
+        usedInVideoIds: [],
+        createdAt: voice.uploadedAt,
+        updatedAt: voice.uploadedAt
+      };
+      byLinkedOrId.set(key, rec);
+    } else {
+      const cur = byLinkedOrId.get(key) || byLinkedOrId.get(voice.id);
+      cur.consentAttested = consentOk;
+    }
+  }
+  for (const vid of state.videos || []) {
+    if (vid.status !== "completed") continue;
+    const vKey = `video:${vid.id}`;
+    if (!byLinkedOrId.has(vKey)) {
+      byLinkedOrId.set(vKey, {
+        id: `ast_${vid.id}`,
+        linkedTwinId: vKey,
+        category: "rendered_video",
+        title: vid.title,
+        url: vid.videoUrl,
+        mimeType: "video/mp4",
+        filename: path4.basename(vid.videoUrl || `${vid.id}.mp4`),
+        sizeBytes: 0,
+        sha256: `render_${vid.id}`,
+        durationSec: vid.durationSec,
+        language: vid.language,
+        ownerName: owner,
+        sourceType: "studio_render",
+        licenseLabel: "REALM Studio Rendered Export",
+        commercialUsePermitted: true,
+        attributionRequired: false,
+        consentAttested: consentOk || vid.presenterMode === "faceless_broll",
+        usedInVideoIds: [vid.id],
+        createdAt: vid.createdAt,
+        updatedAt: vid.createdAt
+      });
+    }
+    if (vid.thumbnailUrl) {
+      const tKey = `thumb:${vid.id}`;
+      if (!byLinkedOrId.has(tKey)) {
+        byLinkedOrId.set(tKey, {
+          id: `ast_thumb_${vid.id}`,
+          linkedTwinId: tKey,
+          category: "thumbnail",
+          title: `${vid.title} Poster`,
+          url: vid.thumbnailUrl,
+          mimeType: "image/jpeg",
+          filename: path4.basename(vid.thumbnailUrl),
+          sizeBytes: 0,
+          sha256: `thumb_${vid.id}`,
+          ownerName: owner,
+          sourceType: "studio_render",
+          licenseLabel: "REALM Studio Generated Cover",
+          commercialUsePermitted: true,
+          attributionRequired: false,
+          consentAttested: true,
+          usedInVideoIds: [vid.id],
+          createdAt: vid.createdAt,
+          updatedAt: vid.createdAt
+        });
+      }
+    }
+  }
+  const next = Array.from(byLinkedOrId.values()).sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+  state.assets = next;
+  return next;
+}
+async function encryptWorkspaceSecretsClone(state) {
+  const cloned = structuredClone(state);
+  if (Array.isArray(cloned.integrations)) {
+    for (const conn of cloned.integrations) {
+      if (conn.apiToken && !isEncryptedSecret(conn.apiToken)) {
+        conn.apiToken = await encryptSecretValue(conn.apiToken);
+      }
+    }
+  }
+  if (Array.isArray(cloned.youtubeConnections)) {
+    for (const yt of cloned.youtubeConnections) {
+      if (yt.encryptedRefreshToken && !isEncryptedSecret(yt.encryptedRefreshToken)) {
+        yt.encryptedRefreshToken = await encryptSecretValue(yt.encryptedRefreshToken);
+      }
+    }
+  }
+  return cloned;
+}
+async function decryptWorkspaceSecretsInPlace(state) {
+  if (Array.isArray(state.integrations)) {
+    for (const conn of state.integrations) {
+      if (conn.apiToken && isEncryptedSecret(conn.apiToken)) {
+        conn.apiToken = await decryptSecretSafe(conn.apiToken);
+      }
+    }
   }
 }
 async function readWorkspace(mode, sessionId) {
   const target = resolveWorkspacePath(mode, sessionId);
   let raw;
   try {
-    raw = await fs3.readFile(target, "utf8");
+    raw = await fs4.readFile(target, "utf8");
   } catch {
     const geminiOk = isGeminiConfigured();
     const ffmpegOk = await checkFfmpegAvailable();
     if (mode === "demo") {
       try {
-        const seedRaw = await fs3.readFile(DEMO_DB_PATH, "utf8");
+        const seedRaw = await fs4.readFile(DEMO_DB_PATH, "utf8");
         const seedState = JSON.parse(seedRaw);
         seedState.integrations = seedState.integrations.map((item) => {
           if (item.endpointUrl?.startsWith("server://") || item.endpointUrl?.startsWith("local://") || item.endpointUrl?.startsWith("free://") || item.endpointUrl?.startsWith("browser://")) {
@@ -2666,26 +2944,33 @@ async function readWorkspace(mode, sessionId) {
             lastTestResult: void 0
           };
         });
-        await fs3.mkdir(path3.dirname(target), { recursive: true });
-        await fs3.writeFile(target, JSON.stringify(seedState, null, 2));
+        await serializeWorkspaceWrite(target, () => writeJsonAtomic(target, seedState));
         raw = JSON.stringify(seedState);
       } catch {
         const freshDemo = createInitialDemoState(geminiOk, ffmpegOk);
-        await fs3.mkdir(path3.dirname(target), { recursive: true });
-        await fs3.writeFile(target, JSON.stringify(freshDemo, null, 2));
+        await serializeWorkspaceWrite(target, () => writeJsonAtomic(target, freshDemo));
         raw = JSON.stringify(freshDemo);
       }
     } else {
       const freshLive = createInitialLiveState(geminiOk, ffmpegOk);
-      await fs3.mkdir(path3.dirname(target), { recursive: true });
-      await fs3.writeFile(target, JSON.stringify(freshLive, null, 2));
+      await serializeWorkspaceWrite(target, () => writeJsonAtomic(target, freshLive));
       raw = JSON.stringify(freshLive);
     }
   }
   const parsed = JSON.parse(raw);
   parsed.mode = mode;
+  await decryptWorkspaceSecretsInPlace(parsed);
+  if (parsed.settings?.creatorEmail && parsed.settings.creatorEmail.toLowerCase() === "samymehra071213@gmail.com") {
+    parsed.settings.creatorEmail = mode === "demo" ? "demo-creator@example.com" : "";
+  }
   if (!Array.isArray(parsed.onlineIdeas) || mode === "demo" && parsed.onlineIdeas.length === 0) {
     parsed.onlineIdeas = mode === "demo" ? defaultDemoOnlineIdeas() : [];
+  }
+  if (!Array.isArray(parsed.youtubeConnections)) {
+    parsed.youtubeConnections = [];
+  }
+  if (!Array.isArray(parsed.youtubePublishSessions)) {
+    parsed.youtubePublishSessions = [];
   }
   if (!parsed.twin.personality.preferredVoiceProvider) {
     parsed.twin.personality.preferredVoiceProvider = "free_hindi_neural";
@@ -2760,28 +3045,30 @@ async function readWorkspace(mode, sessionId) {
       existingBm.providerName = bm.providerName;
     }
   }
+  syncWorkspaceAssets(parsed);
   return parsed;
 }
 async function writeWorkspace(mode, state, sessionId) {
   const target = resolveWorkspacePath(mode, sessionId);
   state.mode = mode;
   state.twin.readiness = computeReadiness(state.twin);
-  await fs3.mkdir(path3.dirname(target), { recursive: true });
-  await fs3.writeFile(target, JSON.stringify(state, null, 2));
+  syncWorkspaceAssets(state);
+  const encryptedCopy = await encryptWorkspaceSecretsClone(state);
+  await serializeWorkspaceWrite(target, () => writeJsonAtomic(target, encryptedCopy));
   return state;
 }
 async function resetLiveWorkspace(sessionId) {
   const geminiOk = isGeminiConfigured();
   const ffmpegOk = await checkFfmpegAvailable();
   const fresh = createInitialLiveState(geminiOk, ffmpegOk);
+  syncWorkspaceAssets(fresh);
   const target = resolveWorkspacePath("live", sessionId);
-  await fs3.mkdir(path3.dirname(target), { recursive: true });
-  await fs3.writeFile(target, JSON.stringify(fresh, null, 2));
+  await serializeWorkspaceWrite(target, () => writeJsonAtomic(target, fresh));
   return fresh;
 }
 function appendAuditLog(state, entry) {
   state.auditLogs.unshift({
-    id: `aud_${crypto.randomUUID().slice(0, 8)}`,
+    id: `aud_${crypto2.randomUUID().slice(0, 8)}`,
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
     ...entry
   });
@@ -3174,12 +3461,1113 @@ function selectFallbackTemplatesForScript(mood, prodStyle) {
 }
 
 // server/visualDirector.ts
-import crypto2 from "node:crypto";
-import fs4 from "node:fs/promises";
-import path4 from "node:path";
+import crypto4 from "node:crypto";
+import fs6 from "node:fs/promises";
+import path6 from "node:path";
 import { GoogleGenAI as GoogleGenAI2, ThinkingLevel as ThinkingLevel2, Type as Type2 } from "@google/genai";
-var SCENE_CACHE_DIR = path4.resolve(process.cwd(), "data", "scene-cache");
-var PUBLIC_CAST_DIR = path4.resolve(process.cwd(), "public", "cast");
+
+// server/networkGuard.ts
+import dns2 from "node:dns/promises";
+import net2 from "node:net";
+
+// server/footageProviders.ts
+import { execFile as execFile3 } from "node:child_process";
+import crypto3 from "node:crypto";
+import dns from "node:dns/promises";
+import fs5 from "node:fs/promises";
+import net from "node:net";
+import path5 from "node:path";
+import { promisify as promisify3 } from "node:util";
+var execFileAsync3 = promisify3(execFile3);
+var FOOTAGE_CACHE_ROOT = path5.resolve(process.cwd(), "data", "footage-cache");
+var QUERY_CACHE_TTL_MS = 24 * 60 * 60 * 1e3;
+var MAX_VIDEO_DOWNLOAD_BYTES = 24 * 1024 * 1024;
+var MAX_CACHE_CLIPS = 160;
+var DNS_CACHE_TTL_MS = 60 * 1e3;
+var SAFE_DNS_CACHE = /* @__PURE__ */ new Map();
+var ALLOWED_API_HOSTS = /* @__PURE__ */ new Set(["api.pexels.com", "pixabay.com"]);
+var ALLOWED_MEDIA_HOST_PATTERNS = [
+  /^videos\.pexels\.com$/i,
+  /^images\.pexels\.com$/i,
+  /^static-videos\.pexels\.com$/i,
+  /^[a-z0-9-]+\.pexels\.com$/i,
+  /^player\.vimeo\.com$/i,
+  /^[a-z0-9-]+\.vimeocdn\.com$/i,
+  /^[a-z0-9.-]+\.akamaized\.net$/i,
+  /^[a-z0-9.-]+\.cloudfront\.net$/i,
+  /^[a-z0-9.-]+\.fastly\.net$/i,
+  /^[a-z0-9.-]+\.cloudflarestream\.com$/i,
+  /^[a-z0-9.-]+\.llnwd\.net$/i,
+  /^cdn\.pixabay\.com$/i,
+  /^pixabay\.com$/i
+];
+function isPrivateOrReservedIp(ipRaw) {
+  const ip = ipRaw.replace(/^::ffff:/i, "");
+  const version = net.isIP(ip);
+  if (!version) return true;
+  if (version === 4) {
+    const parts = ip.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+    const [a, b] = parts;
+    if (a === 0) return true;
+    if (a === 10) return true;
+    if (a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  const lower = ip.toLowerCase();
+  if (lower === "::" || lower === "::1") return true;
+  if (lower.startsWith("fc") || lower.startsWith("fd")) return true;
+  if (/^fe[89ab]/i.test(lower)) return true;
+  return false;
+}
+async function validateExternalFootageUrl(rawUrl, kind, options) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid URL blocked by SSRF guard: ${rawUrl.slice(0, 80)}`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error(`Only HTTPS footage URLs are permitted (blocked ${parsed.protocol}).`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Embedded URL credentials are not permitted.");
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (net.isIP(host)) {
+    throw new Error(`Direct IP footage URLs are blocked: ${host}`);
+  }
+  if (kind === "api") {
+    if (!ALLOWED_API_HOSTS.has(host)) {
+      throw new Error(`Disallowed footage API host: ${host}`);
+    }
+  } else {
+    const allowed = ALLOWED_MEDIA_HOST_PATTERNS.some((rx) => rx.test(host));
+    if (!allowed) {
+      throw new Error(`Disallowed footage media CDN host: ${host}`);
+    }
+  }
+  if (!options?.skipDnsCheck) {
+    const cachedAt = SAFE_DNS_CACHE.get(host);
+    if (!cachedAt || Date.now() - cachedAt > DNS_CACHE_TTL_MS) {
+      const resolved = await dns.lookup(host, { all: true }).catch(() => []);
+      if (!resolved.length) {
+        throw new Error(`DNS resolution failed for footage host: ${host}`);
+      }
+      for (const entry of resolved) {
+        if (isPrivateOrReservedIp(entry.address)) {
+          throw new Error(`Blocked private/loopback address resolved for ${host}`);
+        }
+      }
+      SAFE_DNS_CACHE.set(host, Date.now());
+    }
+  }
+  return parsed;
+}
+var NonRetryableFootageError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "NonRetryableFootageError";
+  }
+};
+async function readResponseBufferWithTimeout(params) {
+  const { resp, controller, totalTimeoutMs, idleTimeoutMs, maxBytes } = params;
+  const startedAt = Date.now();
+  if (!resp.body || typeof resp.body.getReader !== "function") {
+    let timer;
+    try {
+      const buf = await Promise.race([
+        resp.arrayBuffer().then((ab) => Buffer.from(ab)),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error(`Footage download exceeded ${totalTimeoutMs}ms deadline.`));
+          }, totalTimeoutMs);
+        })
+      ]);
+      if (buf.length > maxBytes) {
+        throw new NonRetryableFootageError(
+          `Footage clip exceeded ${Math.round(maxBytes / (1024 * 1024))}MB size cap.`
+        );
+      }
+      return buf;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  while (true) {
+    const elapsed = Date.now() - startedAt;
+    const remainingTotal = totalTimeoutMs - elapsed;
+    if (remainingTotal <= 0) {
+      controller.abort();
+      await reader.cancel().catch(() => {
+      });
+      throw new Error(`Footage download exceeded ${totalTimeoutMs}ms deadline.`);
+    }
+    const stepTimeout = Math.min(idleTimeoutMs, remainingTotal);
+    let stepTimer;
+    let readRes;
+    try {
+      readRes = await Promise.race([
+        reader.read(),
+        new Promise((_, reject) => {
+          stepTimer = setTimeout(() => {
+            controller.abort();
+            reject(new Error(`Footage stream stalled for ${stepTimeout}ms.`));
+          }, stepTimeout);
+        })
+      ]);
+    } finally {
+      if (stepTimer) clearTimeout(stepTimer);
+    }
+    if (readRes.done) break;
+    if (readRes.value && readRes.value.byteLength > 0) {
+      totalBytes += readRes.value.byteLength;
+      if (totalBytes > maxBytes) {
+        controller.abort();
+        await reader.cancel().catch(() => {
+        });
+        throw new NonRetryableFootageError(
+          `Footage clip exceeded ${Math.round(maxBytes / (1024 * 1024))}MB size cap.`
+        );
+      }
+      chunks.push(Buffer.from(readRes.value));
+    }
+  }
+  return Buffer.concat(chunks, totalBytes);
+}
+async function fetchWithSafeRedirects(params) {
+  const fetcher = params.fetchFn || globalThis.fetch;
+  const maxRedirects = params.maxRedirects ?? 4;
+  let currentUrl = params.url;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    try {
+      await validateExternalFootageUrl(currentUrl, params.kind, {
+        skipDnsCheck: params.skipDnsCheck
+      });
+    } catch (err) {
+      throw new NonRetryableFootageError(err?.message || "Blocked footage URL");
+    }
+    const controller = params.externalController || new AbortController();
+    const timer = params.externalController ? void 0 : setTimeout(() => controller.abort(), params.timeoutMs ?? 12e3);
+    let resp;
+    try {
+      resp = await fetcher(currentUrl, {
+        method: "GET",
+        headers: params.headers,
+        redirect: "manual",
+        signal: controller.signal
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (resp.status >= 300 && resp.status < 400) {
+      const location = resp.headers.get("location");
+      if (!location) {
+        throw new NonRetryableFootageError(`Redirect response (${resp.status}) missing location header.`);
+      }
+      const nextUrl = new URL(location, currentUrl).toString();
+      currentUrl = nextUrl;
+      continue;
+    }
+    return resp;
+  }
+  throw new NonRetryableFootageError("Exceeded maximum safe redirect hops while fetching footage.");
+}
+async function fetchWithRetry(params) {
+  const maxRetries = params.maxRetries ?? 1;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const resp = await fetchWithSafeRedirects(params);
+      if (resp.status === 400 || resp.status === 401 || resp.status === 403 || resp.status === 404) {
+        return resp;
+      }
+      if (resp.status === 429 || resp.status >= 500) {
+        if (attempt < maxRetries) {
+          const delayMs = 300 * Math.pow(2, attempt);
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
+        }
+      }
+      return resp;
+    } catch (err) {
+      if (err instanceof NonRetryableFootageError) {
+        throw err;
+      }
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      if (attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 250 * Math.pow(2, attempt)));
+      }
+    }
+  }
+  throw lastErr || new Error("Footage request failed.");
+}
+function targetOrientationFromAspect(aspectRatio) {
+  if (aspectRatio === "9:16") return "portrait";
+  if (aspectRatio === "16:9") return "landscape";
+  return "square";
+}
+function classifyDimensions(width, height) {
+  if (!width || !height) return "landscape";
+  const ratio = width / height;
+  if (ratio < 0.88) return "portrait";
+  if (ratio > 1.15) return "landscape";
+  return "square";
+}
+function pickBestPexelsVideoFile(files, targetOrientation) {
+  const mp4s = files.filter(
+    (f) => f.link && (!f.file_type || f.file_type.toLowerCase().includes("mp4")) && (f.width || 0) >= 480 && (f.height || 0) >= 480
+  );
+  if (!mp4s.length) return null;
+  return [...mp4s].sort((a, b) => {
+    const scoreFile = (f) => {
+      const w = f.width || 0;
+      const h = f.height || 0;
+      const ori = classifyDimensions(w, h);
+      let s = 0;
+      if (ori === targetOrientation) s += 45;
+      else if (targetOrientation === "square" || ori === "square") s += 15;
+      const minSide = Math.min(w, h);
+      const maxSide = Math.max(w, h);
+      if (minSide >= 640 && maxSide <= 1440) s += 40;
+      else if (minSide >= 480 && maxSide <= 1080) s += 34;
+      else if (minSide >= 960 && maxSide <= 2048) s += 26;
+      else s += 10;
+      if ((f.quality || "").toLowerCase() === "hd" && maxSide <= 1440) s += 6;
+      return s;
+    };
+    return scoreFile(b) - scoreFile(a);
+  })[0];
+}
+function computeKeywordRelevance(textBlob, keywords) {
+  const normText = textBlob.toLowerCase();
+  const tokens = keywords.flatMap((k) => k.toLowerCase().split(/[^a-z0-9\u0900-\u097f]+/i)).filter((w) => w.length >= 3);
+  if (!tokens.length) return 0.55;
+  const uniqueTokens = Array.from(new Set(tokens));
+  let matched = 0;
+  for (const t of uniqueTokens) {
+    if (normText.includes(t)) matched++;
+  }
+  const ratio = matched / uniqueTokens.length;
+  return Number(Math.min(1, 0.35 + ratio * 0.65).toFixed(3));
+}
+function computeTechnicalScore(params) {
+  const targetOri = targetOrientationFromAspect(params.targetAspectRatio);
+  const clipOri = classifyDimensions(params.width, params.height);
+  let oriScore = 0.35;
+  if (clipOri === targetOri) oriScore = 1;
+  else if (clipOri === "square" || targetOri === "square") oriScore = 0.65;
+  const minSide = Math.min(params.width || 0, params.height || 0);
+  const resScore = minSide >= 1080 ? 1 : minSide >= 720 ? 0.85 : minSide >= 540 ? 0.55 : 0.25;
+  const dur = Math.max(1, params.durationSec || 0);
+  const target = Math.max(2, params.targetDurationSec || 4);
+  const durScore = dur >= target ? 1 : dur >= target * 0.7 ? 0.8 : dur >= 2 ? 0.5 : 0.2;
+  return Number((oriScore * 0.45 + resScore * 0.35 + durScore * 0.2).toFixed(3));
+}
+async function searchPexelsVideos(params) {
+  const orientation = targetOrientationFromAspect(params.aspectRatio);
+  const perPage = Math.max(3, Math.min(20, params.perPage ?? 8));
+  const url = new URL("https://api.pexels.com/v1/videos/search");
+  url.searchParams.set("query", params.query.trim());
+  url.searchParams.set("orientation", orientation);
+  url.searchParams.set("size", "medium");
+  url.searchParams.set("per_page", String(perPage));
+  const resp = await fetchWithRetry({
+    url: url.toString(),
+    kind: "api",
+    headers: {
+      Authorization: params.apiKey.trim(),
+      Accept: "application/json"
+    },
+    timeoutMs: 12e3,
+    fetchFn: params.fetchFn,
+    skipDnsCheck: params.skipDnsCheck
+  });
+  if (resp.status === 401 || resp.status === 403) {
+    return { candidates: [], error: "Pexels API key was rejected (HTTP 401/403)." };
+  }
+  if (resp.status === 429) {
+    return { candidates: [], error: "Pexels API rate limit reached (HTTP 429)." };
+  }
+  if (!resp.ok) {
+    return { candidates: [], error: `Pexels API error (HTTP ${resp.status}).` };
+  }
+  const remainingHeader = resp.headers.get("X-Ratelimit-Remaining");
+  const rateLimitRemaining = remainingHeader ? Number(remainingHeader) : void 0;
+  const json = await resp.json();
+  const kw = params.keywords?.length ? params.keywords : [params.query];
+  const candidates = [];
+  for (const v of json.videos || []) {
+    const file = pickBestPexelsVideoFile(v.video_files || [], orientation);
+    if (!file?.link) continue;
+    const width = file.width || v.width || 1280;
+    const height = file.height || v.height || 720;
+    const durationSec = Math.max(1, Number(v.duration) || 6);
+    const slugTitle = (v.url || "").replace(/https?:\/\/www\.pexels\.com\/video\//i, "").replace(/[-/]+/g, " ").replace(/\d+/g, "").trim();
+    const title = slugTitle || `${params.query} documentary clip`;
+    const relevanceScore = computeKeywordRelevance(`${title} ${params.query}`, kw);
+    const technicalScore = computeTechnicalScore({
+      width,
+      height,
+      durationSec,
+      targetAspectRatio: params.aspectRatio,
+      targetDurationSec: params.targetDurationSec ?? 4
+    });
+    const combinedScore = Number((relevanceScore * 0.55 + technicalScore * 0.45).toFixed(3));
+    candidates.push({
+      id: `pexels_${v.id}`,
+      provider: "pexels",
+      providerClipId: String(v.id),
+      title,
+      tags: slugTitle ? slugTitle.split(/\s+/).filter((w) => w.length > 2) : [],
+      creatorName: v.user?.name || "Pexels Creator",
+      creatorUrl: v.user?.url || "https://www.pexels.com",
+      sourcePageUrl: v.url || `https://www.pexels.com/video/${v.id}/`,
+      licenseLabel: "Pexels Free Video License",
+      downloadUrl: file.link,
+      previewUrl: file.link,
+      thumbnailUrl: v.image || "",
+      width,
+      height,
+      durationSec,
+      fps: Number(file.fps) || 30,
+      mimeType: file.file_type || "video/mp4",
+      relevanceScore,
+      technicalScore,
+      combinedScore,
+      orientation: classifyDimensions(width, height)
+    });
+  }
+  candidates.sort((a, b) => b.combinedScore - a.combinedScore);
+  return { candidates, rateLimitRemaining };
+}
+function pickBestPixabayVariant(videos, targetOrientation) {
+  const ordered = [videos.large, videos.medium, videos.small, videos.tiny].filter(
+    (v) => Boolean(v?.url && (v.width || 0) >= 480 && (v.height || 0) >= 480)
+  );
+  if (!ordered.length) return null;
+  return [...ordered].sort((a, b) => {
+    const score = (v) => {
+      const w = v.width || 0;
+      const h = v.height || 0;
+      const ori = classifyDimensions(w, h);
+      let s = ori === targetOrientation ? 40 : 12;
+      const minSide = Math.min(w, h);
+      const maxSide = Math.max(w, h);
+      if (minSide >= 540 && maxSide <= 1440) s += 38;
+      else if (minSide >= 960 && maxSide <= 2048) s += 26;
+      else s += 12;
+      return s;
+    };
+    return score(b) - score(a);
+  })[0];
+}
+async function searchPixabayVideos(params) {
+  const orientation = targetOrientationFromAspect(params.aspectRatio);
+  const perPage = Math.max(3, Math.min(20, params.perPage ?? 8));
+  const url = new URL("https://pixabay.com/api/videos/");
+  url.searchParams.set("key", params.apiKey.trim());
+  url.searchParams.set("q", params.query.trim());
+  url.searchParams.set("video_type", "film");
+  url.searchParams.set("safesearch", "true");
+  url.searchParams.set("order", "popular");
+  url.searchParams.set("per_page", String(perPage));
+  const resp = await fetchWithRetry({
+    url: url.toString(),
+    kind: "api",
+    headers: { Accept: "application/json" },
+    timeoutMs: 12e3,
+    fetchFn: params.fetchFn,
+    skipDnsCheck: params.skipDnsCheck
+  });
+  if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+    return { candidates: [], error: "Pixabay API key was rejected or invalid." };
+  }
+  if (resp.status === 429) {
+    return { candidates: [], error: "Pixabay API rate limit reached (HTTP 429)." };
+  }
+  if (!resp.ok) {
+    return { candidates: [], error: `Pixabay API error (HTTP ${resp.status}).` };
+  }
+  const remainingHeader = resp.headers.get("X-RateLimit-Remaining");
+  const rateLimitRemaining = remainingHeader ? Number(remainingHeader) : void 0;
+  const json = await resp.json();
+  const kw = params.keywords?.length ? params.keywords : [params.query];
+  const candidates = [];
+  for (const h of json.hits || []) {
+    const variant = pickBestPixabayVariant(h.videos || {}, orientation);
+    if (!variant?.url) continue;
+    const width = variant.width || 1280;
+    const height = variant.height || 720;
+    const durationSec = Math.max(1, Number(h.duration) || 6);
+    const tags = (h.tags || "").split(",").map((t) => t.trim()).filter(Boolean);
+    const title = tags.slice(0, 4).join(", ") || `${params.query} clip`;
+    const relevanceScore = computeKeywordRelevance(`${h.tags || ""} ${params.query}`, kw);
+    const technicalScore = computeTechnicalScore({
+      width,
+      height,
+      durationSec,
+      targetAspectRatio: params.aspectRatio,
+      targetDurationSec: params.targetDurationSec ?? 4
+    });
+    const combinedScore = Number((relevanceScore * 0.55 + technicalScore * 0.45).toFixed(3));
+    candidates.push({
+      id: `pixabay_${h.id}`,
+      provider: "pixabay",
+      providerClipId: String(h.id),
+      title,
+      tags,
+      creatorName: h.user || "Pixabay Creator",
+      creatorUrl: h.user_id ? `https://pixabay.com/users/${h.user || "creator"}-${h.user_id}/` : "https://pixabay.com",
+      sourcePageUrl: h.pageURL || `https://pixabay.com/videos/id-${h.id}/`,
+      licenseLabel: "Pixabay Content License (Free Commercial Use)",
+      downloadUrl: variant.url,
+      previewUrl: variant.url,
+      thumbnailUrl: h.picture_id ? `https://i.vimeocdn.com/video/${h.picture_id}_640x360.jpg` : "",
+      width,
+      height,
+      durationSec,
+      fps: 30,
+      mimeType: "video/mp4",
+      relevanceScore,
+      technicalScore,
+      combinedScore,
+      orientation: classifyDimensions(width, height)
+    });
+  }
+  candidates.sort((a, b) => b.combinedScore - a.combinedScore);
+  return { candidates, rateLimitRemaining };
+}
+function cachePaths(cacheRoot = FOOTAGE_CACHE_ROOT) {
+  return {
+    root: path5.resolve(cacheRoot),
+    clipsDir: path5.join(path5.resolve(cacheRoot), "clips"),
+    indexFile: path5.join(path5.resolve(cacheRoot), "index.json")
+  };
+}
+var CACHE_INDEX_LOCKS = /* @__PURE__ */ new Map();
+var INFLIGHT_CLIP_DOWNLOADS = /* @__PURE__ */ new Map();
+async function withCacheIndexLock(cacheRoot, fn) {
+  const key = path5.resolve(cacheRoot || FOOTAGE_CACHE_ROOT);
+  const prev = CACHE_INDEX_LOCKS.get(key) || Promise.resolve();
+  let release;
+  const barrier = new Promise((res) => {
+    release = res;
+  });
+  const chained = prev.then(() => barrier, () => barrier);
+  CACHE_INDEX_LOCKS.set(key, chained);
+  await prev.catch(() => {
+  });
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (CACHE_INDEX_LOCKS.get(key) === chained) {
+      CACHE_INDEX_LOCKS.delete(key);
+    }
+  }
+}
+async function readCacheIndex(cacheRoot = FOOTAGE_CACHE_ROOT) {
+  const { indexFile } = cachePaths(cacheRoot);
+  try {
+    const raw = await fs5.readFile(indexFile, "utf-8");
+    const parsed = JSON.parse(raw);
+    return {
+      queries: parsed.queries || {},
+      clips: parsed.clips || {}
+    };
+  } catch {
+    return { queries: {}, clips: {} };
+  }
+}
+async function writeCacheIndex(idx, cacheRoot = FOOTAGE_CACHE_ROOT) {
+  const { root, clipsDir, indexFile } = cachePaths(cacheRoot);
+  await fs5.mkdir(clipsDir, { recursive: true });
+  const tmp = path5.join(root, `index.${process.pid}.${crypto3.randomUUID().slice(0, 8)}.tmp`);
+  await fs5.writeFile(tmp, JSON.stringify(idx, null, 2));
+  await fs5.rename(tmp, indexFile);
+}
+function buildQueryCacheKey(provider, query, aspectRatio) {
+  return crypto3.createHash("sha256").update(`${provider}:${aspectRatio}:${query.trim().toLowerCase()}`).digest("hex").slice(0, 24);
+}
+async function validateVideoFileWithFfprobe(filePath) {
+  try {
+    const stat = await fs5.stat(filePath);
+    if (stat.size < 4096) {
+      return { valid: false, width: 0, height: 0, durationSec: 0, fps: 0, reason: "File too small to be video" };
+    }
+    const { stdout } = await execFileAsync3(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,r_frame_rate,codec_type:format=duration",
+        "-of",
+        "json",
+        filePath
+      ],
+      { timeout: 1e4 }
+    );
+    const parsed = JSON.parse(stdout || "{}");
+    const stream = parsed.streams?.[0];
+    if (!stream || stream.codec_type !== "video" || !stream.width || !stream.height) {
+      return { valid: false, width: 0, height: 0, durationSec: 0, fps: 0, reason: "No valid video stream" };
+    }
+    const dur = Number.parseFloat(parsed.format?.duration || "0");
+    if (!Number.isFinite(dur) || dur < 0.8) {
+      return { valid: false, width: stream.width, height: stream.height, durationSec: dur || 0, fps: 0, reason: "Duration too short" };
+    }
+    let fps = 30;
+    if (stream.r_frame_rate && stream.r_frame_rate.includes("/")) {
+      const [num, den] = stream.r_frame_rate.split("/").map(Number);
+      if (den > 0 && Number.isFinite(num / den)) {
+        fps = Number((num / den).toFixed(2));
+      }
+    }
+    return {
+      valid: true,
+      width: stream.width,
+      height: stream.height,
+      durationSec: Number(dur.toFixed(2)),
+      fps
+    };
+  } catch (err) {
+    return {
+      valid: false,
+      width: 0,
+      height: 0,
+      durationSec: 0,
+      fps: 0,
+      reason: err?.message || "ffprobe validation failed"
+    };
+  }
+}
+async function downloadAndCacheFootageClip(params) {
+  const { clipsDir, root } = cachePaths(params.cacheRoot);
+  const safeClipId = params.candidate.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const inflightKey = `${root}:${safeClipId}`;
+  const existingPromise = INFLIGHT_CLIP_DOWNLOADS.get(inflightKey);
+  if (existingPromise) {
+    return existingPromise;
+  }
+  const runPromise = (async () => {
+    await fs5.mkdir(clipsDir, { recursive: true });
+    const fileName = `${safeClipId}.mp4`;
+    const targetPath = path5.join(clipsDir, fileName);
+    const resolvedTarget = path5.resolve(targetPath);
+    if (!resolvedTarget.startsWith(path5.resolve(clipsDir) + path5.sep)) {
+      throw new Error("Blocked unsafe footage cache path traversal.");
+    }
+    try {
+      const idxPre = await readCacheIndex(params.cacheRoot);
+      const indexed = idxPre.clips[safeClipId];
+      if (indexed && indexed.width > 0 && indexed.height > 0 && indexed.durationSec > 0.8) {
+        const stat = await fs5.stat(resolvedTarget).catch(() => null);
+        if (stat && stat.size >= 4096) {
+          await withCacheIndexLock(params.cacheRoot, async () => {
+            const idx = await readCacheIndex(params.cacheRoot);
+            if (idx.clips[safeClipId]) {
+              idx.clips[safeClipId].lastUsedAt = (/* @__PURE__ */ new Date()).toISOString();
+              await writeCacheIndex(idx, params.cacheRoot);
+            }
+          });
+          return {
+            filePath: resolvedTarget,
+            localStreamUrl: `/api/media/footage-cache/${fileName}`,
+            width: indexed.width,
+            height: indexed.height,
+            durationSec: indexed.durationSec,
+            fromCache: true
+          };
+        }
+      }
+      const probe2 = await validateVideoFileWithFfprobe(resolvedTarget);
+      if (probe2.valid) {
+        await withCacheIndexLock(params.cacheRoot, async () => {
+          const idx = await readCacheIndex(params.cacheRoot);
+          if (idx.clips[safeClipId]) {
+            idx.clips[safeClipId].lastUsedAt = (/* @__PURE__ */ new Date()).toISOString();
+            await writeCacheIndex(idx, params.cacheRoot);
+          }
+        });
+        return {
+          filePath: resolvedTarget,
+          localStreamUrl: `/api/media/footage-cache/${fileName}`,
+          width: probe2.width,
+          height: probe2.height,
+          durationSec: probe2.durationSec,
+          fromCache: true
+        };
+      }
+    } catch {
+    }
+    const perAttemptTimeoutMs = Math.max(4e3, Math.min(25e3, params.timeoutMs ?? 12e3));
+    const maxRetries = 1;
+    let buf = null;
+    let lastErr = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const attemptController = new AbortController();
+      const attemptDeadline = setTimeout(() => attemptController.abort(), perAttemptTimeoutMs);
+      try {
+        const resp = await fetchWithSafeRedirects({
+          url: params.candidate.downloadUrl,
+          kind: "media",
+          timeoutMs: perAttemptTimeoutMs,
+          fetchFn: params.fetchFn,
+          skipDnsCheck: params.skipDnsCheck,
+          externalController: attemptController
+        });
+        if (resp.status === 400 || resp.status === 401 || resp.status === 403 || resp.status === 404) {
+          throw new NonRetryableFootageError(
+            `Failed to download clip ${params.candidate.id} (HTTP ${resp.status}).`
+          );
+        }
+        if (!resp.ok) {
+          throw new Error(`Failed to download clip ${params.candidate.id} (HTTP ${resp.status}).`);
+        }
+        const contentLength = Number(resp.headers.get("content-length") || "0");
+        if (contentLength > MAX_VIDEO_DOWNLOAD_BYTES) {
+          attemptController.abort();
+          throw new NonRetryableFootageError(
+            `Footage clip exceeded ${MAX_VIDEO_DOWNLOAD_BYTES / (1024 * 1024)}MB size cap.`
+          );
+        }
+        buf = await readResponseBufferWithTimeout({
+          resp,
+          controller: attemptController,
+          totalTimeoutMs: perAttemptTimeoutMs,
+          idleTimeoutMs: Math.min(6e3, perAttemptTimeoutMs),
+          maxBytes: MAX_VIDEO_DOWNLOAD_BYTES
+        });
+        break;
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error(String(err));
+        if (err instanceof NonRetryableFootageError || attempt >= maxRetries) {
+          throw lastErr;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      } finally {
+        clearTimeout(attemptDeadline);
+      }
+    }
+    if (!buf || buf.length > MAX_VIDEO_DOWNLOAD_BYTES || buf.length < 4096) {
+      throw lastErr || new Error("Downloaded footage clip failed byte-size integrity checks.");
+    }
+    const tmpPath = `${resolvedTarget}.${crypto3.randomUUID().slice(0, 8)}.tmp`;
+    await fs5.writeFile(tmpPath, buf);
+    const probe = await validateVideoFileWithFfprobe(tmpPath);
+    if (!probe.valid) {
+      await fs5.unlink(tmpPath).catch(() => {
+      });
+      throw new Error(`Downloaded clip failed ffprobe verification: ${probe.reason}`);
+    }
+    await fs5.rename(tmpPath, resolvedTarget);
+    await withCacheIndexLock(params.cacheRoot, async () => {
+      const idx = await readCacheIndex(params.cacheRoot);
+      idx.clips[safeClipId] = {
+        clipId: safeClipId,
+        provider: params.candidate.provider,
+        filePath: resolvedTarget,
+        fileName,
+        creatorName: params.candidate.creatorName,
+        sourcePageUrl: params.candidate.sourcePageUrl,
+        licenseLabel: params.candidate.licenseLabel,
+        width: probe.width,
+        height: probe.height,
+        durationSec: probe.durationSec,
+        sizeBytes: buf.length,
+        cachedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        lastUsedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      const entries = Object.values(idx.clips);
+      if (entries.length > MAX_CACHE_CLIPS) {
+        entries.sort((a, b) => a.lastUsedAt.localeCompare(b.lastUsedAt));
+        const toRemove = entries.slice(0, entries.length - MAX_CACHE_CLIPS);
+        for (const victim of toRemove) {
+          delete idx.clips[victim.clipId];
+          await fs5.unlink(victim.filePath).catch(() => {
+          });
+        }
+      }
+      await writeCacheIndex(idx, params.cacheRoot);
+    });
+    return {
+      filePath: resolvedTarget,
+      localStreamUrl: `/api/media/footage-cache/${fileName}`,
+      width: probe.width,
+      height: probe.height,
+      durationSec: probe.durationSec,
+      fromCache: false
+    };
+  })();
+  INFLIGHT_CLIP_DOWNLOADS.set(inflightKey, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    INFLIGHT_CLIP_DOWNLOADS.delete(inflightKey);
+  }
+}
+async function prefetchFootageQueries(params) {
+  const uniqueQueries = Array.from(
+    new Set(params.queries.map((q) => q.trim()).filter(Boolean))
+  ).slice(0, 16);
+  if (!uniqueQueries.length) return;
+  const provider = params.pexelsApiKey ? "pexels" : params.pixabayApiKey ? "pixabay" : null;
+  const apiKey = (params.pexelsApiKey || params.pixabayApiKey || "").trim();
+  if (!provider || !apiKey) return;
+  const idx = await readCacheIndex(params.cacheRoot);
+  const now = Date.now();
+  const missing = uniqueQueries.filter((q) => {
+    const hit = idx.queries[buildQueryCacheKey(provider, q, params.aspectRatio)];
+    return !(hit && hit.expiresAt > now && hit.candidates.length > 0);
+  });
+  if (!missing.length) return;
+  const fetchedEntries = [];
+  let cursor = 0;
+  const workerCount = Math.min(4, missing.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const i = cursor++;
+        if (i >= missing.length) break;
+        const q = missing[i];
+        try {
+          const res = provider === "pexels" ? await searchPexelsVideos({
+            query: q,
+            keywords: [q],
+            aspectRatio: params.aspectRatio,
+            targetDurationSec: params.targetDurationSec,
+            apiKey,
+            fetchFn: params.fetchFn,
+            skipDnsCheck: params.skipDnsCheck
+          }) : await searchPixabayVideos({
+            query: q,
+            keywords: [q],
+            aspectRatio: params.aspectRatio,
+            targetDurationSec: params.targetDurationSec,
+            apiKey,
+            fetchFn: params.fetchFn,
+            skipDnsCheck: params.skipDnsCheck
+          });
+          if (res.candidates.length > 0) {
+            fetchedEntries.push({
+              key: buildQueryCacheKey(provider, q, params.aspectRatio),
+              candidates: res.candidates
+            });
+          }
+        } catch {
+        }
+      }
+    })
+  );
+  if (fetchedEntries.length > 0) {
+    const ts = (/* @__PURE__ */ new Date()).toISOString();
+    await withCacheIndexLock(params.cacheRoot, async () => {
+      const latest = await readCacheIndex(params.cacheRoot);
+      for (const entry of fetchedEntries) {
+        latest.queries[entry.key] = {
+          cachedAt: ts,
+          expiresAt: Date.now() + QUERY_CACHE_TTL_MS,
+          candidates: entry.candidates
+        };
+      }
+      await writeCacheIndex(latest, params.cacheRoot);
+    });
+  }
+}
+async function searchFootageWithProviderOrder(params) {
+  const warnings = [];
+  const usedClipIds = params.usedClipIds || /* @__PURE__ */ new Set();
+  const usedCreators = params.usedCreators || /* @__PURE__ */ new Set();
+  const idx = await readCacheIndex(params.cacheRoot);
+  const now = Date.now();
+  const pool = [];
+  const runCachedSearch = async (provider, query, apiKey) => {
+    const cacheKey = buildQueryCacheKey(provider, query, params.aspectRatio);
+    const hit = idx.queries[cacheKey];
+    if (hit && hit.expiresAt > now && hit.candidates.length > 0) {
+      return { candidates: hit.candidates, error: void 0 };
+    }
+    const res = provider === "pexels" ? await searchPexelsVideos({
+      query,
+      keywords: params.queries,
+      aspectRatio: params.aspectRatio,
+      targetDurationSec: params.targetDurationSec,
+      apiKey,
+      fetchFn: params.fetchFn,
+      skipDnsCheck: params.skipDnsCheck
+    }) : await searchPixabayVideos({
+      query,
+      keywords: params.queries,
+      aspectRatio: params.aspectRatio,
+      targetDurationSec: params.targetDurationSec,
+      apiKey,
+      fetchFn: params.fetchFn,
+      skipDnsCheck: params.skipDnsCheck
+    });
+    if (res.candidates.length > 0) {
+      const entry = {
+        cachedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        expiresAt: now + QUERY_CACHE_TTL_MS,
+        candidates: res.candidates
+      };
+      idx.queries[cacheKey] = entry;
+      await withCacheIndexLock(params.cacheRoot, async () => {
+        const latest = await readCacheIndex(params.cacheRoot);
+        latest.queries[cacheKey] = entry;
+        await writeCacheIndex(latest, params.cacheRoot);
+      });
+    }
+    return res;
+  };
+  if (params.pexelsApiKey) {
+    for (const q of params.queries.slice(0, 4)) {
+      try {
+        const res = await runCachedSearch("pexels", q, params.pexelsApiKey);
+        if (res.error) warnings.push(res.error);
+        pool.push(...res.candidates);
+        const bestFresh = pool.filter((c) => c.provider === "pexels" && !usedClipIds.has(c.id)).sort((a, b) => b.combinedScore - a.combinedScore)[0];
+        if (bestFresh && bestFresh.combinedScore >= 0.72) break;
+      } catch (err) {
+        warnings.push(`Pexels lookup issue: ${err?.message || "request failed"}`);
+      }
+    }
+  } else {
+    warnings.push("Pexels API key is not configured.");
+  }
+  const bestPexelsUnused = pool.filter((c) => c.provider === "pexels" && !usedClipIds.has(c.id)).sort((a, b) => b.combinedScore - a.combinedScore)[0];
+  const needsPixabay = Boolean(params.pixabayApiKey) && (!bestPexelsUnused || bestPexelsUnused.combinedScore < 0.68 || pool.filter((c) => !usedClipIds.has(c.id)).length < 2);
+  if (needsPixabay && params.pixabayApiKey) {
+    for (const q of params.queries.slice(0, 4)) {
+      try {
+        const res = await runCachedSearch("pixabay", q, params.pixabayApiKey);
+        if (res.error) warnings.push(res.error);
+        pool.push(...res.candidates);
+        if (res.candidates.some((c) => !usedClipIds.has(c.id) && c.combinedScore >= 0.7)) break;
+      } catch (err) {
+        warnings.push(`Pixabay lookup issue: ${err?.message || "request failed"}`);
+      }
+    }
+  } else if (!params.pixabayApiKey && !bestPexelsUnused) {
+    warnings.push("Pixabay API key is not configured.");
+  }
+  const dedupedMap = /* @__PURE__ */ new Map();
+  for (const c of pool) {
+    if (!dedupedMap.has(c.id)) {
+      const creatorPenalty = usedCreators.has(c.creatorName.toLowerCase()) ? 0.06 : 0;
+      const repeatPenalty = usedClipIds.has(c.id) ? 0.45 : 0;
+      const adjustedScore = Number(Math.max(0, c.combinedScore - creatorPenalty - repeatPenalty).toFixed(3));
+      dedupedMap.set(c.id, { ...c, combinedScore: adjustedScore });
+    }
+  }
+  const ranked = Array.from(dedupedMap.values()).sort((a, b) => b.combinedScore - a.combinedScore);
+  const selected = ranked.find((c) => !usedClipIds.has(c.id)) || null;
+  if (selected) {
+    usedClipIds.add(selected.id);
+    if (selected.creatorName) usedCreators.add(selected.creatorName.toLowerCase());
+  }
+  const alternatives = ranked.filter((c) => c.id !== selected?.id).slice(0, 4);
+  return { selected, alternatives, warnings: Array.from(new Set(warnings)) };
+}
+async function testFootageProviderApiKey(params) {
+  if (!params.apiKey?.trim()) {
+    return { ok: false, message: `No ${params.provider} API key provided.`, sampleCount: 0 };
+  }
+  try {
+    if (params.provider === "pexels") {
+      const res2 = await searchPexelsVideos({
+        query: "city skyline",
+        aspectRatio: "16:9",
+        perPage: 3,
+        apiKey: params.apiKey,
+        fetchFn: params.fetchFn,
+        skipDnsCheck: params.skipDnsCheck
+      });
+      if (res2.error) return { ok: false, message: res2.error, sampleCount: 0 };
+      return {
+        ok: res2.candidates.length > 0,
+        message: res2.candidates.length > 0 ? `Pexels connected (${res2.candidates.length} HD clips sampled${res2.rateLimitRemaining !== void 0 ? `, ${res2.rateLimitRemaining} quota remaining` : ""}).` : "Pexels reachable, returned 0 clips for test query.",
+        sampleCount: res2.candidates.length
+      };
+    }
+    const res = await searchPixabayVideos({
+      query: "nature mountain",
+      aspectRatio: "16:9",
+      perPage: 3,
+      apiKey: params.apiKey,
+      fetchFn: params.fetchFn,
+      skipDnsCheck: params.skipDnsCheck
+    });
+    if (res.error) return { ok: false, message: res.error, sampleCount: 0 };
+    return {
+      ok: res.candidates.length > 0,
+      message: res.candidates.length > 0 ? `Pixabay connected (${res.candidates.length} HD clips sampled${res.rateLimitRemaining !== void 0 ? `, ${res.rateLimitRemaining} quota remaining` : ""}).` : "Pixabay reachable, returned 0 clips for test query.",
+      sampleCount: res.candidates.length
+    };
+  } catch (err) {
+    return { ok: false, message: err?.message || "Connection test failed.", sampleCount: 0 };
+  }
+}
+async function listCachedFootageMetadata(cacheRoot = FOOTAGE_CACHE_ROOT) {
+  const idx = await readCacheIndex(cacheRoot);
+  return Object.values(idx.clips).sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt));
+}
+async function deleteCachedFootageClip(clipId, cacheRoot = FOOTAGE_CACHE_ROOT) {
+  return withCacheIndexLock(cacheRoot, async () => {
+    const idx = await readCacheIndex(cacheRoot);
+    const existing = idx.clips[clipId];
+    if (!existing) return false;
+    delete idx.clips[clipId];
+    await fs5.unlink(existing.filePath).catch(() => {
+    });
+    await writeCacheIndex(idx, cacheRoot);
+    return true;
+  });
+}
+
+// server/networkGuard.ts
+var BLOCKED_HOSTNAMES = /* @__PURE__ */ new Set([
+  "localhost",
+  "localhost.localdomain",
+  "ip6-localhost",
+  "ip6-loopback",
+  "metadata",
+  "metadata.google.internal",
+  "instance-data"
+]);
+function stripBracketsAndZone(hostname) {
+  const withoutBrackets = hostname.replace(/^\[/, "").replace(/\]$/, "");
+  const zoneIdx = withoutBrackets.indexOf("%");
+  return zoneIdx >= 0 ? withoutBrackets.slice(0, zoneIdx) : withoutBrackets;
+}
+function isBlockedHostname(host) {
+  const lower = host.toLowerCase();
+  if (!lower) return true;
+  if (BLOCKED_HOSTNAMES.has(lower)) return true;
+  if (lower.endsWith(".localhost") || lower.endsWith(".local") || lower.endsWith(".internal") || lower.endsWith(".arpa")) {
+    return true;
+  }
+  return false;
+}
+async function validateSafeOutboundUrl(rawUrl, options) {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) {
+    throw new Error("External URL is required.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid external URL blocked: ${trimmed.slice(0, 80)}`);
+  }
+  const allowedProtocols = options?.requireHttps ? ["https:"] : ["https:", "http:"];
+  if (!allowedProtocols.includes(parsed.protocol)) {
+    throw new Error(
+      `Unsupported URL scheme (${parsed.protocol}). Only ${allowedProtocols.join(" / ")} external URLs are permitted.`
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Embedded URL credentials are not permitted.");
+  }
+  const rawHost = stripBracketsAndZone(parsed.hostname.toLowerCase());
+  if (isBlockedHostname(rawHost)) {
+    throw new Error(`Blocked internal or local hostname: ${rawHost}`);
+  }
+  if (net2.isIP(rawHost)) {
+    if (isPrivateOrReservedIp(rawHost)) {
+      throw new Error(`Blocked private, loopback, or cloud-metadata IP address: ${rawHost}`);
+    }
+    return parsed;
+  }
+  if (!options?.skipDnsCheck) {
+    const lookupFn = options?.dnsLookupFn || ((host) => dns2.lookup(host, { all: true }));
+    const resolved = await lookupFn(rawHost).catch(() => []);
+    if (!resolved.length) {
+      throw new Error(`Could not safely resolve external host: ${rawHost}`);
+    }
+    for (const entry of resolved) {
+      if (isPrivateOrReservedIp(entry.address)) {
+        throw new Error(
+          `Blocked private, loopback, or cloud-metadata destination resolved for ${rawHost}`
+        );
+      }
+    }
+  }
+  return parsed;
+}
+function stripSensitiveHeadersForCrossOriginRedirect(headersInit) {
+  if (!headersInit) return void 0;
+  const h = new Headers(headersInit);
+  for (const key of ["authorization", "xi-api-key", "x-api-key", "cookie", "x-owner-unlock-token"]) {
+    h.delete(key);
+  }
+  const out = {};
+  h.forEach((val, key) => {
+    out[key] = val;
+  });
+  return out;
+}
+async function safeOutboundFetch(rawUrl, init = {}, options) {
+  const fetcher = options?.fetchFn || globalThis.fetch;
+  const maxRedirects = options?.maxRedirects ?? 3;
+  const initialParsed = await validateSafeOutboundUrl(rawUrl, {
+    requireHttps: options?.requireHttps,
+    skipDnsCheck: options?.skipDnsCheck,
+    dnsLookupFn: options?.dnsLookupFn
+  });
+  let currentUrl = initialParsed.toString();
+  let currentInit = { ...init };
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const hopParsed = await validateSafeOutboundUrl(currentUrl, {
+      requireHttps: options?.requireHttps,
+      skipDnsCheck: options?.skipDnsCheck,
+      dnsLookupFn: options?.dnsLookupFn
+    });
+    const resp = await fetcher(hopParsed.toString(), {
+      ...currentInit,
+      redirect: "manual",
+      signal: currentInit.signal || AbortSignal.timeout(options?.timeoutMs ?? 15e3)
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      const location = resp.headers.get("location");
+      if (!location) {
+        throw new Error(`Redirect response (${resp.status}) missing Location header.`);
+      }
+      const nextUrl = new URL(location, hopParsed).toString();
+      const nextOrigin = new URL(nextUrl).origin;
+      if (nextOrigin !== hopParsed.origin) {
+        currentInit = {
+          ...currentInit,
+          headers: stripSensitiveHeadersForCrossOriginRedirect(currentInit.headers)
+        };
+      }
+      if (resp.status === 301 || resp.status === 302 || resp.status === 303) {
+        currentInit.method = "GET";
+        delete currentInit.body;
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    return resp;
+  }
+  throw new Error("Blocked request after exceeding maximum safe redirect hops.");
+}
+
+// server/visualDirector.ts
+var SCENE_CACHE_DIR = path6.resolve(process.cwd(), "data", "scene-cache");
+var PUBLIC_CAST_DIR = path6.resolve(process.cwd(), "public", "cast");
 var MOOD_PALETTES = {
   cosmic_space: { bgHex: "#0F1528", accentHex: "#D8B36A" },
   science_tech: { bgHex: "#132128", accentHex: "#7CC6C4" },
@@ -3306,11 +4694,11 @@ function inferMoodFromText(text, backgroundStyle, genre) {
 async function encodeImageFileForGemini(diskPath) {
   if (!diskPath) return null;
   try {
-    const st = await fs4.stat(diskPath);
+    const st = await fs6.stat(diskPath);
     if (!st.isFile() || st.size === 0 || st.size > 4e6) return null;
-    const ext = path4.extname(diskPath).toLowerCase();
+    const ext = path6.extname(diskPath).toLowerCase();
     const mimeType = ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg";
-    const buf = await fs4.readFile(diskPath);
+    const buf = await fs6.readFile(diskPath);
     return { mimeType, data: buf.toString("base64") };
   } catch {
     return null;
@@ -3514,10 +4902,13 @@ async function fetchTopicMediaCandidates(query, mood) {
 }
 async function downloadCandidateBuffer(cand) {
   try {
-    const resp = await fetch(cand.url, {
-      headers: { "User-Agent": "TwinForgeStudio/1.0" },
-      signal: AbortSignal.timeout(3500)
-    });
+    const resp = await safeOutboundFetch(
+      cand.url,
+      {
+        headers: { "User-Agent": "TwinForgeStudio/1.0" }
+      },
+      { timeoutMs: 3500, maxRedirects: 2 }
+    );
     if (!resp.ok) return null;
     const ct = (resp.headers.get("content-type") || "").toLowerCase();
     const isGif = ct.includes("image/gif") || cand.isAnimatedGif;
@@ -3538,11 +4929,11 @@ async function downloadCandidateBuffer(cand) {
   }
 }
 async function persistDownloadedMedia(item, cacheKey, mood) {
-  await fs4.mkdir(SCENE_CACHE_DIR, { recursive: true });
-  const hash = crypto2.createHash("sha1").update(cacheKey).digest("hex").slice(0, 14);
+  await fs6.mkdir(SCENE_CACHE_DIR, { recursive: true });
+  const hash = crypto4.createHash("sha1").update(cacheKey).digest("hex").slice(0, 14);
   const filename = `scene_${mood}_${hash}${item.ext}`;
-  const destPath = path4.join(SCENE_CACHE_DIR, filename);
-  await fs4.writeFile(destPath, item.buf);
+  const destPath = path6.join(SCENE_CACHE_DIR, filename);
+  await fs6.writeFile(destPath, item.buf);
   return {
     localPath: destPath,
     publicUrl: `/api/media/scenes/${filename}`,
@@ -3641,24 +5032,24 @@ async function resolvePresenterSelection(params) {
   const castFiles = {
     cast_ananya: {
       url: "/cast/ananya_warm.jpg",
-      disk: path4.join(PUBLIC_CAST_DIR, "ananya_warm.jpg"),
+      disk: path6.join(PUBLIC_CAST_DIR, "ananya_warm.jpg"),
       label: "Ananya \xB7 Warm Hindi Storyteller"
     },
     cast_meera: {
       url: "/cast/meera_science.jpg",
-      disk: path4.join(PUBLIC_CAST_DIR, "meera_science.jpg"),
+      disk: path6.join(PUBLIC_CAST_DIR, "meera_science.jpg"),
       label: "Meera \xB7 Science & Tech Educator"
     },
     cast_kabir: {
       url: "/cast/kabir_storyteller.jpg",
-      disk: path4.join(PUBLIC_CAST_DIR, "kabir_storyteller.jpg"),
+      disk: path6.join(PUBLIC_CAST_DIR, "kabir_storyteller.jpg"),
       label: "Kabir \xB7 Comedy & Story Host"
     }
   };
   if (requestedMode === "cast_ananya" || requestedMode === "cast_meera" || requestedMode === "cast_kabir") {
     const chosen = castFiles[requestedMode];
     try {
-      await fs4.access(chosen.disk);
+      await fs6.access(chosen.disk);
       return {
         presenterModeResolved: requestedMode,
         presenterLabel: chosen.label,
@@ -3703,7 +5094,7 @@ async function resolvePresenterSelection(params) {
     const femaleKey = mood === "science_tech" || mood === "cosmic_space" || mood === "finance_business" ? "cast_meera" : "cast_ananya";
     const chosen = castFiles[femaleKey];
     try {
-      await fs4.access(chosen.disk);
+      await fs6.access(chosen.disk);
       return {
         presenterModeResolved: femaleKey,
         presenterLabel: `${chosen.label} (Matched to Female Voice)`,
@@ -3730,7 +5121,7 @@ async function resolvePresenterSelection(params) {
   if (mood !== "studio_editorial") {
     const chosen = castFiles.cast_kabir;
     try {
-      await fs4.access(chosen.disk);
+      await fs6.access(chosen.disk);
       return {
         presenterModeResolved: "cast_kabir",
         presenterLabel: `${chosen.label} (Matched to Script & Male Voice)`,
@@ -3749,7 +5140,7 @@ async function resolvePresenterSelection(params) {
   };
 }
 async function planAndFetchScriptVisuals(params) {
-  const cacheKey = crypto2.createHash("sha1").update(
+  const cacheKey = crypto4.createHash("sha1").update(
     JSON.stringify({
       m: params.mode,
       t: params.title,
@@ -3890,9 +5281,9 @@ async function planAndFetchScriptVisuals(params) {
   const missingAny = rawBeats.some((b) => !b.imageUrl);
   if (missingAny) {
     try {
-      const files = (await fs4.readdir(SCENE_CACHE_DIR)).filter((f) => /\.(jpe?g|png|gif)$/i.test(f));
+      const files = (await fs6.readdir(SCENE_CACHE_DIR)).filter((f) => /\.(jpe?g|png|gif)$/i.test(f));
       if (files.length > 0) {
-        const usedLocal = new Set(resolvedDiskPaths.filter(Boolean).map((p) => path4.basename(p)));
+        const usedLocal = new Set(resolvedDiskPaths.filter(Boolean).map((p) => path6.basename(p)));
         rawBeats.forEach((beat, idx) => {
           if (!beat.imageUrl) {
             const moodPrefix = `scene_${beat.themeMood}_`;
@@ -3901,7 +5292,7 @@ async function planAndFetchScriptVisuals(params) {
               usedLocal.add(moodMatch);
               beat.imageUrl = `/api/media/scenes/${moodMatch}`;
               beat.mediaKind = /\.gif$/i.test(moodMatch) ? "animated_clip" : "curated_frame";
-              resolvedDiskPaths[idx] = path4.join(SCENE_CACHE_DIR, moodMatch);
+              resolvedDiskPaths[idx] = path6.join(SCENE_CACHE_DIR, moodMatch);
             }
           }
         });
@@ -3942,19 +5333,555 @@ async function planAndFetchScriptVisuals(params) {
   return result;
 }
 
+// server/documentaryRenderer.ts
+import { execFile as execFile4 } from "node:child_process";
+import fs7 from "node:fs/promises";
+import path7 from "node:path";
+import { promisify as promisify4 } from "node:util";
+var execFileAsync4 = promisify4(execFile4);
+function getTargetDimensions(aspectRatio) {
+  if (aspectRatio === "16:9") return { width: 1920, height: 1080 };
+  if (aspectRatio === "1:1") return { width: 1080, height: 1080 };
+  return { width: 1080, height: 1920 };
+}
+function colorGradeFilterForPreset(preset = "teal_amber_cinema") {
+  switch (preset) {
+    case "warm_editorial":
+      return "eq=contrast=1.06:saturation=1.08:brightness=0.01,colorbalance=rs=0.03:gs=0.01:bs=-0.03";
+    case "kodak_soft":
+      return "eq=contrast=1.04:saturation=1.05:brightness=0.02,colorbalance=rs=0.02:gs=0.02:bs=-0.02";
+    case "noir_contrast":
+      return "eq=contrast=1.18:saturation=0.55:brightness=-0.02";
+    case "vibrant_creator":
+      return "eq=contrast=1.08:saturation=1.22:brightness=0.01";
+    case "teal_amber_cinema":
+    default:
+      return "eq=contrast=1.07:saturation=1.09:brightness=0.0,colorbalance=rs=0.02:gs=-0.01:bs=-0.02:rm=0.02:bm=0.03";
+  }
+}
+function escapeAssFilterPath(filePath) {
+  return filePath.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
+}
+function formatAssTimestamp(secRaw) {
+  const sec = Math.max(0, secRaw);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor(sec % 3600 / 60);
+  const s = Math.floor(sec % 60);
+  const cs = Math.min(99, Math.round((sec - Math.floor(sec)) * 100));
+  return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+}
+function escapeAssText(text) {
+  return text.replace(/\\/g, "").replace(/\{/g, "(").replace(/\}/g, ")").replace(/\r?\n/g, " ").trim();
+}
+function buildDocumentaryAssSubtitles(params) {
+  const { width, height } = getTargetDimensions(params.aspectRatio);
+  const hasDevanagari = params.scenes.some((s) => /[\u0900-\u097F]/.test(s.narrationText));
+  const fontName = hasDevanagari ? "Noto Sans Devanagari" : "Noto Sans";
+  const style = params.captionStyle || "ass_word_highlight";
+  const fontSize = params.aspectRatio === "9:16" ? style === "clean_minimal" ? 54 : 60 : params.aspectRatio === "16:9" ? 52 : 54;
+  const marginV = params.aspectRatio === "9:16" ? 320 : params.aspectRatio === "16:9" ? 88 : 115;
+  const marginSide = params.aspectRatio === "16:9" ? 140 : 72;
+  const primaryCol = style === "clean_minimal" ? "&H00ECF3F6" : "&H0066D1FF";
+  const secondaryCol = "&H00ECF3F6";
+  const outlineCol = "&H00141412";
+  const backCol = style === "editorial_lower_third" ? "&HCC17191A" : "&H90141412";
+  const borderStyle = style === "editorial_lower_third" ? 3 : 1;
+  const header = `[Script Info]
+ScriptType: v4.00+
+PlayResX: ${width}
+PlayResY: ${height}
+ScaledBorderAndShadow: yes
+WrapStyle: 1
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: DocCap,${fontName},${fontSize},${primaryCol},${secondaryCol},${outlineCol},${backCol},-1,0,0,0,100,100,0,0,${borderStyle},3.2,1.6,2,${marginSide},${marginSide},${marginV},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+`;
+  const events = [];
+  const wordsPerWindow = params.aspectRatio === "9:16" ? 5 : 7;
+  for (const scene of params.scenes) {
+    const words = escapeAssText(scene.narrationText).split(/\s+/).filter(Boolean);
+    if (!words.length) continue;
+    const totalDur = Math.max(0.6, scene.endSec - scene.startSec);
+    const groups = [];
+    for (let i = 0; i < words.length; i += wordsPerWindow) {
+      groups.push(words.slice(i, i + wordsPerWindow));
+    }
+    const totalWords = words.length;
+    let cursorSec = scene.startSec;
+    for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+      const grp = groups[gIdx];
+      const isLastGroup = gIdx === groups.length - 1;
+      const grpDur = isLastGroup ? Math.max(0.35, scene.endSec - cursorSec) : Math.max(0.35, grp.length / totalWords * totalDur);
+      const grpEnd = isLastGroup ? scene.endSec : Math.min(scene.endSec, cursorSec + grpDur);
+      if (style === "ass_word_highlight") {
+        const totalCs = Math.max(12, Math.round((grpEnd - cursorSec) * 100));
+        const charWeights = grp.map((w) => Math.max(2, w.length));
+        const sumChars = charWeights.reduce((a, b) => a + b, 0);
+        let usedCs = 0;
+        const kParts = grp.map((w, wIdx) => {
+          const isLastWord = wIdx === grp.length - 1;
+          const cs = isLastWord ? Math.max(8, totalCs - usedCs) : Math.max(8, Math.round(charWeights[wIdx] / sumChars * totalCs));
+          usedCs += cs;
+          return `{\\kf${cs}}${w}`;
+        });
+        events.push(
+          `Dialogue: 0,${formatAssTimestamp(cursorSec)},${formatAssTimestamp(grpEnd)},DocCap,,0,0,0,,${kParts.join(" ")}`
+        );
+      } else {
+        events.push(
+          `Dialogue: 0,${formatAssTimestamp(cursorSec)},${formatAssTimestamp(grpEnd)},DocCap,,0,0,0,,${grp.join(" ")}`
+        );
+      }
+      cursorSec = grpEnd;
+    }
+  }
+  return header + events.join("\n") + "\n";
+}
+async function synthesizeLocalAmbientBedWav(params) {
+  await fs7.mkdir(path7.dirname(params.outputWavPath), { recursive: true });
+  const dur = Math.max(5, Math.min(180, Math.ceil(params.durationSec || 32)));
+  let expr = "";
+  if (params.mood === "tech_pulse") {
+    expr = "0.045*sin(2*PI*110*t)*(0.55+0.45*sin(2*PI*2*t))+0.03*sin(2*PI*165*t)*(0.5+0.5*sin(2*PI*4*t))+0.02*sin(2*PI*220*t)*(0.5+0.5*sin(2*PI*t/2))";
+  } else if (params.mood === "minimal_acoustic") {
+    expr = "0.045*sin(2*PI*146.83*t)*(0.6+0.4*sin(2*PI*t/3.2))+0.035*sin(2*PI*220*t)*(0.55+0.45*sin(2*PI*t/2.4))+0.02*sin(2*PI*293.66*t)*(0.5+0.5*sin(2*PI*t/4.1))";
+  } else {
+    expr = "0.05*sin(2*PI*98*t)*(0.6+0.4*sin(2*PI*t/3.5))+0.035*sin(2*PI*146.83*t)*(0.55+0.45*sin(2*PI*t/2.8))+0.022*sin(2*PI*196*t)*(0.5+0.5*sin(2*PI*t/4.5))";
+  }
+  await execFileAsync4(
+    "ffmpeg",
+    [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      `aevalsrc=${expr}:s=48000:c=stereo:d=${dur}`,
+      "-af",
+      `lowpass=f=1400,afade=t=in:st=0:d=1.2,afade=t=out:st=${Math.max(1, dur - 1.5)}:d=1.5`,
+      "-c:a",
+      "pcm_s16le",
+      params.outputWavPath
+    ],
+    { timeout: 2e4 }
+  );
+}
+async function prepareNormalizedSceneSegment(params) {
+  const { width, height } = getTargetDimensions(params.aspectRatio);
+  const segDur = Math.max(1.2, Number(params.targetSegDurationSec.toFixed(2)));
+  const grade = colorGradeFilterForPreset(params.colorGrade);
+  const hasValidVideo = Boolean(params.clipDiskPath);
+  const hasAvatarPip = Boolean(params.scene.includeAvatar && params.portraitDiskPath);
+  const args = ["-y", "-threads", "1"];
+  if (hasValidVideo && params.clipDiskPath) {
+    const clipDur = params.clipDurationSec || 5;
+    if (clipDur < segDur + 0.15) {
+      args.push("-stream_loop", "-1");
+    } else {
+      const maxOffset = Math.max(0, clipDur - segDur - 0.2);
+      const offset = Number(Math.min(maxOffset, (params.scene.sceneIndex || 0) % 3 * 0.6).toFixed(2));
+      if (offset > 0.1) args.push("-ss", String(offset));
+      args.push("-t", String((segDur + 0.25).toFixed(2)));
+    }
+    args.push("-i", params.clipDiskPath);
+  } else {
+    const palettes = [
+      ["0x101824", "0x1e2f3d"],
+      ["0x1b1a17", "0x2d2821"],
+      ["0x12211d", "0x233830"],
+      ["0x1f1826", "0x33273d"]
+    ];
+    const pal = palettes[(params.scene.sceneIndex || 0) % palettes.length];
+    const gW = Math.max(180, Math.round(width / 4 / 2) * 2);
+    const gH = Math.max(180, Math.round(height / 4 / 2) * 2);
+    args.push(
+      "-f",
+      "lavfi",
+      "-t",
+      String(segDur),
+      "-i",
+      `gradients=s=${gW}x${gH}:r=30:c0=${pal[0]}:c1=${pal[1]}:speed=0.04`
+    );
+  }
+  if (hasAvatarPip && params.portraitDiskPath) {
+    if (params.presenterIsVideo) {
+      args.push("-stream_loop", "-1", "-i", params.portraitDiskPath);
+    } else {
+      args.push("-loop", "1", "-i", params.portraitDiskPath);
+    }
+  }
+  const tr = params.scene.transitionType || "cut";
+  const fadeSuffix = tr === "fade" ? `,fade=t=in:st=0:d=0.16` : tr === "dissolve" ? `,fade=t=in:st=0:d=0.10` : "";
+  const gradeW = Math.max(360, Math.round(width * 0.5 / 2) * 2);
+  const gradeH = Math.max(360, Math.round(height * 0.5 / 2) * 2);
+  const baseChain = hasValidVideo ? `[0:v]scale=${gradeW}:${gradeH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${gradeW}:${gradeH},fps=30,${grade}${fadeSuffix},scale=${width}:${height}:flags=fast_bilinear,setsar=1` : `[0:v]fps=30,${grade}${fadeSuffix},scale=${width}:${height}:flags=fast_bilinear,setsar=1`;
+  let filterComplex = "";
+  if (hasAvatarPip) {
+    const pipW = params.aspectRatio === "16:9" ? 280 : 240;
+    const pipH = params.aspectRatio === "16:9" ? 280 : 280;
+    const marginX = params.aspectRatio === "16:9" ? 48 : 36;
+    const marginY = params.aspectRatio === "9:16" ? 440 : 120;
+    filterComplex = `${baseChain}[bg];[1:v]scale=${pipW}:${pipH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${pipW}:${pipH},setsar=1,format=rgba,pad=${pipW + 8}:${pipH + 8}:4:4:color=#D8B36A@0.9[pip];[bg][pip]overlay=W-w-${marginX}:H-h-${marginY}:shortest=1,format=yuv420p[vout]`;
+  } else {
+    filterComplex = `${baseChain},format=yuv420p[vout]`;
+  }
+  args.push(
+    "-t",
+    String(segDur),
+    "-filter_complex",
+    filterComplex,
+    "-map",
+    "[vout]",
+    "-an",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "ultrafast",
+    "-crf",
+    "21",
+    "-r",
+    "30",
+    "-video_track_timescale",
+    "15360",
+    params.outputSegmentPath
+  );
+  await execFileAsync4("ffmpeg", args, { timeout: 6e4 });
+  return { usedFallback: !hasValidVideo };
+}
+async function concatSegmentsWithSmoothTransitions(params) {
+  if (params.segmentPaths.length === 1) {
+    await fs7.copyFile(params.segmentPaths[0], params.outputVideoPath);
+    return;
+  }
+  const concatListPath = path7.join(params.workDir, "concat.txt");
+  const lines = params.segmentPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n");
+  await fs7.writeFile(concatListPath, lines);
+  await execFileAsync4(
+    "ffmpeg",
+    [
+      "-y",
+      "-f",
+      "concat",
+      "-safe",
+      "0",
+      "-i",
+      concatListPath,
+      "-c",
+      "copy",
+      "-avoid_negative_ts",
+      "make_zero",
+      params.outputVideoPath
+    ],
+    { timeout: 3e4 }
+  );
+}
+async function validateRenderedDocumentaryMp4(params) {
+  const target = getTargetDimensions(params.expectedAspectRatio);
+  try {
+    const { stdout } = await execFileAsync4(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,width,height,r_frame_rate:format=duration",
+        "-of",
+        "json",
+        params.videoPath
+      ],
+      { timeout: 1e4 }
+    );
+    const parsed = JSON.parse(stdout || "{}");
+    const vStream = parsed.streams?.find((s) => s.codec_type === "video");
+    const aStream = parsed.streams?.find((s) => s.codec_type === "audio");
+    const hasVideoStream = Boolean(vStream?.width && vStream?.height);
+    const hasAudioStream = Boolean(aStream);
+    const width = vStream?.width || 0;
+    const height = vStream?.height || 0;
+    const durationSec = Number.parseFloat(parsed.format?.duration || "0") || 0;
+    let fps = 0;
+    if (vStream?.r_frame_rate && vStream.r_frame_rate.includes("/")) {
+      const [n, d] = vStream.r_frame_rate.split("/").map(Number);
+      if (d > 0) fps = Number((n / d).toFixed(2));
+    }
+    let nonBlackChecked = false;
+    let blackWarning = "";
+    try {
+      const { stderr } = await execFileAsync4(
+        "ffmpeg",
+        [
+          "-threads",
+          "2",
+          "-i",
+          params.videoPath,
+          "-vf",
+          "fps=2,scale=320:-2,blackdetect=d=2.0:pix_th=0.08",
+          "-an",
+          "-f",
+          "null",
+          "-"
+        ],
+        { timeout: 12e3 }
+      );
+      nonBlackChecked = true;
+      const matches = stderr.match(/black_duration:([0-9.]+)/g) || [];
+      const maxBlack = matches.reduce((mx, m) => Math.max(mx, Number(m.split(":")[1]) || 0), 0);
+      if (maxBlack > Math.max(3, durationSec * 0.45)) {
+        blackWarning = `Detected extended black interval (${maxBlack.toFixed(1)}s).`;
+      }
+    } catch {
+      nonBlackChecked = false;
+    }
+    const minDur = params.minDurationSec ?? 4;
+    const passed = hasVideoStream && (!params.expectAudio || hasAudioStream) && width === target.width && height === target.height && durationSec >= minDur && fps >= 24 && !blackWarning;
+    const notes = passed ? `Verified ${width}x${height} @ ${fps}fps, ${durationSec.toFixed(1)}s${hasAudioStream ? " with audio" : ""}.` : blackWarning || `Validation mismatch (video=${hasVideoStream}, audio=${hasAudioStream}, ${width}x${height}, ${durationSec.toFixed(1)}s).`;
+    return {
+      passed,
+      hasVideoStream,
+      hasAudioStream,
+      width,
+      height,
+      durationSec: Number(durationSec.toFixed(2)),
+      fps,
+      nonBlackChecked,
+      notes
+    };
+  } catch (err) {
+    return {
+      passed: false,
+      hasVideoStream: false,
+      hasAudioStream: false,
+      width: 0,
+      height: 0,
+      durationSec: 0,
+      fps: 0,
+      nonBlackChecked: false,
+      notes: err?.message || "Quality verification failed."
+    };
+  }
+}
+async function renderDocumentaryVideoFFmpeg(params) {
+  const workDir = path7.join(
+    path7.dirname(params.outputVideoPath),
+    `doc_work_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+  );
+  await fs7.mkdir(workDir, { recursive: true });
+  await fs7.mkdir(path7.dirname(params.outputVideoPath), { recursive: true });
+  await fs7.mkdir(path7.dirname(params.outputThumbPath), { recursive: true });
+  try {
+    params.onStage?.("assembling_video", `Preparing ${params.scenes.length} documentary scenes`, 57);
+    const count = params.scenes.length;
+    const segmentPaths = new Array(count);
+    const segmentDurations = new Array(count);
+    const transitions = new Array(count);
+    let fallbackSceneCount = 0;
+    let completedCount = 0;
+    let nextIdx = 0;
+    const workerCount = Math.min(2, Math.max(1, count));
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const i = nextIdx++;
+          if (i >= count) break;
+          const scene = params.scenes[i];
+          const tr = scene.transitionType || "cut";
+          const targetSegDur = Math.max(1.4, scene.estimatedDurationSec);
+          const clipPath = params.clipDiskPaths[i];
+          let validClipPath;
+          let clipDur = params.clipDurationsSec?.[i];
+          if (clipPath) {
+            if (clipDur && clipDur > 0.8) {
+              validClipPath = clipPath;
+            } else {
+              const probe = await validateVideoFileWithFfprobe(clipPath);
+              if (probe.valid) {
+                validClipPath = clipPath;
+                clipDur = probe.durationSec;
+              }
+            }
+          }
+          const segOut = path7.join(workDir, `seg_${String(i).padStart(2, "0")}.mp4`);
+          const prep = await prepareNormalizedSceneSegment({
+            scene,
+            clipDiskPath: validClipPath,
+            clipDurationSec: clipDur,
+            portraitDiskPath: params.portraitDiskPath,
+            presenterIsVideo: params.presenterIsVideo,
+            aspectRatio: params.aspectRatio,
+            colorGrade: params.colorGrade || "teal_amber_cinema",
+            targetSegDurationSec: targetSegDur,
+            outputSegmentPath: segOut
+          });
+          if (prep.usedFallback) fallbackSceneCount++;
+          segmentPaths[i] = segOut;
+          segmentDurations[i] = targetSegDur;
+          transitions[i] = tr;
+          completedCount++;
+          const segPct = Math.min(72, 57 + Math.round(completedCount / count * 15));
+          params.onStage?.(
+            "assembling_video",
+            `Normalized ${completedCount} of ${count} documentary scenes`,
+            segPct
+          );
+        }
+      })
+    );
+    params.onStage?.("assembling_video", "Concatenating documentary timeline", 73);
+    const assembledVideoPath = path7.join(workDir, "assembled_silent.mp4");
+    await concatSegmentsWithSmoothTransitions({
+      segmentPaths,
+      segmentDurations,
+      transitions,
+      workDir,
+      outputVideoPath: assembledVideoPath
+    });
+    const totalTimelineSec = params.scenes.reduce((sum, s) => sum + s.estimatedDurationSec, 0);
+    let assPath = null;
+    if (params.subtitlesEnabled) {
+      params.onStage?.("generating_captions", "Synchronizing dynamic animated captions", 76);
+      const assContent = buildDocumentaryAssSubtitles({
+        scenes: params.scenes,
+        aspectRatio: params.aspectRatio,
+        captionStyle: params.captionStyle || "ass_word_highlight"
+      });
+      assPath = path7.join(workDir, "captions.ass");
+      await fs7.writeFile(assPath, assContent, "utf-8");
+    }
+    const musicMood = params.musicMood || "warm_investigative";
+    let musicBedPath = null;
+    if (musicMood !== "off") {
+      params.onStage?.("mixing_audio", "Mastering narration and ducked documentary music bed", 82);
+      musicBedPath = path7.join(workDir, "ambient_bed.wav");
+      await synthesizeLocalAmbientBedWav({
+        mood: musicMood,
+        durationSec: 4,
+        outputWavPath: musicBedPath
+      });
+    } else if (params.audioPath) {
+      params.onStage?.("mixing_audio", "Mastering narration audio track", 82);
+    }
+    params.onStage?.("encoding_mp4", "Encoding final H.264 documentary MP4", 88);
+    const masterArgs = ["-y", "-threads", "2", "-i", assembledVideoPath];
+    let audioInputIdx = -1;
+    let musicInputIdx = -1;
+    if (params.audioPath) {
+      audioInputIdx = 1;
+      masterArgs.push("-i", params.audioPath);
+      if (musicBedPath) {
+        musicInputIdx = 2;
+        masterArgs.push("-stream_loop", "-1", "-t", totalTimelineSec.toFixed(2), "-i", musicBedPath);
+      }
+    } else if (musicBedPath) {
+      musicInputIdx = 1;
+      masterArgs.push("-stream_loop", "-1", "-t", totalTimelineSec.toFixed(2), "-i", musicBedPath);
+    }
+    const vFilters = [];
+    if (assPath) {
+      vFilters.push(`ass='${escapeAssFilterPath(assPath)}'`);
+    }
+    if (params.aiDisclosureWatermark) {
+      const wm = (params.watermarkText || "TwinCatch Documentary").replace(/[:'\\]/g, "").slice(0, 42);
+      vFilters.push(
+        `drawtext=text='${wm}':fontsize=20:fontcolor=white@0.65:x=w-tw-28:y=26:box=1:boxcolor=black@0.35:boxborderw=6`
+      );
+    }
+    const filterComplexParts = [];
+    if (vFilters.length > 0) {
+      filterComplexParts.push(`[0:v]${vFilters.join(",")}[vfinal]`);
+    }
+    let audioMapArg = "";
+    if (audioInputIdx !== -1 && musicInputIdx !== -1) {
+      filterComplexParts.push(
+        `[${audioInputIdx}:a]aresample=48000:async=1,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asplit=2[voice_main][voice_sc];[${musicInputIdx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume=0.22[bed_raw];[bed_raw][voice_sc]sidechaincompress=threshold=0.025:ratio=4:attack=35:release=350,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[bed_ducked];[voice_main][bed_ducked]amix=inputs=2:duration=first:dropout_transition=2[afinal]`
+      );
+      audioMapArg = "[afinal]";
+    } else if (audioInputIdx !== -1) {
+      filterComplexParts.push(
+        `[${audioInputIdx}:a]aresample=48000:async=1,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[afinal]`
+      );
+      audioMapArg = "[afinal]";
+    } else if (musicInputIdx !== -1) {
+      filterComplexParts.push(
+        `[${musicInputIdx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume=0.35[afinal]`
+      );
+      audioMapArg = "[afinal]";
+    }
+    if (filterComplexParts.length > 0) {
+      masterArgs.push("-filter_complex", filterComplexParts.join(";"));
+      masterArgs.push("-map", vFilters.length > 0 ? "[vfinal]" : "0:v");
+    } else {
+      masterArgs.push("-map", "0:v");
+    }
+    if (audioMapArg) {
+      masterArgs.push("-map", audioMapArg, "-c:a", "aac", "-b:a", "192k", "-shortest");
+    } else {
+      masterArgs.push("-an");
+    }
+    masterArgs.push(
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-crf",
+      "21",
+      "-pix_fmt",
+      "yuv420p",
+      "-movflags",
+      "+faststart",
+      params.outputVideoPath
+    );
+    await execFileAsync4("ffmpeg", masterArgs, { timeout: 12e4 });
+    await execFileAsync4(
+      "ffmpeg",
+      [
+        "-y",
+        "-ss",
+        String(Math.min(1.8, Math.max(0.2, totalTimelineSec * 0.1))),
+        "-i",
+        params.outputVideoPath,
+        "-frames:v",
+        "1",
+        "-q:v",
+        "3",
+        params.outputThumbPath
+      ],
+      { timeout: 15e3 }
+    );
+    params.onStage?.("validating_output", "Verifying rendered MP4 streams and playability");
+    const quality = await validateRenderedDocumentaryMp4({
+      videoPath: params.outputVideoPath,
+      expectAudio: Boolean(params.audioPath || musicBedPath),
+      expectedAspectRatio: params.aspectRatio,
+      minDurationSec: Math.max(3, totalTimelineSec - 3.5)
+    });
+    return {
+      durationSec: quality.durationSec || Number(totalTimelineSec.toFixed(2)),
+      fallbackSceneCount,
+      realFootageSceneCount: Math.max(0, params.scenes.length - fallbackSceneCount),
+      quality
+    };
+  } finally {
+    await fs7.rm(workDir, { recursive: true, force: true }).catch(() => {
+    });
+  }
+}
+
 // server/documentaryRunner.ts
-import crypto6 from "node:crypto";
-import fs10 from "node:fs/promises";
-import path10 from "node:path";
+import crypto7 from "node:crypto";
+import fs11 from "node:fs/promises";
+import path11 from "node:path";
 import express from "express";
 
 // server/auth.ts
-import crypto3 from "node:crypto";
-import fs5 from "node:fs/promises";
-import path5 from "node:path";
-var DATA_ROOT2 = path5.resolve(process.cwd(), "data");
-var USERS_FILE = path5.join(DATA_ROOT2, "users.json");
-var AUTH_SESSIONS_FILE = path5.join(DATA_ROOT2, "auth-sessions.json");
+import crypto5 from "node:crypto";
+import fs8 from "node:fs/promises";
+import path8 from "node:path";
+var DATA_ROOT3 = path8.resolve(process.cwd(), "data");
+var USERS_FILE = path8.join(DATA_ROOT3, "users.json");
+var AUTH_SESSIONS_FILE = path8.join(DATA_ROOT3, "auth-sessions.json");
 var AUTH_COOKIE_NAME = "tf_auth_session";
 var SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1e3;
 var authWriteQueue = Promise.resolve();
@@ -3967,10 +5894,10 @@ function serializeAuthWrite(fn) {
   return next;
 }
 function getUsersFilePath(customPath) {
-  return customPath ? path5.resolve(customPath) : USERS_FILE;
+  return customPath ? path8.resolve(customPath) : USERS_FILE;
 }
 function getSessionsFilePath(customPath) {
-  return customPath ? path5.resolve(customPath) : AUTH_SESSIONS_FILE;
+  return customPath ? path8.resolve(customPath) : AUTH_SESSIONS_FILE;
 }
 function normalizeAccountEmail(rawEmail) {
   return String(rawEmail || "").trim().toLowerCase();
@@ -3987,9 +5914,9 @@ function toPublicUserAccount(u) {
   };
 }
 async function hashUserPassword(password) {
-  const salt = crypto3.randomBytes(16).toString("hex");
+  const salt = crypto5.randomBytes(16).toString("hex");
   const derived = await new Promise((resolve, reject) => {
-    crypto3.scrypt(password, salt, 64, { N: 16384, r: 8, p: 1 }, (err, key) => {
+    crypto5.scrypt(password, salt, 64, { N: 16384, r: 8, p: 1 }, (err, key) => {
       if (err) reject(err);
       else resolve(key);
     });
@@ -4002,18 +5929,18 @@ async function verifyUserPassword(password, storedHash) {
   const [, salt, expectedHex] = parts;
   if (!salt || !expectedHex) return false;
   const derived = await new Promise((resolve, reject) => {
-    crypto3.scrypt(password, salt, 64, { N: 16384, r: 8, p: 1 }, (err, key) => {
+    crypto5.scrypt(password, salt, 64, { N: 16384, r: 8, p: 1 }, (err, key) => {
       if (err) reject(err);
       else resolve(key);
     });
   });
   const expectedBuf = Buffer.from(expectedHex, "hex");
   if (expectedBuf.length !== derived.length) return false;
-  return crypto3.timingSafeEqual(expectedBuf, derived);
+  return crypto5.timingSafeEqual(expectedBuf, derived);
 }
 async function readUsersLedger(customPath) {
   try {
-    const raw = await fs5.readFile(getUsersFilePath(customPath), "utf8");
+    const raw = await fs8.readFile(getUsersFilePath(customPath), "utf8");
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -4022,14 +5949,14 @@ async function readUsersLedger(customPath) {
 }
 async function writeUsersLedger(users, customPath) {
   const filePath = getUsersFilePath(customPath);
-  await fs5.mkdir(path5.dirname(filePath), { recursive: true });
+  await fs8.mkdir(path8.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${Date.now()}.tmp`;
-  await fs5.writeFile(tmp, JSON.stringify(users, null, 2), { mode: 384 });
-  await fs5.rename(tmp, filePath);
+  await fs8.writeFile(tmp, JSON.stringify(users, null, 2), { mode: 384 });
+  await fs8.rename(tmp, filePath);
 }
 async function readSessionsLedger(customPath) {
   try {
-    const raw = await fs5.readFile(getSessionsFilePath(customPath), "utf8");
+    const raw = await fs8.readFile(getSessionsFilePath(customPath), "utf8");
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     const now = Date.now();
@@ -4040,13 +5967,13 @@ async function readSessionsLedger(customPath) {
 }
 async function writeSessionsLedger(sessions, customPath) {
   const filePath = getSessionsFilePath(customPath);
-  await fs5.mkdir(path5.dirname(filePath), { recursive: true });
+  await fs8.mkdir(path8.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${Date.now()}.tmp`;
-  await fs5.writeFile(tmp, JSON.stringify(sessions.slice(0, 500), null, 2), { mode: 384 });
-  await fs5.rename(tmp, filePath);
+  await fs8.writeFile(tmp, JSON.stringify(sessions.slice(0, 500), null, 2), { mode: 384 });
+  await fs8.rename(tmp, filePath);
 }
 function hashSessionToken(rawToken) {
-  return crypto3.createHash("sha256").update(rawToken, "utf8").digest("hex");
+  return crypto5.createHash("sha256").update(rawToken, "utf8").digest("hex");
 }
 async function registerEmailAccount(params) {
   const email = normalizeAccountEmail(params.email);
@@ -4067,7 +5994,7 @@ async function registerEmailAccount(params) {
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const record = {
-      id: `usr_${crypto3.randomBytes(8).toString("hex")}`,
+      id: `usr_${crypto5.randomBytes(8).toString("hex")}`,
       email,
       displayName,
       passwordHash: await hashUserPassword(password),
@@ -4102,7 +6029,7 @@ async function authenticateEmailAccount(params) {
 }
 async function issueAuthSessionToken(userId, sessionsFilePath) {
   return serializeAuthWrite(async () => {
-    const token = crypto3.randomBytes(32).toString("hex");
+    const token = crypto5.randomBytes(32).toString("hex");
     const tokenHash = hashSessionToken(token);
     const now = /* @__PURE__ */ new Date();
     const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
@@ -4162,7 +6089,7 @@ async function resolveAuthenticatedAccount(req, opts) {
   const match = sessions.find((s) => {
     const a = Buffer.from(s.tokenHash, "hex");
     const b = Buffer.from(tokenHash, "hex");
-    return a.length === b.length && crypto3.timingSafeEqual(a, b);
+    return a.length === b.length && crypto5.timingSafeEqual(a, b);
   });
   if (!match) return null;
   const users = await readUsersLedger(opts?.usersFilePath);
@@ -4214,13 +6141,52 @@ function resolveAccountOwnerKey(authUser, fallbackSessionId) {
   if (authUser?.id) return authUser.id;
   return fallbackSessionId;
 }
+var AUTH_RATE_WINDOW_MS = 15 * 60 * 1e3;
+var AUTH_RATE_MAX_ATTEMPTS = 12;
+var authAttemptBuckets = /* @__PURE__ */ new Map();
+function extractAuthClientKey(req, emailRaw) {
+  const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  const ip = fwd || req.ip || req.socket?.remoteAddress || "unknown";
+  const email = normalizeAccountEmail(emailRaw || "");
+  return email ? `${ip}::${email}` : `${ip}::global`;
+}
+function checkAuthRateLimit(bucketKey, opts) {
+  const now = opts?.nowMs ?? Date.now();
+  const windowMs = opts?.windowMs ?? AUTH_RATE_WINDOW_MS;
+  const maxAttempts = opts?.maxAttempts ?? AUTH_RATE_MAX_ATTEMPTS;
+  if (authAttemptBuckets.size > 2e3) {
+    for (const [k, stamps] of authAttemptBuckets.entries()) {
+      const fresh = stamps.filter((t) => now - t < windowMs);
+      if (fresh.length === 0) authAttemptBuckets.delete(k);
+      else authAttemptBuckets.set(k, fresh);
+    }
+  }
+  const existing = (authAttemptBuckets.get(bucketKey) || []).filter((t) => now - t < windowMs);
+  authAttemptBuckets.set(bucketKey, existing);
+  if (existing.length >= maxAttempts) {
+    const oldest = existing[0] ?? now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1e3));
+    return { allowed: false, retryAfterSec, remaining: 0 };
+  }
+  return { allowed: true, remaining: Math.max(0, maxAttempts - existing.length) };
+}
+function recordAuthAttemptFailure(bucketKey, opts) {
+  const now = opts?.nowMs ?? Date.now();
+  const windowMs = opts?.windowMs ?? AUTH_RATE_WINDOW_MS;
+  const existing = (authAttemptBuckets.get(bucketKey) || []).filter((t) => now - t < windowMs);
+  existing.push(now);
+  authAttemptBuckets.set(bucketKey, existing);
+}
+function clearAuthAttemptBucket(bucketKey) {
+  authAttemptBuckets.delete(bucketKey);
+}
 
 // server/billing.ts
-import crypto4 from "node:crypto";
-import fs6 from "node:fs/promises";
-import path6 from "node:path";
-var DATA_ROOT3 = path6.resolve(process.cwd(), "data");
-var RATE_LIMITS_PATH = path6.join(DATA_ROOT3, "rate-limits.json");
+import crypto6 from "node:crypto";
+import fs9 from "node:fs/promises";
+import path9 from "node:path";
+var DATA_ROOT4 = path9.resolve(process.cwd(), "data");
+var RATE_LIMITS_PATH = path9.join(DATA_ROOT4, "rate-limits.json");
 var writeQueue = Promise.resolve();
 function serializeWrite(fn) {
   const next = writeQueue.then(fn, fn);
@@ -4253,7 +6219,7 @@ function isOwnerAuthorized(req) {
   const a = Buffer.from(expected, "utf8");
   const b = Buffer.from(supplied, "utf8");
   if (a.length !== b.length) return false;
-  return crypto4.timingSafeEqual(a, b);
+  return crypto6.timingSafeEqual(a, b);
 }
 function getGeminiQuotaLimits() {
   const hourly = Math.max(3, Math.min(200, Number(process.env.TESTER_GEMINI_HOURLY_LIMIT) || 18));
@@ -4262,7 +6228,7 @@ function getGeminiQuotaLimits() {
 }
 async function readRateLimits() {
   try {
-    const raw = await fs6.readFile(RATE_LIMITS_PATH, "utf8");
+    const raw = await fs9.readFile(RATE_LIMITS_PATH, "utf8");
     const parsed = JSON.parse(raw);
     return {
       buckets: parsed?.buckets && typeof parsed.buckets === "object" ? parsed.buckets : {}
@@ -4272,8 +6238,8 @@ async function readRateLimits() {
   }
 }
 async function writeRateLimits(store) {
-  await fs6.mkdir(DATA_ROOT3, { recursive: true });
-  await fs6.writeFile(RATE_LIMITS_PATH, JSON.stringify(store, null, 2));
+  await fs9.mkdir(DATA_ROOT4, { recursive: true });
+  await fs9.writeFile(RATE_LIMITS_PATH, JSON.stringify(store, null, 2));
 }
 function resolveRateBucketKey(req, ownerKey) {
   const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
@@ -4372,702 +6338,6 @@ async function getBillingProtectionStatus(params) {
 
 // server/documentaryDirector.ts
 import { GoogleGenAI as GoogleGenAI3, ThinkingLevel as ThinkingLevel3, Type as Type3 } from "@google/genai";
-
-// server/footageProviders.ts
-import { execFile as execFile3 } from "node:child_process";
-import crypto5 from "node:crypto";
-import dns from "node:dns/promises";
-import fs7 from "node:fs/promises";
-import net from "node:net";
-import path7 from "node:path";
-import { promisify as promisify3 } from "node:util";
-var execFileAsync3 = promisify3(execFile3);
-var FOOTAGE_CACHE_ROOT = path7.resolve(process.cwd(), "data", "footage-cache");
-var QUERY_CACHE_TTL_MS = 24 * 60 * 60 * 1e3;
-var MAX_VIDEO_DOWNLOAD_BYTES = 65 * 1024 * 1024;
-var MAX_CACHE_CLIPS = 160;
-var ALLOWED_API_HOSTS = /* @__PURE__ */ new Set(["api.pexels.com", "pixabay.com"]);
-var ALLOWED_MEDIA_HOST_PATTERNS = [
-  /^videos\.pexels\.com$/i,
-  /^images\.pexels\.com$/i,
-  /^static-videos\.pexels\.com$/i,
-  /^player\.vimeo\.com$/i,
-  /^[a-z0-9-]+\.vimeocdn\.com$/i,
-  /^[a-z0-9.-]+\.akamaized\.net$/i,
-  /^cdn\.pixabay\.com$/i,
-  /^pixabay\.com$/i
-];
-function isPrivateOrReservedIp(ipRaw) {
-  const ip = ipRaw.replace(/^::ffff:/i, "");
-  const version = net.isIP(ip);
-  if (!version) return true;
-  if (version === 4) {
-    const parts = ip.split(".").map(Number);
-    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
-    const [a, b] = parts;
-    if (a === 0) return true;
-    if (a === 10) return true;
-    if (a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a >= 224) return true;
-    return false;
-  }
-  const lower = ip.toLowerCase();
-  if (lower === "::" || lower === "::1") return true;
-  if (lower.startsWith("fc") || lower.startsWith("fd")) return true;
-  if (/^fe[89ab]/i.test(lower)) return true;
-  return false;
-}
-async function validateExternalFootageUrl(rawUrl, kind, options) {
-  let parsed;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new Error(`Invalid URL blocked by SSRF guard: ${rawUrl.slice(0, 80)}`);
-  }
-  if (parsed.protocol !== "https:") {
-    throw new Error(`Only HTTPS footage URLs are permitted (blocked ${parsed.protocol}).`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error("Embedded URL credentials are not permitted.");
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (net.isIP(host)) {
-    throw new Error(`Direct IP footage URLs are blocked: ${host}`);
-  }
-  if (kind === "api") {
-    if (!ALLOWED_API_HOSTS.has(host)) {
-      throw new Error(`Disallowed footage API host: ${host}`);
-    }
-  } else {
-    const allowed = ALLOWED_MEDIA_HOST_PATTERNS.some((rx) => rx.test(host));
-    if (!allowed) {
-      throw new Error(`Disallowed footage media CDN host: ${host}`);
-    }
-  }
-  if (!options?.skipDnsCheck) {
-    const resolved = await dns.lookup(host, { all: true }).catch(() => []);
-    if (!resolved.length) {
-      throw new Error(`DNS resolution failed for footage host: ${host}`);
-    }
-    for (const entry of resolved) {
-      if (isPrivateOrReservedIp(entry.address)) {
-        throw new Error(`Blocked private/loopback address resolved for ${host}`);
-      }
-    }
-  }
-  return parsed;
-}
-async function fetchWithSafeRedirects(params) {
-  const fetcher = params.fetchFn || globalThis.fetch;
-  const maxRedirects = params.maxRedirects ?? 3;
-  let currentUrl = params.url;
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    await validateExternalFootageUrl(currentUrl, params.kind, {
-      skipDnsCheck: params.skipDnsCheck
-    });
-    const resp = await fetcher(currentUrl, {
-      method: "GET",
-      headers: params.headers,
-      redirect: "manual",
-      signal: AbortSignal.timeout(params.timeoutMs ?? 15e3)
-    });
-    if (resp.status >= 300 && resp.status < 400) {
-      const location = resp.headers.get("location");
-      if (!location) {
-        throw new Error(`Redirect response (${resp.status}) missing location header.`);
-      }
-      const nextUrl = new URL(location, currentUrl).toString();
-      currentUrl = nextUrl;
-      continue;
-    }
-    return resp;
-  }
-  throw new Error("Exceeded maximum safe redirect hops while fetching footage.");
-}
-async function fetchWithRetry(params) {
-  const maxRetries = params.maxRetries ?? 2;
-  let lastErr = null;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      const resp = await fetchWithSafeRedirects(params);
-      if (resp.status === 429 || resp.status >= 500) {
-        if (attempt < maxRetries) {
-          const delayMs = 350 * Math.pow(2, attempt);
-          await new Promise((r) => setTimeout(r, delayMs));
-          continue;
-        }
-      }
-      return resp;
-    } catch (err) {
-      lastErr = err instanceof Error ? err : new Error(String(err));
-      if (attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, 300 * Math.pow(2, attempt)));
-      }
-    }
-  }
-  throw lastErr || new Error("Footage request failed.");
-}
-function targetOrientationFromAspect(aspectRatio) {
-  if (aspectRatio === "9:16") return "portrait";
-  if (aspectRatio === "16:9") return "landscape";
-  return "square";
-}
-function classifyDimensions(width, height) {
-  if (!width || !height) return "landscape";
-  const ratio = width / height;
-  if (ratio < 0.88) return "portrait";
-  if (ratio > 1.15) return "landscape";
-  return "square";
-}
-function pickBestPexelsVideoFile(files, targetOrientation) {
-  const mp4s = files.filter(
-    (f) => f.link && (!f.file_type || f.file_type.toLowerCase().includes("mp4")) && (f.width || 0) >= 480 && (f.height || 0) >= 480
-  );
-  if (!mp4s.length) return null;
-  return [...mp4s].sort((a, b) => {
-    const scoreFile = (f) => {
-      const w = f.width || 0;
-      const h = f.height || 0;
-      const ori = classifyDimensions(w, h);
-      let s = 0;
-      if (ori === targetOrientation) s += 45;
-      else if (targetOrientation === "square" || ori === "square") s += 15;
-      const minSide = Math.min(w, h);
-      const maxSide = Math.max(w, h);
-      if (minSide >= 1080 && maxSide <= 2160) s += 35;
-      else if (minSide >= 720 && maxSide <= 1920) s += 30;
-      else if (minSide > 1440) s += 18;
-      else s += 8;
-      if ((f.quality || "").toLowerCase() === "hd") s += 8;
-      return s;
-    };
-    return scoreFile(b) - scoreFile(a);
-  })[0];
-}
-function computeKeywordRelevance(textBlob, keywords) {
-  const normText = textBlob.toLowerCase();
-  const tokens = keywords.flatMap((k) => k.toLowerCase().split(/[^a-z0-9\u0900-\u097f]+/i)).filter((w) => w.length >= 3);
-  if (!tokens.length) return 0.55;
-  const uniqueTokens = Array.from(new Set(tokens));
-  let matched = 0;
-  for (const t of uniqueTokens) {
-    if (normText.includes(t)) matched++;
-  }
-  const ratio = matched / uniqueTokens.length;
-  return Number(Math.min(1, 0.35 + ratio * 0.65).toFixed(3));
-}
-function computeTechnicalScore(params) {
-  const targetOri = targetOrientationFromAspect(params.targetAspectRatio);
-  const clipOri = classifyDimensions(params.width, params.height);
-  let oriScore = 0.35;
-  if (clipOri === targetOri) oriScore = 1;
-  else if (clipOri === "square" || targetOri === "square") oriScore = 0.65;
-  const minSide = Math.min(params.width || 0, params.height || 0);
-  const resScore = minSide >= 1080 ? 1 : minSide >= 720 ? 0.85 : minSide >= 540 ? 0.55 : 0.25;
-  const dur = Math.max(1, params.durationSec || 0);
-  const target = Math.max(2, params.targetDurationSec || 4);
-  const durScore = dur >= target ? 1 : dur >= target * 0.7 ? 0.8 : dur >= 2 ? 0.5 : 0.2;
-  return Number((oriScore * 0.45 + resScore * 0.35 + durScore * 0.2).toFixed(3));
-}
-async function searchPexelsVideos(params) {
-  const orientation = targetOrientationFromAspect(params.aspectRatio);
-  const perPage = Math.max(3, Math.min(20, params.perPage ?? 8));
-  const url = new URL("https://api.pexels.com/v1/videos/search");
-  url.searchParams.set("query", params.query.trim());
-  url.searchParams.set("orientation", orientation);
-  url.searchParams.set("size", "medium");
-  url.searchParams.set("per_page", String(perPage));
-  const resp = await fetchWithRetry({
-    url: url.toString(),
-    kind: "api",
-    headers: {
-      Authorization: params.apiKey.trim(),
-      Accept: "application/json"
-    },
-    timeoutMs: 12e3,
-    fetchFn: params.fetchFn,
-    skipDnsCheck: params.skipDnsCheck
-  });
-  if (resp.status === 401 || resp.status === 403) {
-    return { candidates: [], error: "Pexels API key was rejected (HTTP 401/403)." };
-  }
-  if (resp.status === 429) {
-    return { candidates: [], error: "Pexels API rate limit reached (HTTP 429)." };
-  }
-  if (!resp.ok) {
-    return { candidates: [], error: `Pexels API error (HTTP ${resp.status}).` };
-  }
-  const remainingHeader = resp.headers.get("X-Ratelimit-Remaining");
-  const rateLimitRemaining = remainingHeader ? Number(remainingHeader) : void 0;
-  const json = await resp.json();
-  const kw = params.keywords?.length ? params.keywords : [params.query];
-  const candidates = [];
-  for (const v of json.videos || []) {
-    const file = pickBestPexelsVideoFile(v.video_files || [], orientation);
-    if (!file?.link) continue;
-    const width = file.width || v.width || 1280;
-    const height = file.height || v.height || 720;
-    const durationSec = Math.max(1, Number(v.duration) || 6);
-    const slugTitle = (v.url || "").replace(/https?:\/\/www\.pexels\.com\/video\//i, "").replace(/[-/]+/g, " ").replace(/\d+/g, "").trim();
-    const title = slugTitle || `${params.query} documentary clip`;
-    const relevanceScore = computeKeywordRelevance(`${title} ${params.query}`, kw);
-    const technicalScore = computeTechnicalScore({
-      width,
-      height,
-      durationSec,
-      targetAspectRatio: params.aspectRatio,
-      targetDurationSec: params.targetDurationSec ?? 4
-    });
-    const combinedScore = Number((relevanceScore * 0.55 + technicalScore * 0.45).toFixed(3));
-    candidates.push({
-      id: `pexels_${v.id}`,
-      provider: "pexels",
-      providerClipId: String(v.id),
-      title,
-      tags: slugTitle ? slugTitle.split(/\s+/).filter((w) => w.length > 2) : [],
-      creatorName: v.user?.name || "Pexels Creator",
-      creatorUrl: v.user?.url || "https://www.pexels.com",
-      sourcePageUrl: v.url || `https://www.pexels.com/video/${v.id}/`,
-      licenseLabel: "Pexels Free Video License",
-      downloadUrl: file.link,
-      previewUrl: file.link,
-      thumbnailUrl: v.image || "",
-      width,
-      height,
-      durationSec,
-      fps: Number(file.fps) || 30,
-      mimeType: file.file_type || "video/mp4",
-      relevanceScore,
-      technicalScore,
-      combinedScore,
-      orientation: classifyDimensions(width, height)
-    });
-  }
-  candidates.sort((a, b) => b.combinedScore - a.combinedScore);
-  return { candidates, rateLimitRemaining };
-}
-function pickBestPixabayVariant(videos, targetOrientation) {
-  const ordered = [videos.large, videos.medium, videos.small, videos.tiny].filter(
-    (v) => Boolean(v?.url && (v.width || 0) >= 480 && (v.height || 0) >= 480)
-  );
-  if (!ordered.length) return null;
-  return [...ordered].sort((a, b) => {
-    const score = (v) => {
-      const w = v.width || 0;
-      const h = v.height || 0;
-      const ori = classifyDimensions(w, h);
-      let s = ori === targetOrientation ? 40 : 12;
-      const minSide = Math.min(w, h);
-      if (minSide >= 1080) s += 35;
-      else if (minSide >= 720) s += 30;
-      else s += 10;
-      return s;
-    };
-    return score(b) - score(a);
-  })[0];
-}
-async function searchPixabayVideos(params) {
-  const orientation = targetOrientationFromAspect(params.aspectRatio);
-  const perPage = Math.max(3, Math.min(20, params.perPage ?? 8));
-  const url = new URL("https://pixabay.com/api/videos/");
-  url.searchParams.set("key", params.apiKey.trim());
-  url.searchParams.set("q", params.query.trim());
-  url.searchParams.set("video_type", "film");
-  url.searchParams.set("safesearch", "true");
-  url.searchParams.set("order", "popular");
-  url.searchParams.set("per_page", String(perPage));
-  const resp = await fetchWithRetry({
-    url: url.toString(),
-    kind: "api",
-    headers: { Accept: "application/json" },
-    timeoutMs: 12e3,
-    fetchFn: params.fetchFn,
-    skipDnsCheck: params.skipDnsCheck
-  });
-  if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
-    return { candidates: [], error: "Pixabay API key was rejected or invalid." };
-  }
-  if (resp.status === 429) {
-    return { candidates: [], error: "Pixabay API rate limit reached (HTTP 429)." };
-  }
-  if (!resp.ok) {
-    return { candidates: [], error: `Pixabay API error (HTTP ${resp.status}).` };
-  }
-  const remainingHeader = resp.headers.get("X-RateLimit-Remaining");
-  const rateLimitRemaining = remainingHeader ? Number(remainingHeader) : void 0;
-  const json = await resp.json();
-  const kw = params.keywords?.length ? params.keywords : [params.query];
-  const candidates = [];
-  for (const h of json.hits || []) {
-    const variant = pickBestPixabayVariant(h.videos || {}, orientation);
-    if (!variant?.url) continue;
-    const width = variant.width || 1280;
-    const height = variant.height || 720;
-    const durationSec = Math.max(1, Number(h.duration) || 6);
-    const tags = (h.tags || "").split(",").map((t) => t.trim()).filter(Boolean);
-    const title = tags.slice(0, 4).join(", ") || `${params.query} clip`;
-    const relevanceScore = computeKeywordRelevance(`${h.tags || ""} ${params.query}`, kw);
-    const technicalScore = computeTechnicalScore({
-      width,
-      height,
-      durationSec,
-      targetAspectRatio: params.aspectRatio,
-      targetDurationSec: params.targetDurationSec ?? 4
-    });
-    const combinedScore = Number((relevanceScore * 0.55 + technicalScore * 0.45).toFixed(3));
-    candidates.push({
-      id: `pixabay_${h.id}`,
-      provider: "pixabay",
-      providerClipId: String(h.id),
-      title,
-      tags,
-      creatorName: h.user || "Pixabay Creator",
-      creatorUrl: h.user_id ? `https://pixabay.com/users/${h.user || "creator"}-${h.user_id}/` : "https://pixabay.com",
-      sourcePageUrl: h.pageURL || `https://pixabay.com/videos/id-${h.id}/`,
-      licenseLabel: "Pixabay Content License (Free Commercial Use)",
-      downloadUrl: variant.url,
-      previewUrl: variant.url,
-      thumbnailUrl: h.picture_id ? `https://i.vimeocdn.com/video/${h.picture_id}_640x360.jpg` : "",
-      width,
-      height,
-      durationSec,
-      fps: 30,
-      mimeType: "video/mp4",
-      relevanceScore,
-      technicalScore,
-      combinedScore,
-      orientation: classifyDimensions(width, height)
-    });
-  }
-  candidates.sort((a, b) => b.combinedScore - a.combinedScore);
-  return { candidates, rateLimitRemaining };
-}
-function cachePaths(cacheRoot = FOOTAGE_CACHE_ROOT) {
-  return {
-    root: path7.resolve(cacheRoot),
-    clipsDir: path7.join(path7.resolve(cacheRoot), "clips"),
-    indexFile: path7.join(path7.resolve(cacheRoot), "index.json")
-  };
-}
-async function readCacheIndex(cacheRoot = FOOTAGE_CACHE_ROOT) {
-  const { indexFile } = cachePaths(cacheRoot);
-  try {
-    const raw = await fs7.readFile(indexFile, "utf-8");
-    const parsed = JSON.parse(raw);
-    return {
-      queries: parsed.queries || {},
-      clips: parsed.clips || {}
-    };
-  } catch {
-    return { queries: {}, clips: {} };
-  }
-}
-async function writeCacheIndex(idx, cacheRoot = FOOTAGE_CACHE_ROOT) {
-  const { root, clipsDir, indexFile } = cachePaths(cacheRoot);
-  await fs7.mkdir(clipsDir, { recursive: true });
-  const tmp = path7.join(root, `index.${Date.now()}.tmp`);
-  await fs7.writeFile(tmp, JSON.stringify(idx, null, 2));
-  await fs7.rename(tmp, indexFile);
-}
-function buildQueryCacheKey(provider, query, aspectRatio) {
-  return crypto5.createHash("sha256").update(`${provider}:${aspectRatio}:${query.trim().toLowerCase()}`).digest("hex").slice(0, 24);
-}
-async function validateVideoFileWithFfprobe(filePath) {
-  try {
-    const stat = await fs7.stat(filePath);
-    if (stat.size < 4096) {
-      return { valid: false, width: 0, height: 0, durationSec: 0, fps: 0, reason: "File too small to be video" };
-    }
-    const { stdout } = await execFileAsync3(
-      "ffprobe",
-      [
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=width,height,r_frame_rate,codec_type:format=duration",
-        "-of",
-        "json",
-        filePath
-      ],
-      { timeout: 1e4 }
-    );
-    const parsed = JSON.parse(stdout || "{}");
-    const stream = parsed.streams?.[0];
-    if (!stream || stream.codec_type !== "video" || !stream.width || !stream.height) {
-      return { valid: false, width: 0, height: 0, durationSec: 0, fps: 0, reason: "No valid video stream" };
-    }
-    const dur = Number.parseFloat(parsed.format?.duration || "0");
-    if (!Number.isFinite(dur) || dur < 0.8) {
-      return { valid: false, width: stream.width, height: stream.height, durationSec: dur || 0, fps: 0, reason: "Duration too short" };
-    }
-    let fps = 30;
-    if (stream.r_frame_rate && stream.r_frame_rate.includes("/")) {
-      const [num, den] = stream.r_frame_rate.split("/").map(Number);
-      if (den > 0 && Number.isFinite(num / den)) {
-        fps = Number((num / den).toFixed(2));
-      }
-    }
-    return {
-      valid: true,
-      width: stream.width,
-      height: stream.height,
-      durationSec: Number(dur.toFixed(2)),
-      fps
-    };
-  } catch (err) {
-    return {
-      valid: false,
-      width: 0,
-      height: 0,
-      durationSec: 0,
-      fps: 0,
-      reason: err?.message || "ffprobe validation failed"
-    };
-  }
-}
-async function downloadAndCacheFootageClip(params) {
-  const { clipsDir } = cachePaths(params.cacheRoot);
-  await fs7.mkdir(clipsDir, { recursive: true });
-  const safeClipId = params.candidate.id.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const fileName = `${safeClipId}.mp4`;
-  const targetPath = path7.join(clipsDir, fileName);
-  const resolvedTarget = path7.resolve(targetPath);
-  if (!resolvedTarget.startsWith(path7.resolve(clipsDir) + path7.sep)) {
-    throw new Error("Blocked unsafe footage cache path traversal.");
-  }
-  try {
-    const probe2 = await validateVideoFileWithFfprobe(resolvedTarget);
-    if (probe2.valid) {
-      const idx2 = await readCacheIndex(params.cacheRoot);
-      if (idx2.clips[safeClipId]) {
-        idx2.clips[safeClipId].lastUsedAt = (/* @__PURE__ */ new Date()).toISOString();
-        await writeCacheIndex(idx2, params.cacheRoot);
-      }
-      return {
-        filePath: resolvedTarget,
-        localStreamUrl: `/api/media/footage-cache/${fileName}`,
-        width: probe2.width,
-        height: probe2.height,
-        durationSec: probe2.durationSec,
-        fromCache: true
-      };
-    }
-  } catch {
-  }
-  const resp = await fetchWithRetry({
-    url: params.candidate.downloadUrl,
-    kind: "media",
-    timeoutMs: 35e3,
-    maxRetries: 2,
-    fetchFn: params.fetchFn,
-    skipDnsCheck: params.skipDnsCheck
-  });
-  if (!resp.ok) {
-    throw new Error(`Failed to download clip ${params.candidate.id} (HTTP ${resp.status}).`);
-  }
-  const contentLength = Number(resp.headers.get("content-length") || "0");
-  if (contentLength > MAX_VIDEO_DOWNLOAD_BYTES) {
-    throw new Error(`Footage clip exceeded ${MAX_VIDEO_DOWNLOAD_BYTES / (1024 * 1024)}MB size cap.`);
-  }
-  const buf = Buffer.from(await resp.arrayBuffer());
-  if (buf.length > MAX_VIDEO_DOWNLOAD_BYTES || buf.length < 4096) {
-    throw new Error("Downloaded footage clip failed byte-size integrity checks.");
-  }
-  const tmpPath = `${resolvedTarget}.${Date.now()}.tmp`;
-  await fs7.writeFile(tmpPath, buf);
-  const probe = await validateVideoFileWithFfprobe(tmpPath);
-  if (!probe.valid) {
-    await fs7.unlink(tmpPath).catch(() => {
-    });
-    throw new Error(`Downloaded clip failed ffprobe verification: ${probe.reason}`);
-  }
-  await fs7.rename(tmpPath, resolvedTarget);
-  const idx = await readCacheIndex(params.cacheRoot);
-  idx.clips[safeClipId] = {
-    clipId: safeClipId,
-    provider: params.candidate.provider,
-    filePath: resolvedTarget,
-    fileName,
-    creatorName: params.candidate.creatorName,
-    sourcePageUrl: params.candidate.sourcePageUrl,
-    licenseLabel: params.candidate.licenseLabel,
-    width: probe.width,
-    height: probe.height,
-    durationSec: probe.durationSec,
-    sizeBytes: buf.length,
-    cachedAt: (/* @__PURE__ */ new Date()).toISOString(),
-    lastUsedAt: (/* @__PURE__ */ new Date()).toISOString()
-  };
-  const entries = Object.values(idx.clips);
-  if (entries.length > MAX_CACHE_CLIPS) {
-    entries.sort((a, b) => a.lastUsedAt.localeCompare(b.lastUsedAt));
-    const toRemove = entries.slice(0, entries.length - MAX_CACHE_CLIPS);
-    for (const victim of toRemove) {
-      delete idx.clips[victim.clipId];
-      await fs7.unlink(victim.filePath).catch(() => {
-      });
-    }
-  }
-  await writeCacheIndex(idx, params.cacheRoot);
-  return {
-    filePath: resolvedTarget,
-    localStreamUrl: `/api/media/footage-cache/${fileName}`,
-    width: probe.width,
-    height: probe.height,
-    durationSec: probe.durationSec,
-    fromCache: false
-  };
-}
-async function searchFootageWithProviderOrder(params) {
-  const warnings = [];
-  const usedClipIds = params.usedClipIds || /* @__PURE__ */ new Set();
-  const usedCreators = params.usedCreators || /* @__PURE__ */ new Set();
-  const idx = await readCacheIndex(params.cacheRoot);
-  const now = Date.now();
-  const pool = [];
-  const runCachedSearch = async (provider, query, apiKey) => {
-    const cacheKey = buildQueryCacheKey(provider, query, params.aspectRatio);
-    const hit = idx.queries[cacheKey];
-    if (hit && hit.expiresAt > now && hit.candidates.length > 0) {
-      return { candidates: hit.candidates, error: void 0 };
-    }
-    const res = provider === "pexels" ? await searchPexelsVideos({
-      query,
-      keywords: params.queries,
-      aspectRatio: params.aspectRatio,
-      targetDurationSec: params.targetDurationSec,
-      apiKey,
-      fetchFn: params.fetchFn,
-      skipDnsCheck: params.skipDnsCheck
-    }) : await searchPixabayVideos({
-      query,
-      keywords: params.queries,
-      aspectRatio: params.aspectRatio,
-      targetDurationSec: params.targetDurationSec,
-      apiKey,
-      fetchFn: params.fetchFn,
-      skipDnsCheck: params.skipDnsCheck
-    });
-    if (res.candidates.length > 0) {
-      idx.queries[cacheKey] = {
-        cachedAt: (/* @__PURE__ */ new Date()).toISOString(),
-        expiresAt: now + QUERY_CACHE_TTL_MS,
-        candidates: res.candidates
-      };
-      await writeCacheIndex(idx, params.cacheRoot);
-    }
-    return res;
-  };
-  if (params.pexelsApiKey) {
-    for (const q of params.queries.slice(0, 4)) {
-      try {
-        const res = await runCachedSearch("pexels", q, params.pexelsApiKey);
-        if (res.error) warnings.push(res.error);
-        pool.push(...res.candidates);
-        const bestFresh = pool.filter((c) => c.provider === "pexels" && !usedClipIds.has(c.id)).sort((a, b) => b.combinedScore - a.combinedScore)[0];
-        if (bestFresh && bestFresh.combinedScore >= 0.72) break;
-      } catch (err) {
-        warnings.push(`Pexels lookup issue: ${err?.message || "request failed"}`);
-      }
-    }
-  } else {
-    warnings.push("Pexels API key is not configured.");
-  }
-  const bestPexelsUnused = pool.filter((c) => c.provider === "pexels" && !usedClipIds.has(c.id)).sort((a, b) => b.combinedScore - a.combinedScore)[0];
-  const needsPixabay = Boolean(params.pixabayApiKey) && (!bestPexelsUnused || bestPexelsUnused.combinedScore < 0.68 || pool.filter((c) => !usedClipIds.has(c.id)).length < 2);
-  if (needsPixabay && params.pixabayApiKey) {
-    for (const q of params.queries.slice(0, 4)) {
-      try {
-        const res = await runCachedSearch("pixabay", q, params.pixabayApiKey);
-        if (res.error) warnings.push(res.error);
-        pool.push(...res.candidates);
-        if (res.candidates.some((c) => !usedClipIds.has(c.id) && c.combinedScore >= 0.7)) break;
-      } catch (err) {
-        warnings.push(`Pixabay lookup issue: ${err?.message || "request failed"}`);
-      }
-    }
-  } else if (!params.pixabayApiKey && !bestPexelsUnused) {
-    warnings.push("Pixabay API key is not configured.");
-  }
-  const dedupedMap = /* @__PURE__ */ new Map();
-  for (const c of pool) {
-    if (!dedupedMap.has(c.id)) {
-      const creatorPenalty = usedCreators.has(c.creatorName.toLowerCase()) ? 0.06 : 0;
-      const repeatPenalty = usedClipIds.has(c.id) ? 0.45 : 0;
-      const adjustedScore = Number(Math.max(0, c.combinedScore - creatorPenalty - repeatPenalty).toFixed(3));
-      dedupedMap.set(c.id, { ...c, combinedScore: adjustedScore });
-    }
-  }
-  const ranked = Array.from(dedupedMap.values()).sort((a, b) => b.combinedScore - a.combinedScore);
-  const selected = ranked.find((c) => !usedClipIds.has(c.id)) || null;
-  if (selected) {
-    usedClipIds.add(selected.id);
-    if (selected.creatorName) usedCreators.add(selected.creatorName.toLowerCase());
-  }
-  const alternatives = ranked.filter((c) => c.id !== selected?.id).slice(0, 4);
-  return { selected, alternatives, warnings: Array.from(new Set(warnings)) };
-}
-async function testFootageProviderApiKey(params) {
-  if (!params.apiKey?.trim()) {
-    return { ok: false, message: `No ${params.provider} API key provided.`, sampleCount: 0 };
-  }
-  try {
-    if (params.provider === "pexels") {
-      const res2 = await searchPexelsVideos({
-        query: "city skyline",
-        aspectRatio: "16:9",
-        perPage: 3,
-        apiKey: params.apiKey,
-        fetchFn: params.fetchFn,
-        skipDnsCheck: params.skipDnsCheck
-      });
-      if (res2.error) return { ok: false, message: res2.error, sampleCount: 0 };
-      return {
-        ok: res2.candidates.length > 0,
-        message: res2.candidates.length > 0 ? `Pexels connected (${res2.candidates.length} HD clips sampled${res2.rateLimitRemaining !== void 0 ? `, ${res2.rateLimitRemaining} quota remaining` : ""}).` : "Pexels reachable, returned 0 clips for test query.",
-        sampleCount: res2.candidates.length
-      };
-    }
-    const res = await searchPixabayVideos({
-      query: "nature mountain",
-      aspectRatio: "16:9",
-      perPage: 3,
-      apiKey: params.apiKey,
-      fetchFn: params.fetchFn,
-      skipDnsCheck: params.skipDnsCheck
-    });
-    if (res.error) return { ok: false, message: res.error, sampleCount: 0 };
-    return {
-      ok: res.candidates.length > 0,
-      message: res.candidates.length > 0 ? `Pixabay connected (${res.candidates.length} HD clips sampled${res.rateLimitRemaining !== void 0 ? `, ${res.rateLimitRemaining} quota remaining` : ""}).` : "Pixabay reachable, returned 0 clips for test query.",
-      sampleCount: res.candidates.length
-    };
-  } catch (err) {
-    return { ok: false, message: err?.message || "Connection test failed.", sampleCount: 0 };
-  }
-}
-async function listCachedFootageMetadata(cacheRoot = FOOTAGE_CACHE_ROOT) {
-  const idx = await readCacheIndex(cacheRoot);
-  return Object.values(idx.clips).sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt));
-}
-async function deleteCachedFootageClip(clipId, cacheRoot = FOOTAGE_CACHE_ROOT) {
-  const idx = await readCacheIndex(cacheRoot);
-  const existing = idx.clips[clipId];
-  if (!existing) return false;
-  delete idx.clips[clipId];
-  await fs7.unlink(existing.filePath).catch(() => {
-  });
-  await writeCacheIndex(idx, cacheRoot);
-  return true;
-}
-
-// server/documentaryDirector.ts
 function getGeminiClient2(overrideApiKey) {
   const cleaned = typeof overrideApiKey === "string" ? overrideApiKey.trim() : "";
   const key = cleaned || process.env.GEMINI_API_KEY;
@@ -5376,7 +6646,7 @@ ${params.chunks.map((c, i) => `Scene ${i} (${c.startSec}s\u2013${c.endSec}s): "$
           }
         }
       }),
-      12e3,
+      7e3,
       "Documentary visual director Gemini timeout"
     );
     const parsed = JSON.parse((resp.text ?? "[]").trim());
@@ -5447,13 +6717,33 @@ async function planDocumentaryProduction(params) {
   const usedCreators = /* @__PURE__ */ new Set();
   const warningSet = /* @__PURE__ */ new Set();
   const scenes = [];
-  for (let idx = 0; idx < chunks.length; idx++) {
-    const chunk = chunks[idx];
+  const scenePlanConfigs = chunks.map((chunk, idx) => {
     const heuristic = inferDocumentarySceneHeuristic(chunk.narrationText, params.title, idx);
     const aiScene = geminiScenes?.[idx];
     const searchKeywords = aiScene?.searchKeywords?.length ? aiScene.searchKeywords : heuristic.searchKeywords;
     const alternativeKeywords = aiScene?.alternativeKeywords?.length ? aiScene.alternativeKeywords : heuristic.alternativeKeywords;
-    const allQueries = Array.from(/* @__PURE__ */ new Set([...searchKeywords, ...alternativeKeywords]));
+    return {
+      chunk,
+      idx,
+      heuristic,
+      aiScene,
+      searchKeywords,
+      alternativeKeywords,
+      allQueries: Array.from(/* @__PURE__ */ new Set([...searchKeywords, ...alternativeKeywords]))
+    };
+  });
+  await prefetchFootageQueries({
+    queries: scenePlanConfigs.map((s) => s.searchKeywords[0]).filter(Boolean),
+    aspectRatio: params.aspectRatio,
+    targetDurationSec: chunks[0]?.durationSec || 4,
+    pexelsApiKey: params.pexelsApiKey,
+    pixabayApiKey: params.pixabayApiKey,
+    cacheRoot: params.cacheRoot,
+    fetchFn: params.fetchFn,
+    skipDnsCheck: params.skipDnsCheck
+  });
+  for (const cfg of scenePlanConfigs) {
+    const { chunk, idx, heuristic, aiScene, searchKeywords, alternativeKeywords, allQueries } = cfg;
     const searchRes = await searchFootageWithProviderOrder({
       queries: allQueries,
       aspectRatio: params.aspectRatio,
@@ -5524,548 +6814,10 @@ async function swapDocumentarySceneClip(params) {
   });
 }
 
-// server/documentaryRenderer.ts
-import { execFile as execFile4 } from "node:child_process";
-import fs8 from "node:fs/promises";
-import path8 from "node:path";
-import { promisify as promisify4 } from "node:util";
-var execFileAsync4 = promisify4(execFile4);
-function getTargetDimensions(aspectRatio) {
-  if (aspectRatio === "16:9") return { width: 1920, height: 1080 };
-  if (aspectRatio === "1:1") return { width: 1080, height: 1080 };
-  return { width: 1080, height: 1920 };
-}
-function colorGradeFilterForPreset(preset = "teal_amber_cinema") {
-  switch (preset) {
-    case "warm_editorial":
-      return "eq=contrast=1.06:saturation=1.08:brightness=0.01,colorbalance=rs=0.03:gs=0.01:bs=-0.03";
-    case "kodak_soft":
-      return "eq=contrast=1.04:saturation=1.05:brightness=0.02,colorbalance=rs=0.02:gs=0.02:bs=-0.02";
-    case "noir_contrast":
-      return "eq=contrast=1.18:saturation=0.55:brightness=-0.02";
-    case "vibrant_creator":
-      return "eq=contrast=1.08:saturation=1.22:brightness=0.01";
-    case "teal_amber_cinema":
-    default:
-      return "eq=contrast=1.07:saturation=1.09:brightness=0.0,colorbalance=rs=0.02:gs=-0.01:bs=-0.02:rm=0.02:bm=0.03";
-  }
-}
-function escapeAssFilterPath(filePath) {
-  return filePath.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
-}
-function formatAssTimestamp(secRaw) {
-  const sec = Math.max(0, secRaw);
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor(sec % 3600 / 60);
-  const s = Math.floor(sec % 60);
-  const cs = Math.min(99, Math.round((sec - Math.floor(sec)) * 100));
-  return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
-}
-function escapeAssText(text) {
-  return text.replace(/\\/g, "").replace(/\{/g, "(").replace(/\}/g, ")").replace(/\r?\n/g, " ").trim();
-}
-function buildDocumentaryAssSubtitles(params) {
-  const { width, height } = getTargetDimensions(params.aspectRatio);
-  const hasDevanagari = params.scenes.some((s) => /[\u0900-\u097F]/.test(s.narrationText));
-  const fontName = hasDevanagari ? "Noto Sans Devanagari" : "Noto Sans";
-  const style = params.captionStyle || "ass_word_highlight";
-  const fontSize = params.aspectRatio === "9:16" ? style === "clean_minimal" ? 54 : 60 : params.aspectRatio === "16:9" ? 52 : 54;
-  const marginV = params.aspectRatio === "9:16" ? 320 : params.aspectRatio === "16:9" ? 88 : 115;
-  const marginSide = params.aspectRatio === "16:9" ? 140 : 72;
-  const primaryCol = style === "clean_minimal" ? "&H00ECF3F6" : "&H0066D1FF";
-  const secondaryCol = "&H00ECF3F6";
-  const outlineCol = "&H00141412";
-  const backCol = style === "editorial_lower_third" ? "&HCC17191A" : "&H90141412";
-  const borderStyle = style === "editorial_lower_third" ? 3 : 1;
-  const header = `[Script Info]
-ScriptType: v4.00+
-PlayResX: ${width}
-PlayResY: ${height}
-ScaledBorderAndShadow: yes
-WrapStyle: 1
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: DocCap,${fontName},${fontSize},${primaryCol},${secondaryCol},${outlineCol},${backCol},-1,0,0,0,100,100,0,0,${borderStyle},3.2,1.6,2,${marginSide},${marginSide},${marginV},1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-`;
-  const events = [];
-  const wordsPerWindow = params.aspectRatio === "9:16" ? 5 : 7;
-  for (const scene of params.scenes) {
-    const words = escapeAssText(scene.narrationText).split(/\s+/).filter(Boolean);
-    if (!words.length) continue;
-    const totalDur = Math.max(0.6, scene.endSec - scene.startSec);
-    const groups = [];
-    for (let i = 0; i < words.length; i += wordsPerWindow) {
-      groups.push(words.slice(i, i + wordsPerWindow));
-    }
-    const totalWords = words.length;
-    let cursorSec = scene.startSec;
-    for (let gIdx = 0; gIdx < groups.length; gIdx++) {
-      const grp = groups[gIdx];
-      const isLastGroup = gIdx === groups.length - 1;
-      const grpDur = isLastGroup ? Math.max(0.35, scene.endSec - cursorSec) : Math.max(0.35, grp.length / totalWords * totalDur);
-      const grpEnd = isLastGroup ? scene.endSec : Math.min(scene.endSec, cursorSec + grpDur);
-      if (style === "ass_word_highlight") {
-        const totalCs = Math.max(12, Math.round((grpEnd - cursorSec) * 100));
-        const charWeights = grp.map((w) => Math.max(2, w.length));
-        const sumChars = charWeights.reduce((a, b) => a + b, 0);
-        let usedCs = 0;
-        const kParts = grp.map((w, wIdx) => {
-          const isLastWord = wIdx === grp.length - 1;
-          const cs = isLastWord ? Math.max(8, totalCs - usedCs) : Math.max(8, Math.round(charWeights[wIdx] / sumChars * totalCs));
-          usedCs += cs;
-          return `{\\kf${cs}}${w}`;
-        });
-        events.push(
-          `Dialogue: 0,${formatAssTimestamp(cursorSec)},${formatAssTimestamp(grpEnd)},DocCap,,0,0,0,,${kParts.join(" ")}`
-        );
-      } else {
-        events.push(
-          `Dialogue: 0,${formatAssTimestamp(cursorSec)},${formatAssTimestamp(grpEnd)},DocCap,,0,0,0,,${grp.join(" ")}`
-        );
-      }
-      cursorSec = grpEnd;
-    }
-  }
-  return header + events.join("\n") + "\n";
-}
-async function synthesizeLocalAmbientBedWav(params) {
-  await fs8.mkdir(path8.dirname(params.outputWavPath), { recursive: true });
-  const dur = Math.max(5, Math.min(180, Math.ceil(params.durationSec || 32)));
-  let expr = "";
-  if (params.mood === "tech_pulse") {
-    expr = "0.045*sin(2*PI*110*t)*(0.55+0.45*sin(2*PI*2*t))+0.03*sin(2*PI*165*t)*(0.5+0.5*sin(2*PI*4*t))+0.02*sin(2*PI*220*t)*(0.5+0.5*sin(2*PI*t/2))";
-  } else if (params.mood === "minimal_acoustic") {
-    expr = "0.045*sin(2*PI*146.83*t)*(0.6+0.4*sin(2*PI*t/3.2))+0.035*sin(2*PI*220*t)*(0.55+0.45*sin(2*PI*t/2.4))+0.02*sin(2*PI*293.66*t)*(0.5+0.5*sin(2*PI*t/4.1))";
-  } else {
-    expr = "0.05*sin(2*PI*98*t)*(0.6+0.4*sin(2*PI*t/3.5))+0.035*sin(2*PI*146.83*t)*(0.55+0.45*sin(2*PI*t/2.8))+0.022*sin(2*PI*196*t)*(0.5+0.5*sin(2*PI*t/4.5))";
-  }
-  await execFileAsync4(
-    "ffmpeg",
-    [
-      "-y",
-      "-f",
-      "lavfi",
-      "-i",
-      `aevalsrc=${expr}:s=48000:c=stereo:d=${dur}`,
-      "-af",
-      `lowpass=f=1400,afade=t=in:st=0:d=1.2,afade=t=out:st=${Math.max(1, dur - 1.5)}:d=1.5`,
-      "-c:a",
-      "pcm_s16le",
-      params.outputWavPath
-    ],
-    { timeout: 2e4 }
-  );
-}
-async function prepareNormalizedSceneSegment(params) {
-  const { width, height } = getTargetDimensions(params.aspectRatio);
-  const segDur = Math.max(1.2, Number(params.targetSegDurationSec.toFixed(2)));
-  const grade = colorGradeFilterForPreset(params.colorGrade);
-  const hasValidVideo = Boolean(params.clipDiskPath);
-  const hasAvatarPip = Boolean(params.scene.includeAvatar && params.portraitDiskPath);
-  const args = ["-y"];
-  if (hasValidVideo && params.clipDiskPath) {
-    const clipDur = params.clipDurationSec || 5;
-    if (clipDur < segDur + 0.15) {
-      args.push("-stream_loop", "-1");
-    } else {
-      const maxOffset = Math.max(0, clipDur - segDur - 0.2);
-      const offset = Number(Math.min(maxOffset, params.scene.sceneIndex % 3 * 0.6).toFixed(2));
-      if (offset > 0.1) args.push("-ss", String(offset));
-    }
-    args.push("-i", params.clipDiskPath);
-  } else {
-    const palettes = [
-      ["0x101824", "0x1e2f3d"],
-      ["0x1b1a17", "0x2d2821"],
-      ["0x12211d", "0x233830"],
-      ["0x1f1826", "0x33273d"]
-    ];
-    const pal = palettes[params.scene.sceneIndex % palettes.length];
-    const gW = Math.max(180, Math.round(width / 3 / 2) * 2);
-    const gH = Math.max(180, Math.round(height / 3 / 2) * 2);
-    args.push(
-      "-f",
-      "lavfi",
-      "-i",
-      `gradients=s=${gW}x${gH}:r=30:c0=${pal[0]}:c1=${pal[1]}:speed=0.04`
-    );
-  }
-  if (hasAvatarPip && params.portraitDiskPath) {
-    args.push("-loop", "1", "-i", params.portraitDiskPath);
-  }
-  const baseChain = hasValidVideo ? `[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=30,${grade}` : `[0:v]scale=${width}:${height}:flags=bilinear,setsar=1,fps=30,${grade}`;
-  let filterComplex = "";
-  if (hasAvatarPip) {
-    const pipW = params.aspectRatio === "16:9" ? 280 : 240;
-    const pipH = params.aspectRatio === "16:9" ? 280 : 280;
-    const marginX = params.aspectRatio === "16:9" ? 48 : 36;
-    const marginY = params.aspectRatio === "9:16" ? 440 : 120;
-    filterComplex = `${baseChain}[bg];[1:v]scale=${pipW}:${pipH}:force_original_aspect_ratio=increase,crop=${pipW}:${pipH},setsar=1,format=rgba,pad=${pipW + 8}:${pipH + 8}:4:4:color=#D8B36A@0.9[pip];[bg][pip]overlay=W-w-${marginX}:H-h-${marginY}:shortest=1,format=yuv420p[vout]`;
-  } else {
-    filterComplex = `${baseChain},format=yuv420p[vout]`;
-  }
-  args.push(
-    "-t",
-    String(segDur),
-    "-filter_complex",
-    filterComplex,
-    "-map",
-    "[vout]",
-    "-an",
-    "-c:v",
-    "libx264",
-    "-preset",
-    "ultrafast",
-    "-crf",
-    "17",
-    "-r",
-    "30",
-    "-video_track_timescale",
-    "15360",
-    params.outputSegmentPath
-  );
-  await execFileAsync4("ffmpeg", args, { timeout: 45e3 });
-  return { usedFallback: !hasValidVideo };
-}
-async function concatSegmentsWithSmoothTransitions(params) {
-  if (params.segmentPaths.length === 1) {
-    await fs8.copyFile(params.segmentPaths[0], params.outputVideoPath);
-    return;
-  }
-  try {
-    const args = ["-y"];
-    for (const p of params.segmentPaths) {
-      args.push("-i", p);
-    }
-    const filterParts = [];
-    let currentLabel = "[0:v]";
-    let timelineCursor = params.segmentDurations[0];
-    for (let i = 1; i < params.segmentPaths.length; i++) {
-      const tr = params.transitions[i];
-      const fadeDur = tr === "dissolve" ? 0.28 : tr === "fade" ? 0.32 : 0.05;
-      const clampedFade = Math.min(fadeDur, Math.max(0.04, params.segmentDurations[i] * 0.25));
-      const offset = Number(Math.max(0.1, timelineCursor - clampedFade).toFixed(3));
-      const nextLabel = i === params.segmentPaths.length - 1 ? "[vcat]" : `[vx${i}]`;
-      const xfadeType = tr === "fade" ? "fadeblack" : "fade";
-      filterParts.push(
-        `${currentLabel}[${i}:v]xfade=transition=${xfadeType}:duration=${clampedFade.toFixed(2)}:offset=${offset}${nextLabel}`
-      );
-      currentLabel = nextLabel;
-      timelineCursor = offset + params.segmentDurations[i];
-    }
-    args.push(
-      "-filter_complex",
-      filterParts.join(";"),
-      "-map",
-      "[vcat]",
-      "-an",
-      "-c:v",
-      "libx264",
-      "-preset",
-      "ultrafast",
-      "-crf",
-      "17",
-      "-pix_fmt",
-      "yuv420p",
-      "-r",
-      "30",
-      params.outputVideoPath
-    );
-    await execFileAsync4("ffmpeg", args, { timeout: 9e4 });
-    return;
-  } catch {
-    const concatListPath = path8.join(params.workDir, "concat.txt");
-    const lines = params.segmentPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n");
-    await fs8.writeFile(concatListPath, lines);
-    await execFileAsync4(
-      "ffmpeg",
-      ["-y", "-f", "concat", "-safe", "0", "-i", concatListPath, "-c", "copy", params.outputVideoPath],
-      { timeout: 6e4 }
-    );
-  }
-}
-async function validateRenderedDocumentaryMp4(params) {
-  const target = getTargetDimensions(params.expectedAspectRatio);
-  try {
-    const { stdout } = await execFileAsync4(
-      "ffprobe",
-      [
-        "-v",
-        "error",
-        "-show_entries",
-        "stream=codec_type,width,height,r_frame_rate:format=duration",
-        "-of",
-        "json",
-        params.videoPath
-      ],
-      { timeout: 1e4 }
-    );
-    const parsed = JSON.parse(stdout || "{}");
-    const vStream = parsed.streams?.find((s) => s.codec_type === "video");
-    const aStream = parsed.streams?.find((s) => s.codec_type === "audio");
-    const hasVideoStream = Boolean(vStream?.width && vStream?.height);
-    const hasAudioStream = Boolean(aStream);
-    const width = vStream?.width || 0;
-    const height = vStream?.height || 0;
-    const durationSec = Number.parseFloat(parsed.format?.duration || "0") || 0;
-    let fps = 0;
-    if (vStream?.r_frame_rate && vStream.r_frame_rate.includes("/")) {
-      const [n, d] = vStream.r_frame_rate.split("/").map(Number);
-      if (d > 0) fps = Number((n / d).toFixed(2));
-    }
-    let nonBlackChecked = false;
-    let blackWarning = "";
-    try {
-      const { stderr } = await execFileAsync4(
-        "ffmpeg",
-        ["-i", params.videoPath, "-vf", "blackdetect=d=2.0:pix_th=0.08", "-an", "-f", "null", "-"],
-        { timeout: 2e4 }
-      );
-      nonBlackChecked = true;
-      const matches = stderr.match(/black_duration:([0-9.]+)/g) || [];
-      const maxBlack = matches.reduce((mx, m) => Math.max(mx, Number(m.split(":")[1]) || 0), 0);
-      if (maxBlack > Math.max(3, durationSec * 0.45)) {
-        blackWarning = `Detected extended black interval (${maxBlack.toFixed(1)}s).`;
-      }
-    } catch {
-      nonBlackChecked = false;
-    }
-    const minDur = params.minDurationSec ?? 4;
-    const passed = hasVideoStream && (!params.expectAudio || hasAudioStream) && width === target.width && height === target.height && durationSec >= minDur && fps >= 24 && !blackWarning;
-    const notes = passed ? `Verified ${width}x${height} @ ${fps}fps, ${durationSec.toFixed(1)}s${hasAudioStream ? " with audio" : ""}.` : blackWarning || `Validation mismatch (video=${hasVideoStream}, audio=${hasAudioStream}, ${width}x${height}, ${durationSec.toFixed(1)}s).`;
-    return {
-      passed,
-      hasVideoStream,
-      hasAudioStream,
-      width,
-      height,
-      durationSec: Number(durationSec.toFixed(2)),
-      fps,
-      nonBlackChecked,
-      notes
-    };
-  } catch (err) {
-    return {
-      passed: false,
-      hasVideoStream: false,
-      hasAudioStream: false,
-      width: 0,
-      height: 0,
-      durationSec: 0,
-      fps: 0,
-      nonBlackChecked: false,
-      notes: err?.message || "Quality verification failed."
-    };
-  }
-}
-async function renderDocumentaryVideoFFmpeg(params) {
-  const workDir = path8.join(
-    path8.dirname(params.outputVideoPath),
-    `doc_work_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
-  );
-  await fs8.mkdir(workDir, { recursive: true });
-  await fs8.mkdir(path8.dirname(params.outputVideoPath), { recursive: true });
-  await fs8.mkdir(path8.dirname(params.outputThumbPath), { recursive: true });
-  try {
-    params.onStage?.("assembling_video", `Normalizing ${params.scenes.length} documentary scenes`);
-    const count = params.scenes.length;
-    const segmentPaths = new Array(count);
-    const segmentDurations = new Array(count);
-    const transitions = new Array(count);
-    let fallbackSceneCount = 0;
-    let completedCount = 0;
-    let nextIdx = 0;
-    const workerCount = Math.min(2, Math.max(1, count));
-    await Promise.all(
-      Array.from({ length: workerCount }, async () => {
-        while (true) {
-          const i = nextIdx++;
-          if (i >= count) break;
-          const scene = params.scenes[i];
-          const tr = scene.transitionType || "cut";
-          const overlapCompensation = i > 0 ? tr === "dissolve" ? 0.28 : tr === "fade" ? 0.32 : 0.05 : 0;
-          const targetSegDur = Math.max(1.4, scene.estimatedDurationSec + overlapCompensation);
-          const clipPath = params.clipDiskPaths[i];
-          let validClipPath;
-          let clipDur;
-          if (clipPath) {
-            const probe = await validateVideoFileWithFfprobe(clipPath);
-            if (probe.valid) {
-              validClipPath = clipPath;
-              clipDur = probe.durationSec;
-            }
-          }
-          const segOut = path8.join(workDir, `seg_${String(i).padStart(2, "0")}.mp4`);
-          const prep = await prepareNormalizedSceneSegment({
-            scene,
-            clipDiskPath: validClipPath,
-            clipDurationSec: clipDur,
-            portraitDiskPath: params.portraitDiskPath,
-            aspectRatio: params.aspectRatio,
-            colorGrade: params.colorGrade || "teal_amber_cinema",
-            targetSegDurationSec: targetSegDur,
-            outputSegmentPath: segOut
-          });
-          if (prep.usedFallback) fallbackSceneCount++;
-          segmentPaths[i] = segOut;
-          segmentDurations[i] = targetSegDur;
-          transitions[i] = tr;
-          completedCount++;
-          params.onStage?.(
-            "assembling_video",
-            `Normalized ${completedCount} of ${count} documentary scenes`
-          );
-        }
-      })
-    );
-    params.onStage?.("assembling_video", "Joining documentary scenes with smooth transitions");
-    const assembledVideoPath = path8.join(workDir, "assembled_silent.mp4");
-    await concatSegmentsWithSmoothTransitions({
-      segmentPaths,
-      segmentDurations,
-      transitions,
-      workDir,
-      outputVideoPath: assembledVideoPath
-    });
-    const totalTimelineSec = params.scenes.reduce((sum, s) => sum + s.estimatedDurationSec, 0);
-    let assPath = null;
-    if (params.subtitlesEnabled) {
-      params.onStage?.("generating_captions", "Synchronizing dynamic animated captions");
-      const assContent = buildDocumentaryAssSubtitles({
-        scenes: params.scenes,
-        aspectRatio: params.aspectRatio,
-        captionStyle: params.captionStyle || "ass_word_highlight"
-      });
-      assPath = path8.join(workDir, "captions.ass");
-      await fs8.writeFile(assPath, assContent, "utf-8");
-    }
-    const musicMood = params.musicMood || "warm_investigative";
-    let musicBedPath = null;
-    if (musicMood !== "off") {
-      params.onStage?.("mixing_audio", "Mastering narration and ducked documentary music bed");
-      musicBedPath = path8.join(workDir, "ambient_bed.wav");
-      await synthesizeLocalAmbientBedWav({
-        mood: musicMood,
-        durationSec: Math.ceil(totalTimelineSec) + 2,
-        outputWavPath: musicBedPath
-      });
-    } else if (params.audioPath) {
-      params.onStage?.("mixing_audio", "Mastering narration audio track");
-    }
-    params.onStage?.("encoding_mp4", "Encoding final H.264 documentary MP4");
-    const masterArgs = ["-y", "-i", assembledVideoPath];
-    let audioInputIdx = -1;
-    let musicInputIdx = -1;
-    if (params.audioPath) {
-      audioInputIdx = 1;
-      masterArgs.push("-i", params.audioPath);
-      if (musicBedPath) {
-        musicInputIdx = 2;
-        masterArgs.push("-i", musicBedPath);
-      }
-    } else if (musicBedPath) {
-      musicInputIdx = 1;
-      masterArgs.push("-i", musicBedPath);
-    }
-    const vFilters = [];
-    if (assPath) {
-      vFilters.push(`ass='${escapeAssFilterPath(assPath)}'`);
-    }
-    if (params.aiDisclosureWatermark) {
-      const wm = (params.watermarkText || "TwinCatch Documentary").replace(/[:'\\]/g, "").slice(0, 42);
-      vFilters.push(
-        `drawtext=text='${wm}':fontsize=20:fontcolor=white@0.65:x=w-tw-28:y=26:box=1:boxcolor=black@0.35:boxborderw=6`
-      );
-    }
-    const filterComplexParts = [];
-    if (vFilters.length > 0) {
-      filterComplexParts.push(`[0:v]${vFilters.join(",")}[vfinal]`);
-    }
-    let audioMapArg = "";
-    if (audioInputIdx !== -1 && musicInputIdx !== -1) {
-      filterComplexParts.push(
-        `[${audioInputIdx}:a]aresample=48000:async=1,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asplit=2[voice_main][voice_sc];[${musicInputIdx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume=0.22[bed_raw];[bed_raw][voice_sc]sidechaincompress=threshold=0.025:ratio=4:attack=35:release=350,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[bed_ducked];[voice_main][bed_ducked]amix=inputs=2:duration=first:dropout_transition=2[afinal]`
-      );
-      audioMapArg = "[afinal]";
-    } else if (audioInputIdx !== -1) {
-      filterComplexParts.push(
-        `[${audioInputIdx}:a]aresample=48000:async=1,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[afinal]`
-      );
-      audioMapArg = "[afinal]";
-    } else if (musicInputIdx !== -1) {
-      filterComplexParts.push(
-        `[${musicInputIdx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume=0.35[afinal]`
-      );
-      audioMapArg = "[afinal]";
-    }
-    if (filterComplexParts.length > 0) {
-      masterArgs.push("-filter_complex", filterComplexParts.join(";"));
-      masterArgs.push("-map", vFilters.length > 0 ? "[vfinal]" : "0:v");
-    } else {
-      masterArgs.push("-map", "0:v");
-    }
-    if (audioMapArg) {
-      masterArgs.push("-map", audioMapArg, "-c:a", "aac", "-b:a", "192k", "-shortest");
-    } else {
-      masterArgs.push("-an");
-    }
-    masterArgs.push(
-      "-c:v",
-      "libx264",
-      "-preset",
-      "veryfast",
-      "-crf",
-      "20",
-      "-pix_fmt",
-      "yuv420p",
-      "-movflags",
-      "+faststart",
-      params.outputVideoPath
-    );
-    await execFileAsync4("ffmpeg", masterArgs, { timeout: 9e4 });
-    await execFileAsync4(
-      "ffmpeg",
-      [
-        "-y",
-        "-ss",
-        String(Math.min(1.8, Math.max(0.2, totalTimelineSec * 0.1))),
-        "-i",
-        params.outputVideoPath,
-        "-frames:v",
-        "1",
-        "-q:v",
-        "3",
-        params.outputThumbPath
-      ],
-      { timeout: 15e3 }
-    );
-    params.onStage?.("validating_output", "Verifying rendered MP4 streams and playability");
-    const quality = await validateRenderedDocumentaryMp4({
-      videoPath: params.outputVideoPath,
-      expectAudio: Boolean(params.audioPath || musicBedPath),
-      expectedAspectRatio: params.aspectRatio,
-      minDurationSec: Math.max(3, totalTimelineSec - 3.5)
-    });
-    return {
-      durationSec: quality.durationSec || Number(totalTimelineSec.toFixed(2)),
-      fallbackSceneCount,
-      realFootageSceneCount: Math.max(0, params.scenes.length - fallbackSceneCount),
-      quality
-    };
-  } finally {
-    await fs8.rm(workDir, { recursive: true, force: true }).catch(() => {
-    });
-  }
-}
-
 // server/providerSecrets.ts
-import fs9 from "node:fs/promises";
-import path9 from "node:path";
-var DEFAULT_SECRETS_FILE = path9.resolve(process.cwd(), "data", "provider-secrets.json");
+import fs10 from "node:fs/promises";
+import path10 from "node:path";
+var DEFAULT_SECRETS_FILE = path10.resolve(process.cwd(), "data", "provider-secrets.json");
 var vaultWriteQueue = Promise.resolve();
 function serializeVaultWrite(fn) {
   const next = vaultWriteQueue.then(fn, fn);
@@ -6076,7 +6828,7 @@ function serializeVaultWrite(fn) {
   return next;
 }
 function getSecretsFilePath(customFilePath) {
-  return customFilePath ? path9.resolve(customFilePath) : DEFAULT_SECRETS_FILE;
+  return customFilePath ? path10.resolve(customFilePath) : DEFAULT_SECRETS_FILE;
 }
 function normalizeOwnerBucket(ownerKey) {
   if (ownerKey && /^[a-zA-Z0-9_-]{8,64}$/.test(ownerKey)) {
@@ -6092,22 +6844,67 @@ function maskSecretKey(rawKey) {
   }
   return `\u2022\u2022\u2022\u2022${trimmed.slice(-4)}`;
 }
+function sanitizeWorkspaceForClient(state) {
+  const cloned = structuredClone(state);
+  if (Array.isArray(cloned.integrations)) {
+    cloned.integrations = cloned.integrations.map((conn) => {
+      const rawToken = typeof conn.apiToken === "string" ? conn.apiToken.trim() : "";
+      return {
+        ...conn,
+        apiToken: "",
+        hasApiToken: Boolean(rawToken),
+        maskedApiToken: rawToken ? maskSecretKey(rawToken) : ""
+      };
+    });
+  }
+  if (Array.isArray(cloned.youtubeConnections)) {
+    cloned.youtubeConnections = cloned.youtubeConnections.map((yt) => ({
+      ...yt,
+      encryptedRefreshToken: void 0
+    }));
+  }
+  return cloned;
+}
 async function readSecretsLedger(customFilePath) {
   const filePath = getSecretsFilePath(customFilePath);
   try {
-    const raw = await fs9.readFile(filePath, "utf-8");
+    const raw = await fs10.readFile(filePath, "utf-8");
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : {};
+    if (!parsed || typeof parsed !== "object") return {};
+    const out = {};
+    for (const [bucketKey, bucketVal] of Object.entries(parsed)) {
+      if (!bucketVal || typeof bucketVal !== "object") continue;
+      const entry = { ...bucketVal };
+      if (entry.geminiApiKey) entry.geminiApiKey = await decryptSecretSafe(entry.geminiApiKey);
+      if (entry.pexelsApiKey) entry.pexelsApiKey = await decryptSecretSafe(entry.pexelsApiKey);
+      if (entry.pixabayApiKey) entry.pixabayApiKey = await decryptSecretSafe(entry.pixabayApiKey);
+      out[bucketKey] = entry;
+    }
+    return out;
   } catch {
     return {};
   }
 }
 async function writeSecretsLedger(ledger, customFilePath) {
   const filePath = getSecretsFilePath(customFilePath);
-  await fs9.mkdir(path9.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${Date.now()}.tmp`;
-  await fs9.writeFile(tmpPath, JSON.stringify(ledger, null, 2), { mode: 384 });
-  await fs9.rename(tmpPath, filePath);
+  await fs10.mkdir(path10.dirname(filePath), { recursive: true });
+  const encryptedLedger = {};
+  for (const [bucketKey, bucketVal] of Object.entries(ledger)) {
+    const entry = { ...bucketVal };
+    if (entry.geminiApiKey && !isEncryptedSecret(entry.geminiApiKey)) {
+      entry.geminiApiKey = await encryptSecretValue(entry.geminiApiKey);
+    }
+    if (entry.pexelsApiKey && !isEncryptedSecret(entry.pexelsApiKey)) {
+      entry.pexelsApiKey = await encryptSecretValue(entry.pexelsApiKey);
+    }
+    if (entry.pixabayApiKey && !isEncryptedSecret(entry.pixabayApiKey)) {
+      entry.pixabayApiKey = await encryptSecretValue(entry.pixabayApiKey);
+    }
+    encryptedLedger[bucketKey] = entry;
+  }
+  const tmpPath = `${filePath}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  await fs10.writeFile(tmpPath, JSON.stringify(encryptedLedger, null, 2), { mode: 384 });
+  await fs10.rename(tmpPath, filePath);
 }
 async function resolvePersonalGeminiApiKey(ownerKey, customFilePath) {
   if (!ownerKey) {
@@ -6262,6 +7059,7 @@ async function getFootageCredentialsSummary(sessionId, customFilePath) {
 
 // server/documentaryRunner.ts
 var ACTIVE_RENDER_JOBS = /* @__PURE__ */ new Map();
+var JOB_OWNERS = /* @__PURE__ */ new Map();
 var STAGE_META = {
   planning_scenes: { label: "Planning Documentary Scenes", stepIndex: 1, pct: 8 },
   generating_voiceover: { label: "Generating Narration Voiceover", stepIndex: 2, pct: 20 },
@@ -6294,7 +7092,10 @@ function updateJobProgress(jobId, stage, detail, extra) {
   ACTIVE_RENDER_JOBS.set(jobId, next);
   if (ACTIVE_RENDER_JOBS.size > 40) {
     const oldest = ACTIVE_RENDER_JOBS.keys().next().value;
-    if (oldest) ACTIVE_RENDER_JOBS.delete(oldest);
+    if (oldest) {
+      ACTIVE_RENDER_JOBS.delete(oldest);
+      JOB_OWNERS.delete(oldest);
+    }
   }
 }
 function resolveMode(req) {
@@ -6306,20 +7107,20 @@ function resolveMode(req) {
 function resolvePortraitDiskPath(mediaUrl) {
   if (!mediaUrl) return void 0;
   if (mediaUrl.startsWith("/api/media/demo/")) {
-    return path10.join(DEMO_ASSETS_DIR, path10.basename(mediaUrl));
+    return path11.join(DEMO_ASSETS_DIR, path11.basename(mediaUrl));
   }
   if (mediaUrl.startsWith("/api/media/uploads/")) {
-    return path10.join(UPLOADS_DIR, path10.basename(mediaUrl));
+    return path11.join(UPLOADS_DIR, path11.basename(mediaUrl));
   }
   return void 0;
 }
 function resolveAudioDiskPath(mediaUrl) {
   if (!mediaUrl) return void 0;
   if (mediaUrl.startsWith("/api/media/audio/")) {
-    return path10.join(AUDIO_DIR, path10.basename(mediaUrl));
+    return path11.join(AUDIO_DIR, path11.basename(mediaUrl));
   }
   if (mediaUrl.startsWith("/api/media/uploads/")) {
-    return path10.join(UPLOADS_DIR, path10.basename(mediaUrl));
+    return path11.join(UPLOADS_DIR, path11.basename(mediaUrl));
   }
   return void 0;
 }
@@ -6344,9 +7145,18 @@ function rescaleScenesToAudioDuration(scenes, actualAudioDurationSec) {
   });
 }
 async function registerDocumentaryRoutes(app) {
-  const clipsStaticDir = path10.join(FOOTAGE_CACHE_ROOT, "clips");
-  await fs10.mkdir(clipsStaticDir, { recursive: true });
-  app.use("/api/media/footage-cache", express.static(clipsStaticDir));
+  const clipsStaticDir = path11.join(FOOTAGE_CACHE_ROOT, "clips");
+  await fs11.mkdir(clipsStaticDir, { recursive: true });
+  app.use("/api/media/footage-cache", async (req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+    const authUser = await resolveAuthenticatedAccount(req);
+    const hasCookieOrSession = Boolean(authUser || resolveSessionId(req) || req.headers.cookie);
+    if (!hasCookieOrSession) {
+      return res.status(401).json({ error: "Authentication or active workspace session required." });
+    }
+    next();
+  }, express.static(clipsStaticDir));
   app.get("/api/footage/credentials", async (req, res) => {
     try {
       const authUser = await resolveAuthenticatedAccount(req);
@@ -6423,8 +7233,13 @@ async function registerDocumentaryRoutes(app) {
       res.status(500).json({ error: err.message || "Footage API test failed." });
     }
   });
-  app.get("/api/footage/cache", async (_req, res) => {
+  app.get("/api/footage/cache", async (req, res) => {
     try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      const ownerKey = resolveAccountOwnerKey(authUser, resolveSessionId(req));
+      if (!ownerKey) {
+        return res.status(401).json({ error: "Active workspace session or sign-in required." });
+      }
       const clips = await listCachedFootageMetadata();
       res.json({ clips });
     } catch (err) {
@@ -6433,6 +7248,11 @@ async function registerDocumentaryRoutes(app) {
   });
   app.delete("/api/footage/cache/:clipId", async (req, res) => {
     try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      const ownerKey = resolveAccountOwnerKey(authUser, resolveSessionId(req));
+      if (!ownerKey) {
+        return res.status(401).json({ error: "Sign-in or active session required to remove cached clips." });
+      }
       const safeId = req.params.clipId.replace(/[^a-zA-Z0-9_-]/g, "_");
       const deleted = await deleteCachedFootageClip(safeId);
       if (!deleted) return res.status(404).json({ error: "Cached clip not found." });
@@ -6523,7 +7343,8 @@ async function registerDocumentaryRoutes(app) {
           });
         }
       }
-      const jobId = `vid_${crypto6.randomUUID().slice(0, 8)}`;
+      const jobId = `vid_${crypto7.randomUUID().slice(0, 8)}`;
+      JOB_OWNERS.set(jobId, ownerKey || "__shared__");
       updateJobProgress(jobId, "planning_scenes", "Initializing documentary production pipeline");
       void (async () => {
         const startMs = Date.now();
@@ -6540,134 +7361,213 @@ async function registerDocumentaryRoutes(app) {
             20,
             Math.min(120, Number(body.targetDurationSec) || Math.round(words / 2.2) || 32)
           );
-          let scenes = Array.isArray(body.plannedScenes) ? body.plannedScenes : [];
-          if (!scenes.length) {
+          updateJobProgress(
+            jobId,
+            "searching_footage",
+            "Planning scenes, searching stock footage & generating narration voiceover in parallel",
+            { pct: 18 }
+          );
+          const hasUserPlannedScenes = Array.isArray(body.plannedScenes) && body.plannedScenes.length > 0;
+          const planPromise = hasUserPlannedScenes ? Promise.resolve(body.plannedScenes) : planDocumentaryProduction({
+            title,
+            scriptText: spokenText,
+            language,
+            totalDurationSec: estDur,
+            aspectRatio,
+            avatarPlacement,
+            genre: body.genre,
+            writingStyle: body.writingStyle,
+            pexelsApiKey: pexelsKey.apiKey,
+            pixabayApiKey: pixabayKey.apiKey,
+            geminiApiKey: personalGemini.apiKey
+          }).then((plan) => {
             updateJobProgress(
               jobId,
               "searching_footage",
-              "Planning scenes and searching Pexels & Pixabay footage"
+              `Matched ${plan.sceneCount - plan.missingFootageCount}/${plan.sceneCount} documentary clips`,
+              { pct: 32 }
             );
-            const plan = await planDocumentaryProduction({
-              title,
-              scriptText: spokenText,
-              language,
-              totalDurationSec: estDur,
-              aspectRatio,
-              avatarPlacement,
-              genre: body.genre,
-              writingStyle: body.writingStyle,
-              pexelsApiKey: pexelsKey.apiKey,
-              pixabayApiKey: pixabayKey.apiKey,
-              geminiApiKey: personalGemini.apiKey
-            });
-            scenes = plan.scenes;
-          }
-          updateJobProgress(jobId, "generating_voiceover", "Synthesizing documentary narration audio");
-          let audioPath = resolveAudioDiskPath(body.auditionAudioUrl);
-          if (audioPath) {
-            try {
-              await fs10.access(audioPath);
-            } catch {
-              audioPath = void 0;
-            }
-          }
-          let actualVoiceCost = 0;
-          let usedByoGeminiAudio = false;
-          if (!audioPath && spokenText) {
-            const wavName = `doc_voice_${Date.now()}_${crypto6.randomUUID().slice(0, 4)}.wav`;
-            const wavOut = path10.join(AUDIO_DIR, wavName);
-            const persona = state.twin.personality;
-            if (voiceProvider === "free_hindi_neural") {
+            return plan.scenes;
+          });
+          const voicePromise = (async () => {
+            let resolvedAudio = resolveAudioDiskPath(body.auditionAudioUrl);
+            if (resolvedAudio) {
               try {
-                await synthesizeEdgeNeuralSpeechWav({
-                  text: spokenText.slice(0, 2200),
-                  voiceIdentity: body.voiceIdentity || persona.preferredVoiceId || "en-US-AndrewMultilingualNeural",
-                  language,
-                  speakingSpeed: Number(body.speakingSpeed) || persona.voicePace || 1.04,
-                  prosodyPreset: persona.voiceProsodyPreset || "warm_storyteller",
-                  pitchWarmth: persona.voicePitchWarmth || "warm",
-                  naturalPauses: persona.naturalPausesEnabled !== false,
-                  outputWavPath: wavOut
-                });
-                audioPath = wavOut;
+                await fs11.access(resolvedAudio);
               } catch {
+                resolvedAudio = void 0;
+              }
+            }
+            let usedByo = false;
+            if (!resolvedAudio && spokenText) {
+              const wavName = `doc_voice_${Date.now()}_${crypto7.randomUUID().slice(0, 4)}.wav`;
+              const wavOut = path11.join(AUDIO_DIR, wavName);
+              const persona = state.twin.personality;
+              if (voiceProvider === "free_hindi_neural") {
+                try {
+                  await synthesizeEdgeNeuralSpeechWav({
+                    text: spokenText.slice(0, 2200),
+                    voiceIdentity: body.voiceIdentity || persona.preferredVoiceId || "en-US-AndrewMultilingualNeural",
+                    language,
+                    speakingSpeed: Number(body.speakingSpeed) || persona.voicePace || 1.04,
+                    prosodyPreset: persona.voiceProsodyPreset || "warm_storyteller",
+                    pitchWarmth: persona.voicePitchWarmth || "warm",
+                    naturalPauses: persona.naturalPausesEnabled !== false,
+                    outputWavPath: wavOut
+                  });
+                  resolvedAudio = wavOut;
+                } catch {
+                  const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
+                  if (!q.ok) throw new Error(q.error);
+                  await synthesizeGeminiSpeechWav({
+                    text: spokenText.slice(0, 900),
+                    provider: "gemini_lite_tts",
+                    voiceIdentity: "Charon",
+                    language,
+                    emotion: body.emotion || "Documentary Editorial",
+                    outputWavPath: wavOut,
+                    geminiApiKey: personalGemini.apiKey
+                  });
+                  usedByo = personalGemini.isPersonalByo;
+                  resolvedAudio = wavOut;
+                }
+              } else if (voiceProvider === "gemini_flash_tts" || voiceProvider === "gemini_lite_tts") {
                 const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
                 if (!q.ok) throw new Error(q.error);
                 await synthesizeGeminiSpeechWav({
                   text: spokenText.slice(0, 900),
-                  provider: "gemini_lite_tts",
-                  voiceIdentity: "Charon",
+                  provider: voiceProvider,
+                  voiceIdentity: body.voiceIdentity || "Charon",
                   language,
                   emotion: body.emotion || "Documentary Editorial",
                   outputWavPath: wavOut,
                   geminiApiKey: personalGemini.apiKey
                 });
-                usedByoGeminiAudio = personalGemini.isPersonalByo;
-                audioPath = wavOut;
+                usedByo = personalGemini.isPersonalByo;
+                resolvedAudio = wavOut;
+              } else {
+                await synthesizeAmbientStudioWav({
+                  durationSec: estDur,
+                  outputWavPath: wavOut
+                });
+                resolvedAudio = wavOut;
               }
-            } else if (voiceProvider === "gemini_flash_tts" || voiceProvider === "gemini_lite_tts") {
-              const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
-              if (!q.ok) throw new Error(q.error);
-              await synthesizeGeminiSpeechWav({
-                text: spokenText.slice(0, 900),
-                provider: voiceProvider,
-                voiceIdentity: body.voiceIdentity || "Charon",
-                language,
-                emotion: body.emotion || "Documentary Editorial",
-                outputWavPath: wavOut,
-                geminiApiKey: personalGemini.apiKey
-              });
-              usedByoGeminiAudio = personalGemini.isPersonalByo;
-              audioPath = wavOut;
-            } else {
-              await synthesizeAmbientStudioWav({
-                durationSec: estDur,
-                outputWavPath: wavOut
-              });
-              audioPath = wavOut;
             }
-          }
+            return { audioPath: resolvedAudio, usedByoGeminiAudio: usedByo };
+          })();
+          const [plannedScenesResult, voiceResult] = await Promise.all([planPromise, voicePromise]);
+          let scenes = plannedScenesResult;
+          const audioPath = voiceResult.audioPath;
+          const actualVoiceCost = 0;
+          const usedByoGeminiAudio = voiceResult.usedByoGeminiAudio;
           if (audioPath) {
             const audioDur = await getMediaDurationSec(audioPath);
             if (audioDur >= 3) {
               scenes = rescaleScenesToAudioDuration(scenes, Math.max(audioDur, estDur * 0.85));
             }
           }
+          const scenesWithClips = scenes.filter((s) => s.selectedClip).length;
           updateJobProgress(
             jobId,
             "downloading_clips",
-            `Downloading & validating ${scenes.filter((s) => s.selectedClip).length}/${scenes.length} stock video clips`
+            scenesWithClips > 0 ? `Downloading 0/${scenesWithClips} stock video clips...` : "Preparing local motion backgrounds",
+            { pct: 36 }
           );
-          const clipDiskPaths = await Promise.all(
-            scenes.map(async (scene) => {
-              if (!scene.selectedClip) return void 0;
-              try {
-                const dl = await downloadAndCacheFootageClip({
-                  candidate: scene.selectedClip
-                });
-                scene.selectedClip.cachedDiskPath = dl.filePath;
-                scene.selectedClip.localStreamUrl = dl.localStreamUrl;
-                return dl.filePath;
-              } catch {
-                scene.usedFallback = true;
-                scene.fallbackReason = "Clip download failed FFprobe verification; used controlled fallback.";
-                return void 0;
+          const clipDiskPaths = new Array(scenes.length);
+          const clipDurationsSec = new Array(scenes.length);
+          let downloadedCount = 0;
+          const dlPhaseStart = Date.now();
+          const DL_PHASE_BUDGET_MS = 48e3;
+          let nextSceneCursor = 0;
+          const dlWorkerCount = Math.min(4, Math.max(1, scenesWithClips));
+          await Promise.all(
+            Array.from({ length: dlWorkerCount }, async () => {
+              while (true) {
+                const idx = nextSceneCursor++;
+                if (idx >= scenes.length) break;
+                const scene = scenes[idx];
+                if (!scene.selectedClip) continue;
+                const remainingBudget = DL_PHASE_BUDGET_MS - (Date.now() - dlPhaseStart);
+                if (remainingBudget < 2500) {
+                  scene.usedFallback = true;
+                  scene.fallbackReason = "Download phase budget reached; used fast local motion clip.";
+                  continue;
+                }
+                const perClipTimeout = Math.min(12e3, Math.max(4500, remainingBudget));
+                let resolved = false;
+                try {
+                  const dl = await downloadAndCacheFootageClip({
+                    candidate: scene.selectedClip,
+                    timeoutMs: perClipTimeout
+                  });
+                  scene.selectedClip.cachedDiskPath = dl.filePath;
+                  scene.selectedClip.localStreamUrl = dl.localStreamUrl;
+                  clipDiskPaths[idx] = dl.filePath;
+                  clipDurationsSec[idx] = dl.durationSec;
+                  resolved = true;
+                } catch {
+                  const alt = scene.alternativeCandidates?.[0];
+                  const altBudget = DL_PHASE_BUDGET_MS - (Date.now() - dlPhaseStart);
+                  if (alt && altBudget >= 4e3) {
+                    try {
+                      const dlAlt = await downloadAndCacheFootageClip({
+                        candidate: alt,
+                        timeoutMs: Math.min(9e3, altBudget)
+                      });
+                      alt.cachedDiskPath = dlAlt.filePath;
+                      alt.localStreamUrl = dlAlt.localStreamUrl;
+                      scene.selectedClip = alt;
+                      scene.usedFallback = false;
+                      clipDiskPaths[idx] = dlAlt.filePath;
+                      clipDurationsSec[idx] = dlAlt.durationSec;
+                      resolved = true;
+                    } catch {
+                      resolved = false;
+                    }
+                  }
+                }
+                if (!resolved) {
+                  scene.usedFallback = true;
+                  scene.fallbackReason = "Clip download timed out or failed verification; used fast local fallback.";
+                }
+                downloadedCount++;
+                const dlPct = Math.min(
+                  55,
+                  36 + Math.round(downloadedCount / Math.max(1, scenesWithClips) * 19)
+                );
+                updateJobProgress(
+                  jobId,
+                  "downloading_clips",
+                  `Verified ${downloadedCount}/${Math.max(1, scenesWithClips)} stock video clips`,
+                  { pct: dlPct }
+                );
               }
             })
           );
           let portraitDiskPath;
+          let presenterIsVideo = false;
           if (avatarPlacement !== "no_avatar") {
-            const faceAsset = state.twin.faceAssets.find((f) => f.id === body.portraitAssetId) || state.twin.faceAssets.find((f) => !/\.(mp4|mov|webm)$/i.test(f.url));
-            portraitDiskPath = resolvePortraitDiskPath(faceAsset?.url);
+            const explicitAsset = body.portraitAssetId ? state.twin.faceAssets.find((f) => f.id === body.portraitAssetId) || state.assets?.find((a) => a.id === body.portraitAssetId) : void 0;
+            const referenceClipAsset = state.twin.faceAssets.find(
+              (f) => f.category === "reference_video" || /\.(mp4|mov|webm)$/i.test(f.url)
+            );
+            const fallbackFaceAsset = state.twin.faceAssets[0];
+            const chosen = explicitAsset || referenceClipAsset || fallbackFaceAsset;
+            portraitDiskPath = resolvePortraitDiskPath(chosen?.url);
+            if (chosen && portraitDiskPath) {
+              presenterIsVideo = chosen.mimeType?.startsWith("video/") || /\.(mp4|mov|webm)$/i.test(chosen.url);
+            }
           }
           const outVideoName = `${jobId}.mp4`;
           const outThumbName = `${jobId}.jpg`;
-          const outVideoPath = path10.join(VIDEOS_DIR, outVideoName);
-          const outThumbPath = path10.join(COVERS_DIR, outThumbName);
+          const outVideoPath = path11.join(VIDEOS_DIR, outVideoName);
+          const outThumbPath = path11.join(COVERS_DIR, outThumbName);
           const rendered = await renderDocumentaryVideoFFmpeg({
             scenes,
             clipDiskPaths,
+            clipDurationsSec,
             portraitDiskPath,
+            presenterIsVideo,
             audioPath,
             aspectRatio,
             colorGrade: body.colorGrade || "teal_amber_cinema",
@@ -6678,7 +7578,7 @@ async function registerDocumentaryRoutes(app) {
             watermarkText: state.settings.watermarkText,
             outputVideoPath: outVideoPath,
             outputThumbPath: outThumbPath,
-            onStage: (stage, detail) => updateJobProgress(jobId, stage, detail)
+            onStage: (stage, detail, pctOverride) => updateJobProgress(jobId, stage, detail, pctOverride ? { pct: pctOverride } : void 0)
           });
           if (!rendered.quality.passed) {
             throw new Error(`Post-render quality validation failed: ${rendered.quality.notes}`);
@@ -6724,7 +7624,7 @@ async function registerDocumentaryRoutes(app) {
             reviewStatus: "pending",
             videoUrl: `/api/media/videos/${outVideoName}`,
             thumbnailUrl: `/api/media/covers/${outThumbName}`,
-            audioUrl: audioPath ? `/api/media/audio/${path10.basename(audioPath)}` : void 0,
+            audioUrl: audioPath ? `/api/media/audio/${path11.basename(audioPath)}` : void 0,
             provenanceNote: `Documentary Engine \xB7 ${rendered.realFootageSceneCount}/${scenes.length} Real Stock Clips (${providersUsed.join(", ")}) \xB7 ASS Captions ($0.00)`,
             qualityValidation: rendered.quality,
             documentarySummary: {
@@ -6750,7 +7650,7 @@ async function registerDocumentaryRoutes(app) {
           const savedWorkspace = await writeWorkspace(mode, latestState, ownerKey);
           updateJobProgress(jobId, "completed", "Documentary MP4 ready for playback", {
             video: job,
-            workspace: savedWorkspace
+            workspace: sanitizeWorkspaceForClient(savedWorkspace)
           });
         } catch (err) {
           updateJobProgress(jobId, "failed", err?.message || "Documentary render failed", {
@@ -6766,17 +7666,688 @@ async function registerDocumentaryRoutes(app) {
       res.status(500).json({ error: err.message || "Could not start documentary render." });
     }
   });
-  app.get("/api/studio/render-jobs/:jobId", (req, res) => {
+  app.get("/api/studio/render-jobs/:jobId", async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     const job = ACTIVE_RENDER_JOBS.get(req.params.jobId);
     if (!job) {
       return res.status(404).json({ error: "Render job not found or expired." });
     }
+    const authUser = await resolveAuthenticatedAccount(req);
+    const callerOwner = resolveAccountOwnerKey(authUser, resolveSessionId(req)) || "__shared__";
+    const jobOwner = JOB_OWNERS.get(req.params.jobId) || "__shared__";
+    if (jobOwner !== callerOwner) {
+      return res.status(403).json({ error: "You do not have permission to inspect this render job." });
+    }
     res.json(job);
   });
 }
 
+// server/youtube.ts
+import crypto8 from "node:crypto";
+import fs12 from "node:fs/promises";
+var YOUTUBE_SCOPE_READONLY = "https://www.googleapis.com/auth/youtube.readonly";
+var YOUTUBE_SCOPE_UPLOAD = "https://www.googleapis.com/auth/youtube.upload";
+var YOUTUBE_DAILY_FREE_QUOTA_LIMIT = 1e4;
+var YOUTUBE_COST_CHANNELS_LIST = 1;
+var YOUTUBE_COST_VIDEOS_INSERT = 1600;
+var YOUTUBE_COST_THUMBNAILS_SET = 50;
+var YOUTUBE_UPLOAD_CHUNK_BYTES = 1024 * 1024;
+var defaultGoogleFetch = async (url, init = {}) => {
+  const parsed = await validateSafeOutboundUrl(url, { requireHttps: true });
+  const host = parsed.hostname.toLowerCase();
+  const isGoogleHost = host === "googleapis.com" || host.endsWith(".googleapis.com") || host === "accounts.google.com" || host === "oauth2.googleapis.com";
+  if (!isGoogleHost) {
+    throw new Error(`Blocked non-Google outbound endpoint for YouTube operation: ${host}`);
+  }
+  return fetch(parsed.toString(), {
+    ...init,
+    redirect: "manual",
+    signal: init.signal || AbortSignal.timeout(45e3)
+  });
+};
+var YOUTUBE_CATEGORIES = [
+  { id: "22", name: "People & Blogs" },
+  { id: "28", name: "Science & Technology" },
+  { id: "27", name: "Education" },
+  { id: "24", name: "Entertainment" },
+  { id: "23", name: "Comedy" },
+  { id: "26", name: "Howto & Style" },
+  { id: "1", name: "Film & Animation" },
+  { id: "25", name: "News & Politics" },
+  { id: "10", name: "Music" },
+  { id: "20", name: "Gaming" },
+  { id: "17", name: "Sports" }
+];
+var YouTubeApiError = class extends Error {
+  constructor(message, statusCode = 400, code = "UPLOAD_FAILED") {
+    super(message);
+    this.name = "YouTubeApiError";
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+};
+function getUtcDateKey(now = /* @__PURE__ */ new Date()) {
+  return now.toISOString().slice(0, 10);
+}
+function normalizeYouTubeQuota(state) {
+  const today = getUtcDateKey();
+  const current = state.youtubeQuotaDailyUsed;
+  const units = current && current.dateUtc === today ? Math.max(0, Number(current.units) || 0) : 0;
+  state.youtubeQuotaDailyUsed = { dateUtc: today, units };
+  const remaining = Math.max(0, YOUTUBE_DAILY_FREE_QUOTA_LIMIT - units);
+  return {
+    dateUtc: today,
+    units,
+    limit: YOUTUBE_DAILY_FREE_QUOTA_LIMIT,
+    remaining,
+    uploadsRemainingApprox: Math.floor(remaining / YOUTUBE_COST_VIDEOS_INSERT)
+  };
+}
+function recordYouTubeQuotaUsage(state, addedUnits) {
+  const q = normalizeYouTubeQuota(state);
+  const nextUnits = q.units + Math.max(0, Math.round(addedUnits));
+  state.youtubeQuotaDailyUsed = { dateUtc: q.dateUtc, units: nextUnits };
+  const remaining = Math.max(0, YOUTUBE_DAILY_FREE_QUOTA_LIMIT - nextUnits);
+  return {
+    dateUtc: q.dateUtc,
+    units: nextUnits,
+    limit: YOUTUBE_DAILY_FREE_QUOTA_LIMIT,
+    remaining,
+    uploadsRemainingApprox: Math.floor(remaining / YOUTUBE_COST_VIDEOS_INSERT)
+  };
+}
+function ensureYouTubeQuotaAvailable(state, requiredUnits) {
+  const q = normalizeYouTubeQuota(state);
+  if (q.units + requiredUnits > YOUTUBE_DAILY_FREE_QUOTA_LIMIT) {
+    return {
+      ok: false,
+      error: `Free daily YouTube Data API v3 quota (${q.units}/${YOUTUBE_DAILY_FREE_QUOTA_LIMIT} units used today) is insufficient for this ${requiredUnits}-unit operation. Quota resets daily at midnight Pacific/UTC without any paid charges.`
+    };
+  }
+  return { ok: true };
+}
+function classifyGoogleErrorResponse(status, bodyText) {
+  let reason = "";
+  let message = bodyText.slice(0, 240);
+  try {
+    const parsed = JSON.parse(bodyText);
+    const errObj = parsed?.error;
+    if (errObj) {
+      message = errObj.message || message;
+      reason = errObj.errors?.[0]?.reason || "";
+    }
+  } catch {
+  }
+  if (reason === "quotaExceeded" || reason === "dailyLimitExceeded" || reason === "uploadLimitExceeded" || /quota/i.test(message)) {
+    return new YouTubeApiError(
+      `YouTube API free daily quota exhausted or upload limit reached (${reason || status}). Wait until Google resets your free quota rather than purchasing paid quota. Details: ${message}`,
+      429,
+      "QUOTA_EXCEEDED"
+    );
+  }
+  if (status === 401 || /invalid_token|unauthorized|credentials/i.test(message)) {
+    return new YouTubeApiError(
+      "YouTube Google OAuth session expired or was revoked. Click Connect YouTube to re-authorize.",
+      401,
+      "TOKEN_EXPIRED"
+    );
+  }
+  if (status === 403 || reason === "insufficientPermissions" || reason === "forbidden") {
+    return new YouTubeApiError(
+      `YouTube API permission denied (${reason || "403"}): ${message || "Ensure YouTube Data API v3 is enabled and required permission scope was approved."}`,
+      403,
+      "PERMISSION_REVOKED"
+    );
+  }
+  return new YouTubeApiError(
+    `YouTube API error (HTTP ${status}): ${message || "Request failed."}`,
+    status >= 400 && status < 600 ? status : 502,
+    "UPLOAD_FAILED"
+  );
+}
+async function verifyYouTubeChannelFromAccessToken(accessToken, fetchFn = defaultGoogleFetch) {
+  const token = (accessToken || "").trim();
+  if (!token || token.length < 16) {
+    throw new YouTubeApiError("Missing or invalid Google OAuth access token.", 401, "TOKEN_EXPIRED");
+  }
+  const resp = await fetchFn(
+    "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true",
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json"
+      }
+    }
+  );
+  const text = await resp.text().catch(() => "");
+  if (!resp.ok) {
+    throw classifyGoogleErrorResponse(resp.status, text);
+  }
+  let data = {};
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new YouTubeApiError("Invalid JSON received from YouTube channels API.", 502, "UPLOAD_FAILED");
+  }
+  const item = Array.isArray(data?.items) ? data.items[0] : null;
+  if (!item?.id) {
+    throw new YouTubeApiError(
+      "No YouTube channel found on this Google account. Create or switch to a Google account with an active YouTube channel, then try again.",
+      404,
+      "NO_CHANNEL"
+    );
+  }
+  const snippet = item.snippet || {};
+  const thumb = snippet.thumbnails?.medium?.url || snippet.thumbnails?.default?.url || snippet.thumbnails?.high?.url || void 0;
+  return {
+    channelId: String(item.id),
+    channelTitle: String(snippet.title || "YouTube Channel").slice(0, 120),
+    channelHandle: typeof snippet.customUrl === "string" ? snippet.customUrl : void 0,
+    thumbnailUrl: typeof thumb === "string" ? thumb : void 0
+  };
+}
+function getBackendOAuthConfig() {
+  const clientId = (process.env.GOOGLE_OAUTH_CLIENT_ID || "").trim();
+  const clientSecret = (process.env.GOOGLE_OAUTH_CLIENT_SECRET || "").trim();
+  const appUrl = (process.env.APP_URL || "").trim().replace(/\/+$/, "");
+  const redirectUri = appUrl ? `${appUrl}/api/integrations/youtube/oauth/callback` : "";
+  return {
+    enabled: Boolean(clientId && clientSecret && redirectUri && !/^MY_|^YOUR_/i.test(appUrl)),
+    clientId,
+    clientSecret,
+    redirectUri
+  };
+}
+async function exchangeBackendOAuthCode(code, fetchFn = defaultGoogleFetch) {
+  const cfg = getBackendOAuthConfig();
+  if (!cfg.enabled) {
+    throw new YouTubeApiError("Backend Google OAuth client credentials are not configured.", 400, "INVALID_INPUT");
+  }
+  const params = new URLSearchParams({
+    code,
+    client_id: cfg.clientId,
+    client_secret: cfg.clientSecret,
+    redirect_uri: cfg.redirectUri,
+    grant_type: "authorization_code"
+  });
+  const resp = await fetchFn("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: params.toString()
+  });
+  const text = await resp.text().catch(() => "");
+  if (!resp.ok) {
+    throw classifyGoogleErrorResponse(resp.status, text);
+  }
+  const parsed = JSON.parse(text);
+  const accessToken = String(parsed.access_token || "").trim();
+  if (!accessToken) {
+    throw new YouTubeApiError("Google OAuth token response did not contain an access token.", 502, "UPLOAD_FAILED");
+  }
+  const refreshToken = typeof parsed.refresh_token === "string" ? parsed.refresh_token.trim() : void 0;
+  const scopes = typeof parsed.scope === "string" ? parsed.scope.split(/\s+/).filter(Boolean) : [YOUTUBE_SCOPE_READONLY];
+  return { accessToken, refreshToken, scopes };
+}
+async function refreshBackendYouTubeAccessToken(connection, fetchFn = defaultGoogleFetch) {
+  if (!connection.encryptedRefreshToken) return null;
+  const cfg = getBackendOAuthConfig();
+  if (!cfg.enabled) return null;
+  const refreshToken = await decryptSecretSafe(connection.encryptedRefreshToken);
+  if (!refreshToken) return null;
+  const params = new URLSearchParams({
+    client_id: cfg.clientId,
+    client_secret: cfg.clientSecret,
+    refresh_token: refreshToken,
+    grant_type: "refresh_token"
+  });
+  const resp = await fetchFn("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: params.toString()
+  });
+  const text = await resp.text().catch(() => "");
+  if (!resp.ok) {
+    throw classifyGoogleErrorResponse(resp.status, text);
+  }
+  const parsed = JSON.parse(text);
+  return typeof parsed.access_token === "string" && parsed.access_token.trim() ? parsed.access_token.trim() : null;
+}
+async function revokeGoogleOAuthTokenBestEffort(token, fetchFn = defaultGoogleFetch) {
+  const clean = (token || "").trim();
+  if (!clean) return;
+  try {
+    await fetchFn(`https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(clean)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" }
+    });
+  } catch {
+  }
+}
+async function encryptYouTubeRefreshToken(rawToken) {
+  const clean = (rawToken || "").trim();
+  if (!clean) return void 0;
+  return encryptSecretValue(clean);
+}
+async function validateYouTubePublishInput(params) {
+  const { state, body, resolveVideoDiskPath, resolveCoverDiskPath } = params;
+  if (body.explicitUserConfirmation !== true) {
+    throw new YouTubeApiError(
+      "Explicit confirmation is required before publishing to YouTube. Review your metadata and confirm publishing.",
+      400,
+      "INVALID_INPUT"
+    );
+  }
+  const videoId = String(body.videoId || "").trim();
+  const video = state.videos.find((v) => v.id === videoId);
+  if (!video) {
+    throw new YouTubeApiError("Selected video was not found in your library.", 404, "INVALID_INPUT");
+  }
+  if (video.status !== "completed" || !video.qualityValidation?.passed) {
+    throw new YouTubeApiError(
+      "YouTube upload blocked: Only videos that have passed REALM Quality Validation (QC PASS) can be published to YouTube.",
+      400,
+      "QC_REQUIRED"
+    );
+  }
+  const videoDiskPath = resolveVideoDiskPath(video.videoUrl);
+  if (!videoDiskPath) {
+    throw new YouTubeApiError("Video MP4 asset path is not available on server storage.", 400, "INVALID_INPUT");
+  }
+  let statSize = 0;
+  try {
+    const st = await fs12.stat(videoDiskPath);
+    statSize = st.size;
+  } catch {
+    throw new YouTubeApiError("Rendered MP4 file could not be read on disk.", 404, "INVALID_INPUT");
+  }
+  if (statSize <= 0) {
+    throw new YouTubeApiError("Rendered MP4 file is empty and cannot be uploaded.", 400, "INVALID_INPUT");
+  }
+  const connections = state.youtubeConnections || [];
+  const requestedChannelId = String(body.channelId || "").trim();
+  const connection = (requestedChannelId ? connections.find((c) => c.channelId === requestedChannelId || c.id === requestedChannelId) : connections.find((c) => c.status === "connected")) || null;
+  if (!connection) {
+    throw new YouTubeApiError(
+      "No connected YouTube channel selected. Open Integrations -> YouTube and connect your channel first.",
+      400,
+      "NO_CHANNEL"
+    );
+  }
+  if (connection.status === "revoked" || connection.status === "disconnected") {
+    throw new YouTubeApiError(
+      `YouTube channel "${connection.channelTitle}" is ${connection.status}. Reconnect your Google account first.`,
+      401,
+      "PERMISSION_REVOKED"
+    );
+  }
+  const rawTitle = String(body.title ?? video.title ?? "").trim();
+  if (!rawTitle) {
+    throw new YouTubeApiError("Video title is required before publishing to YouTube.", 400, "INVALID_INPUT");
+  }
+  const title = rawTitle.slice(0, 100);
+  const description = String(body.description ?? "").trim().slice(0, 5e3);
+  const tagsRaw = Array.isArray(body.tags) ? body.tags : String(body.tags || "").split(",").map((t) => t.trim());
+  const tags = tagsRaw.map((t) => String(t || "").trim().replace(/^#/, "").slice(0, 60)).filter(Boolean).slice(0, 30);
+  const validCategoryIds = new Set(YOUTUBE_CATEGORIES.map((c) => c.id));
+  const categoryId = validCategoryIds.has(String(body.categoryId || "")) ? String(body.categoryId) : "22";
+  const rawVis = String(body.visibility || "private").trim().toLowerCase();
+  const visibility = rawVis === "public" || rawVis === "unlisted" || rawVis === "private" ? rawVis : "private";
+  const madeForKids = Boolean(body.madeForKids);
+  let publishAt;
+  if (typeof body.publishAt === "string" && body.publishAt.trim()) {
+    const parsedDate = new Date(body.publishAt.trim());
+    if (Number.isNaN(parsedDate.getTime())) {
+      throw new YouTubeApiError("Scheduled publishAt timestamp is invalid.", 400, "INVALID_INPUT");
+    }
+    if (visibility !== "private") {
+      throw new YouTubeApiError(
+        "YouTube scheduled publishing requires visibility to remain Private until the scheduled publish time.",
+        400,
+        "INVALID_INPUT"
+      );
+    }
+    publishAt = parsedDate.toISOString();
+  }
+  const thumbUrlCandidate = typeof body.thumbnailUrl === "string" && body.thumbnailUrl.trim() ? body.thumbnailUrl.trim() : video.thumbnailUrl;
+  const thumbnailDiskPath = thumbUrlCandidate ? resolveCoverDiskPath(thumbUrlCandidate) || void 0 : void 0;
+  const idempotencyKey = typeof body.idempotencyKey === "string" && /^[a-zA-Z0-9._-]{8,80}$/.test(body.idempotencyKey.trim()) ? body.idempotencyKey.trim() : `yt_${crypto8.randomUUID().slice(0, 16)}`;
+  return {
+    video,
+    videoDiskPath,
+    totalBytes: statSize,
+    connection,
+    title,
+    description,
+    tags,
+    categoryId,
+    visibility,
+    madeForKids,
+    publishAt,
+    thumbnailUrl: thumbUrlCandidate,
+    thumbnailDiskPath,
+    idempotencyKey
+  };
+}
+function parseUploadedRangeEnd(rangeHeader) {
+  if (!rangeHeader) return null;
+  const match = /bytes=0-(\d+)/i.exec(rangeHeader.trim());
+  if (!match) return null;
+  const endByte = Number(match[1]);
+  return Number.isFinite(endByte) && endByte >= 0 ? endByte + 1 : null;
+}
+async function checkResumableSessionOffset(params) {
+  const fetchFn = params.fetchFn || defaultGoogleFetch;
+  const resp = await fetchFn(params.resumableUploadUri, {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${params.accessToken}`,
+      "Content-Length": "0",
+      "Content-Range": `bytes */${params.totalBytes}`
+    }
+  });
+  if (resp.status === 200 || resp.status === 201) {
+    const json = await resp.json().catch(() => ({}));
+    if (json?.id) {
+      return { state: "completed", youtubeVideoId: String(json.id) };
+    }
+  }
+  if (resp.status === 308) {
+    const uploaded = parseUploadedRangeEnd(resp.headers.get("range")) ?? 0;
+    return { state: "incomplete", bytesUploaded: Math.min(uploaded, params.totalBytes) };
+  }
+  if (resp.status === 404 || resp.status === 410) {
+    return { state: "expired" };
+  }
+  const errText = await resp.text().catch(() => "");
+  throw classifyGoogleErrorResponse(resp.status, errText);
+}
+async function initiateYouTubeResumableSession(params) {
+  const fetchFn = params.fetchFn || defaultGoogleFetch;
+  const { session, accessToken } = params;
+  const metadata = {
+    snippet: {
+      title: session.title,
+      description: session.description,
+      tags: session.tags,
+      categoryId: session.categoryId || "22"
+    },
+    status: {
+      privacyStatus: session.visibility || "private",
+      selfDeclaredMadeForKids: Boolean(session.madeForKids),
+      ...session.visibility === "private" && session.publishAt ? { publishAt: session.publishAt } : {}
+    }
+  };
+  const resp = await fetchFn(
+    "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Length": String(session.totalBytes),
+        "X-Upload-Content-Type": "video/mp4"
+      },
+      body: JSON.stringify(metadata)
+    }
+  );
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => "");
+    throw classifyGoogleErrorResponse(resp.status, text);
+  }
+  const location = (resp.headers.get("location") || "").trim();
+  if (!location || !/^https:\/\//i.test(location)) {
+    throw new YouTubeApiError(
+      "YouTube API did not return a valid resumable upload session URI.",
+      502,
+      "UPLOAD_FAILED"
+    );
+  }
+  return location;
+}
+async function uploadThumbnailToYouTube(params) {
+  const fetchFn = params.fetchFn || defaultGoogleFetch;
+  let bytes;
+  try {
+    bytes = await fs12.readFile(params.thumbnailDiskPath);
+  } catch {
+    return { ok: false, warning: "Thumbnail file missing on disk; video published without custom thumbnail." };
+  }
+  if (!bytes.length) {
+    return { ok: false, warning: "Thumbnail file empty; video published without custom thumbnail." };
+  }
+  const mimeType = /\.png$/i.test(params.thumbnailDiskPath) ? "image/png" : "image/jpeg";
+  const url = `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(
+    params.youtubeVideoId
+  )}&uploadType=media`;
+  const resp = await fetchFn(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${params.accessToken}`,
+      "Content-Type": mimeType,
+      "Content-Length": String(bytes.length)
+    },
+    body: new Uint8Array(bytes)
+  });
+  if (resp.ok) {
+    return { ok: true };
+  }
+  const text = await resp.text().catch(() => "");
+  if (resp.status === 403) {
+    return {
+      ok: false,
+      warning: "Video uploaded successfully, but YouTube skipped setting a custom thumbnail (channel may require YouTube phone verification for custom thumbnails)."
+    };
+  }
+  return {
+    ok: false,
+    warning: `Video uploaded successfully, but thumbnail upload returned HTTP ${resp.status}: ${text.slice(0, 120)}`
+  };
+}
+async function executeYouTubeResumableUpload(params) {
+  const fetchFn = params.fetchFn || defaultGoogleFetch;
+  const chunkSize = Math.max(256 * 1024, params.chunkSizeBytes || YOUTUBE_UPLOAD_CHUNK_BYTES);
+  const session = params.session;
+  const emitProgress = async () => {
+    session.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    if (params.onProgress) {
+      await params.onProgress({ ...session });
+    }
+  };
+  if (session.youtubeVideoId) {
+    session.status = "published";
+    session.progressPct = 100;
+    session.bytesUploaded = session.totalBytes;
+    session.youtubeWatchUrl = session.youtubeWatchUrl || `https://youtu.be/${session.youtubeVideoId}`;
+    await emitProgress();
+    return { session };
+  }
+  let offset = 0;
+  if (session.resumableUploadUri) {
+    session.status = "reconciling";
+    await emitProgress();
+    const recon = await checkResumableSessionOffset({
+      resumableUploadUri: session.resumableUploadUri,
+      totalBytes: session.totalBytes,
+      accessToken: params.accessToken,
+      fetchFn
+    });
+    if (recon.state === "completed") {
+      session.youtubeVideoId = recon.youtubeVideoId;
+      session.youtubeWatchUrl = `https://youtu.be/${recon.youtubeVideoId}`;
+      session.bytesUploaded = session.totalBytes;
+      session.progressPct = 100;
+      session.status = "published";
+      session.publishedAt = session.publishedAt || (/* @__PURE__ */ new Date()).toISOString();
+      session.error = void 0;
+      await emitProgress();
+      return { session };
+    }
+    if (recon.state === "incomplete") {
+      offset = recon.bytesUploaded;
+      session.bytesUploaded = offset;
+      session.progressPct = Math.min(99, Math.round(offset / session.totalBytes * 100));
+    } else {
+      session.resumableUploadUri = void 0;
+      offset = 0;
+    }
+  }
+  if (!session.resumableUploadUri) {
+    session.resumableUploadUri = await initiateYouTubeResumableSession({
+      session,
+      accessToken: params.accessToken,
+      fetchFn
+    });
+    if (params.onQuotaUnits) {
+      await params.onQuotaUnits(YOUTUBE_COST_VIDEOS_INSERT);
+    }
+    session.quotaUnitsEstimated = (session.quotaUnitsEstimated || 0) + YOUTUBE_COST_VIDEOS_INSERT;
+  }
+  session.status = "uploading";
+  await emitProgress();
+  const fileHandle = await fs12.open(params.videoDiskPath, "r");
+  try {
+    while (offset < session.totalBytes) {
+      const remaining = session.totalBytes - offset;
+      const toRead = Math.min(chunkSize, remaining);
+      const buffer = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await fileHandle.read(buffer, 0, toRead, offset);
+      if (bytesRead <= 0) {
+        throw new YouTubeApiError("Unexpected EOF while reading MP4 file for upload.", 500, "UPLOAD_FAILED");
+      }
+      const slice = bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead);
+      const rangeEnd = offset + bytesRead - 1;
+      const resp = await fetchFn(session.resumableUploadUri, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${params.accessToken}`,
+          "Content-Type": "video/mp4",
+          "Content-Length": String(bytesRead),
+          "Content-Range": `bytes ${offset}-${rangeEnd}/${session.totalBytes}`
+        },
+        body: new Uint8Array(slice)
+      });
+      if (resp.status === 200 || resp.status === 201) {
+        const json = await resp.json().catch(() => ({}));
+        if (!json?.id) {
+          throw new YouTubeApiError(
+            "YouTube upload completed HTTP 200 without returning a video ID.",
+            502,
+            "UPLOAD_FAILED"
+          );
+        }
+        session.youtubeVideoId = String(json.id);
+        session.youtubeWatchUrl = `https://youtu.be/${session.youtubeVideoId}`;
+        session.bytesUploaded = session.totalBytes;
+        session.progressPct = 100;
+        session.status = "published";
+        session.publishedAt = (/* @__PURE__ */ new Date()).toISOString();
+        session.error = void 0;
+        let thumbnailWarning;
+        if (params.thumbnailDiskPath) {
+          const thumbRes = await uploadThumbnailToYouTube({
+            youtubeVideoId: session.youtubeVideoId,
+            thumbnailDiskPath: params.thumbnailDiskPath,
+            accessToken: params.accessToken,
+            fetchFn
+          });
+          if (thumbRes.ok) {
+            if (params.onQuotaUnits) {
+              await params.onQuotaUnits(YOUTUBE_COST_THUMBNAILS_SET);
+            }
+            session.quotaUnitsEstimated += YOUTUBE_COST_THUMBNAILS_SET;
+          } else if (thumbRes.warning) {
+            thumbnailWarning = thumbRes.warning;
+          }
+        }
+        await emitProgress();
+        return { session, thumbnailWarning };
+      }
+      if (resp.status === 308) {
+        const confirmedOffset = parseUploadedRangeEnd(resp.headers.get("range"));
+        offset = confirmedOffset !== null ? confirmedOffset : offset + bytesRead;
+        session.bytesUploaded = Math.min(offset, session.totalBytes);
+        session.progressPct = Math.min(99, Math.round(session.bytesUploaded / session.totalBytes * 100));
+        await emitProgress();
+        continue;
+      }
+      const errText = await resp.text().catch(() => "");
+      throw classifyGoogleErrorResponse(resp.status, errText);
+    }
+  } finally {
+    await fileHandle.close();
+  }
+  throw new YouTubeApiError(
+    "Upload finished streaming bytes without receiving YouTube video confirmation. Use Retry Safely to reconcile.",
+    502,
+    "UPLOAD_FAILED"
+  );
+}
+function getYouTubeSetupGuide() {
+  return {
+    freeQuotaDailyLimit: YOUTUBE_DAILY_FREE_QUOTA_LIMIT,
+    uploadUnitCost: YOUTUBE_COST_VIDEOS_INSERT,
+    thumbnailUnitCost: YOUTUBE_COST_THUMBNAILS_SET,
+    channelCheckUnitCost: YOUTUBE_COST_CHANNELS_LIST,
+    steps: [
+      {
+        title: "1. Enable YouTube Data API v3 (Free Tier)",
+        detail: 'In Google Cloud Console (APIs & Services -> Library), confirm "YouTube Data API v3" is Enabled on your project. Google includes 10,000 free quota units per day (~6 direct uploads/day at 1,600 units each) with $0.00 billing.'
+      },
+      {
+        title: "2. OAuth Consent Screen & Test Users",
+        detail: "While your OAuth app is in Testing mode, add your Google account email under Google Auth Platform -> Audience -> Test users so Google Sign-In approves your channel immediately."
+      },
+      {
+        title: "3. Connect & Upload Safely",
+        detail: 'Click "Connect YouTube" using one-click Google Sign-In (starts with read-only scope). Upload permission is requested only when you confirm publishing a QC PASS video.'
+      }
+    ]
+  };
+}
+
 // server.ts
+var RUNTIME_WEBHOOK_FALLBACK_KEY = crypto9.randomBytes(32).toString("hex");
+var YT_OAUTH_STATE_COOKIE = "realm_yt_oauth_state";
+var activeYouTubeUploads = /* @__PURE__ */ new Map();
+var META_ID_REGEX = /^[a-zA-Z0-9._-]{3,80}$/;
+var INTERNAL_CONNECTOR_IDS = /* @__PURE__ */ new Set([
+  "free_hindi_neural",
+  "gemini_intelligence",
+  "free_canvas_animator",
+  "ffmpeg_local",
+  "gemini_omni_veo"
+]);
+var ALLOWED_UPLOAD_EXTS = /* @__PURE__ */ new Set([
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".webp",
+  ".gif",
+  ".mp3",
+  ".wav",
+  ".m4a",
+  ".aac",
+  ".ogg",
+  ".flac",
+  ".webm",
+  ".mp4",
+  ".mov"
+]);
+var BLOCKED_UPLOAD_EXTS = /* @__PURE__ */ new Set([
+  ".svg",
+  ".html",
+  ".htm",
+  ".xhtml",
+  ".xml",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".php",
+  ".sh",
+  ".bat",
+  ".cmd"
+]);
 function resolveMode2(req) {
   const header = req.headers["x-workspace-mode"];
   const q = req.query.mode;
@@ -6833,25 +8404,40 @@ async function writeReqWorkspace(req, state) {
     personalGeminiMaskedKey: personalGemini.maskedKey
   });
   applyAccountStateToWorkspace(saved, personalGemini);
-  return saved;
+  return sanitizeWorkspaceForClient(saved);
 }
 function safeFilename(original) {
-  const ext = path11.extname(original).replace(/[^a-zA-Z0-9.]/g, "") || ".bin";
-  return `${Date.now()}_${crypto7.randomUUID().slice(0, 6)}${ext}`;
+  const ext = path12.extname(original).replace(/[^a-zA-Z0-9.]/g, "") || ".bin";
+  return `${Date.now()}_${crypto9.randomUUID().slice(0, 6)}${ext}`;
 }
 function resolveLocalAssetPath(mediaUrl) {
   if (!mediaUrl) return null;
   if (mediaUrl.startsWith("/api/media/demo/")) {
-    return path11.join(DEMO_ASSETS_DIR, path11.basename(mediaUrl));
+    return path12.join(DEMO_ASSETS_DIR, path12.basename(mediaUrl));
   }
   if (mediaUrl.startsWith("/api/media/uploads/")) {
-    return path11.join(UPLOADS_DIR, path11.basename(mediaUrl));
+    return path12.join(UPLOADS_DIR, path12.basename(mediaUrl));
   }
   if (mediaUrl.startsWith("/api/media/audio/")) {
-    return path11.join(AUDIO_DIR, path11.basename(mediaUrl));
+    return path12.join(AUDIO_DIR, path12.basename(mediaUrl));
   }
   if (mediaUrl.startsWith("/api/media/videos/")) {
-    return path11.join(VIDEOS_DIR, path11.basename(mediaUrl));
+    return path12.join(VIDEOS_DIR, path12.basename(mediaUrl));
+  }
+  if (mediaUrl.startsWith("/api/media/covers/")) {
+    return path12.join(COVERS_DIR, path12.basename(mediaUrl));
+  }
+  return null;
+}
+function extractGoogleAccessTokenHeader(req) {
+  const raw = req.headers["x-google-access-token"];
+  return typeof raw === "string" ? raw.trim() : "";
+}
+async function resolveYouTubeAccessToken(req, connection) {
+  const headerTok = extractGoogleAccessTokenHeader(req);
+  if (headerTok) return headerTok;
+  if (connection?.encryptedRefreshToken) {
+    return refreshBackendYouTubeAccessToken(connection);
   }
   return null;
 }
@@ -6983,12 +8569,15 @@ async function dispatchExternalPaidVideoWorker(params) {
     );
   }
   const bodyStr = method === "GET" ? void 0 : params.connector.payloadTemplateJson?.trim() ? renderHttpNodePayload(params.connector.payloadTemplateJson, params.vars) : JSON.stringify(params.defaultPayload);
-  const resp = await fetch(url, {
-    method,
-    headers,
-    body: bodyStr,
-    signal: AbortSignal.timeout(45e3)
-  });
+  const resp = await safeOutboundFetch(
+    url,
+    {
+      method,
+      headers,
+      body: bodyStr
+    },
+    { timeoutMs: 45e3, maxRedirects: 2 }
+  );
   if (!resp.ok) {
     const errText = (await resp.text().catch(() => "")).slice(0, 220);
     throw new Error(
@@ -7001,7 +8590,7 @@ async function dispatchExternalPaidVideoWorker(params) {
     if (buf.byteLength < 1024) {
       throw new Error(`${params.connector.name} returned an empty video payload.`);
     }
-    await fs11.writeFile(params.outputRawMp4Path, buf);
+    await fs13.writeFile(params.outputRawMp4Path, buf);
     return;
   }
   const data = await resp.json().catch(() => null);
@@ -7011,7 +8600,7 @@ async function dispatchExternalPaidVideoWorker(params) {
       `${params.connector.name} responded HTTP ${resp.status}, but no MP4 stream or videoUrl/video_url JSON field was returned.`
     );
   }
-  const dlResp = await fetch(remoteVideoUrl, { signal: AbortSignal.timeout(3e4) });
+  const dlResp = await safeOutboundFetch(remoteVideoUrl, {}, { timeoutMs: 3e4, maxRedirects: 3 });
   if (!dlResp.ok) {
     throw new Error(`Failed to download rendered video from ${params.connector.name} (HTTP ${dlResp.status}).`);
   }
@@ -7019,7 +8608,7 @@ async function dispatchExternalPaidVideoWorker(params) {
   if (vidBuf.byteLength < 1024) {
     throw new Error(`${params.connector.name} returned an invalid video URL payload.`);
   }
-  await fs11.writeFile(params.outputRawMp4Path, vidBuf);
+  await fs13.writeFile(params.outputRawMp4Path, vidBuf);
 }
 async function startServer() {
   await ensureInitialized();
@@ -7036,15 +8625,98 @@ async function startServer() {
       destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
       filename: (_req, file, cb) => cb(null, safeFilename(file.originalname))
     }),
-    limits: { fileSize: 50 * 1024 * 1024 }
+    limits: { fileSize: 50 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+      const ext = path12.extname(file.originalname || "").toLowerCase();
+      const mime = String(file.mimetype || "").toLowerCase();
+      if (BLOCKED_UPLOAD_EXTS.has(ext) || mime.includes("svg") || mime.includes("html") || mime.includes("javascript")) {
+        return cb(new Error("Unsupported or unsafe file type for media upload."));
+      }
+      const mimeOk = mime.startsWith("image/") || mime.startsWith("audio/") || mime.startsWith("video/") || mime === "application/octet-stream";
+      const extOk = !ext || ALLOWED_UPLOAD_EXTS.has(ext);
+      if (!mimeOk || !extOk) {
+        return cb(new Error("Only image, audio, and MP4/WebM/MOV media files are accepted."));
+      }
+      cb(null, true);
+    }
   });
-  await fs11.mkdir(SCENE_CACHE_DIR, { recursive: true });
-  app.use("/api/media/uploads", express2.static(UPLOADS_DIR));
-  app.use("/api/media/audio", express2.static(AUDIO_DIR));
-  app.use("/api/media/videos", express2.static(VIDEOS_DIR));
-  app.use("/api/media/covers", express2.static(COVERS_DIR));
-  app.use("/api/media/demo", express2.static(DEMO_ASSETS_DIR));
-  app.use("/api/media/scenes", express2.static(SCENE_CACHE_DIR));
+  const ensureWorkspaceSessionCookie = (req, res) => {
+    const sid = resolveSessionId(req);
+    if (!sid) return;
+    const xfProto = String(req.headers["x-forwarded-proto"] || "").toLowerCase();
+    const isHttps = req.secure || xfProto.includes("https");
+    res.setHeader(
+      "Set-Cookie",
+      [
+        `tf_workspace_session=${encodeURIComponent(sid)}`,
+        "Path=/",
+        "Max-Age=1209600",
+        "HttpOnly",
+        ...isHttps ? ["Secure", "SameSite=None", "Partitioned"] : ["SameSite=Lax"]
+      ].join("; ")
+    );
+  };
+  const extractWorkspaceCookie = (req) => {
+    const cookieHeader = String(req.headers.cookie || "");
+    for (const part of cookieHeader.split(";")) {
+      const idx = part.indexOf("=");
+      if (idx <= 0) continue;
+      if (part.slice(0, idx).trim() === "tf_workspace_session") {
+        const val = decodeURIComponent(part.slice(idx + 1).trim());
+        if (/^[a-zA-Z0-9_-]{8,64}$/.test(val)) return val;
+      }
+    }
+    return null;
+  };
+  const guardMediaAccess = async (req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+    const cleanFile = path12.basename(req.path || "");
+    if (cleanFile.startsWith("demo_")) {
+      return next();
+    }
+    const authUser = await resolveAuthenticatedAccount(req);
+    const sid = resolveSessionId(req) || extractWorkspaceCookie(req);
+    if (!authUser && !sid) {
+      return res.status(401).json({ error: "Workspace session or sign-in required for media access." });
+    }
+    if (authUser) {
+      const [liveWs, demoWs] = await Promise.all([
+        readWorkspace("live", authUser.id).catch(() => null),
+        readWorkspace("demo", authUser.id).catch(() => null)
+      ]);
+      const ownsFile = [liveWs, demoWs].some((ws) => {
+        if (!ws) return false;
+        const urls = [
+          ...ws.twin.faceAssets.map((f) => f.url),
+          ...ws.twin.voiceSamples.map((v) => v.url),
+          ...(ws.assets || []).map((a) => a.url),
+          ...ws.videos.flatMap((v) => [v.videoUrl, v.thumbnailUrl, v.audioUrl || ""]),
+          ...ws.auditions.map((a) => a.audioUrl)
+        ];
+        return urls.some((u) => u && path12.basename(u) === cleanFile);
+      });
+      if (!ownsFile) {
+        return res.status(403).json({ error: "You do not have access to this media asset." });
+      }
+    }
+    next();
+  };
+  await fs13.mkdir(SCENE_CACHE_DIR, { recursive: true });
+  app.use("/api/media/uploads", guardMediaAccess, express2.static(UPLOADS_DIR));
+  app.use("/api/media/audio", guardMediaAccess, express2.static(AUDIO_DIR));
+  app.use("/api/media/videos", guardMediaAccess, express2.static(VIDEOS_DIR));
+  app.use("/api/media/covers", guardMediaAccess, express2.static(COVERS_DIR));
+  app.use("/api/media/scenes", guardMediaAccess, express2.static(SCENE_CACHE_DIR));
+  app.use(
+    "/api/media/demo",
+    (_req, res, next) => {
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+      next();
+    },
+    express2.static(DEMO_ASSETS_DIR)
+  );
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true, status: "ready", uptimeSec: Math.round(process.uptime()) });
   });
@@ -7070,24 +8742,34 @@ async function startServer() {
   app.get("/api/auth/me", async (req, res) => {
     try {
       const authUser = await resolveAuthenticatedAccount(req);
-      const { token } = extractAuthTokenFromRequest(req);
       res.json({
         authenticated: Boolean(authUser),
-        user: authUser,
-        bearerToken: authUser ? token : null
+        user: authUser
       });
     } catch (err) {
       res.status(500).json({ error: err.message || "Failed to inspect auth session." });
     }
   });
   app.post("/api/auth/register", async (req, res) => {
+    const { email, password, displayName } = req.body || {};
+    const emailStr = String(email || "");
+    const ipKey = extractAuthClientKey(req);
+    const emailKey = extractAuthClientKey(req, emailStr);
+    const ipLimit = checkAuthRateLimit(ipKey, { maxAttempts: 20 });
+    const emailLimit = checkAuthRateLimit(emailKey, { maxAttempts: 10 });
+    if (!ipLimit.allowed || !emailLimit.allowed) {
+      const waitSec = ipLimit.retryAfterSec || emailLimit.retryAfterSec || 60;
+      return res.status(429).json({
+        error: `Too many account registration attempts. Please try again in ${Math.ceil(waitSec / 60)} minute(s).`
+      });
+    }
     try {
-      const { email, password, displayName } = req.body || {};
       const user = await registerEmailAccount({
-        email: String(email || ""),
+        email: emailStr,
         password: String(password || ""),
         displayName: typeof displayName === "string" ? displayName : void 0
       });
+      clearAuthAttemptBucket(emailKey);
       const { token } = await issueAuthSessionToken(user.id);
       setAuthSessionCookie(res, req, token);
       const mode = resolveMode2(req);
@@ -7114,18 +8796,32 @@ async function startServer() {
         personalGeminiMaskedKey: personalGemini.maskedKey
       });
       applyAccountStateToWorkspace(activeState, personalGemini);
-      res.status(201).json({ user, token, workspace: activeState });
+      res.status(201).json({ user, token, workspace: sanitizeWorkspaceForClient(activeState) });
     } catch (err) {
+      recordAuthAttemptFailure(ipKey);
+      recordAuthAttemptFailure(emailKey);
       res.status(err?.status || 400).json({ error: err.message || "Registration failed." });
     }
   });
   app.post("/api/auth/login", async (req, res) => {
+    const { email, password } = req.body || {};
+    const emailStr = String(email || "");
+    const ipKey = extractAuthClientKey(req);
+    const emailKey = extractAuthClientKey(req, emailStr);
+    const ipLimit = checkAuthRateLimit(ipKey, { maxAttempts: 25 });
+    const emailLimit = checkAuthRateLimit(emailKey, { maxAttempts: 10 });
+    if (!ipLimit.allowed || !emailLimit.allowed) {
+      const waitSec = ipLimit.retryAfterSec || emailLimit.retryAfterSec || 60;
+      return res.status(429).json({
+        error: `Too many sign-in attempts. Please try again in ${Math.ceil(waitSec / 60)} minute(s).`
+      });
+    }
     try {
-      const { email, password } = req.body || {};
       const user = await authenticateEmailAccount({
-        email: String(email || ""),
+        email: emailStr,
         password: String(password || "")
       });
+      clearAuthAttemptBucket(emailKey);
       const { token } = await issueAuthSessionToken(user.id);
       setAuthSessionCookie(res, req, token);
       const mode = resolveMode2(req);
@@ -7141,8 +8837,10 @@ async function startServer() {
         personalGeminiMaskedKey: personalGemini.maskedKey
       });
       applyAccountStateToWorkspace(workspace, personalGemini);
-      res.json({ user, token, workspace });
+      res.json({ user, token, workspace: sanitizeWorkspaceForClient(workspace) });
     } catch (err) {
+      recordAuthAttemptFailure(ipKey);
+      recordAuthAttemptFailure(emailKey);
       res.status(err?.status || 401).json({ error: err.message || "Sign in failed." });
     }
   });
@@ -7163,7 +8861,7 @@ async function startServer() {
         personalGeminiMaskedKey: personalGemini.maskedKey
       });
       applyAccountStateToWorkspace(workspace, personalGemini);
-      res.json({ ok: true, workspace });
+      res.json({ ok: true, workspace: sanitizeWorkspaceForClient(workspace) });
     } catch (err) {
       res.status(500).json({ error: err.message || "Logout failed." });
     }
@@ -7225,7 +8923,7 @@ async function startServer() {
         gemini: geminiStatus,
         footage: await getFootageCredentialsSummary(authUser.id)
       };
-      res.json({ vault, workspace: savedWorkspace });
+      res.json({ vault, workspace: sanitizeWorkspaceForClient(savedWorkspace) });
     } catch (err) {
       res.status(400).json({ error: err.message || "Could not update personal Gemini API key." });
     }
@@ -7264,10 +8962,217 @@ async function startServer() {
   });
   app.get("/api/workspace", async (req, res) => {
     try {
+      ensureWorkspaceSessionCookie(req, res);
       const { state } = await readReqWorkspace(req);
-      res.json(state);
+      res.json(sanitizeWorkspaceForClient(state));
     } catch (err) {
       res.status(500).json({ error: err.message || "Failed to load workspace." });
+    }
+  });
+  const VALID_ASSET_CATEGORIES = /* @__PURE__ */ new Set([
+    "face_photo",
+    "reference_video",
+    "voice_sample",
+    "cloned_voice_profile",
+    "avatar_preset",
+    "background_plate",
+    "stock_video",
+    "stock_image",
+    "music_track",
+    "sound_effect",
+    "brand_logo",
+    "watermark_badge",
+    "rendered_video",
+    "thumbnail",
+    "caption_template"
+  ]);
+  app.get("/api/assets", async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const cat = typeof req.query.category === "string" ? req.query.category.trim() : "";
+      const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+      let items = state.assets || [];
+      if (cat && cat !== "all") {
+        items = items.filter((a) => a.category === cat);
+      }
+      if (q) {
+        items = items.filter(
+          (a) => a.title.toLowerCase().includes(q) || a.licenseLabel.toLowerCase().includes(q) || a.ownerName.toLowerCase().includes(q)
+        );
+      }
+      res.json({ assets: items });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Failed to list assets." });
+    }
+  });
+  app.post("/api/assets/upload", upload.single("file"), async (req, res) => {
+    try {
+      if (!req.file) return res.status(400).json({ error: "No media file received." });
+      const rawCategory = String(req.body.category || "face_photo").trim();
+      const category = VALID_ASSET_CATEGORIES.has(rawCategory) ? rawCategory : "face_photo";
+      const title = String(req.body.title || req.body.label || req.file.originalname).trim().slice(0, 140);
+      const fileBytes = await fs13.readFile(req.file.path);
+      const sha256 = sha256BufferHex(fileBytes);
+      const { state, authUser } = await readReqWorkspace(req);
+      const existingDup = (state.assets || []).find(
+        (a) => a.sha256 === sha256 && a.category === category
+      );
+      if (existingDup) {
+        await fs13.unlink(req.file.path).catch(() => {
+        });
+        return res.json({
+          duplicateDetected: true,
+          asset: existingDup,
+          workspace: sanitizeWorkspaceForClient(state)
+        });
+      }
+      const url = `/api/media/uploads/${req.file.filename}`;
+      const isVideoOrAudio = req.file.mimetype.startsWith("video/") || req.file.mimetype.startsWith("audio/");
+      const durationSec = isVideoOrAudio ? await getMediaDurationSec(req.file.path).catch(() => void 0) : void 0;
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const ownerName = String(req.body.ownerName || state.twin.personality.creatorName || authUser?.displayName || "Creator").trim().slice(0, 100);
+      const commercialUsePermitted = String(req.body.commercialUsePermitted ?? "true") !== "false";
+      const attributionRequired = String(req.body.attributionRequired ?? "false") === "true";
+      const attributionText = String(req.body.attributionText || "").trim().slice(0, 240);
+      const licenseLabel = String(req.body.licenseLabel || "Creator Uploaded Commercial Asset").trim().slice(0, 140);
+      const sourceType = ["user_upload", "stock_pexels", "stock_pixabay", "studio_render", "system_preset"].includes(
+        String(req.body.sourceType || "")
+      ) ? req.body.sourceType : "user_upload";
+      let linkedTwinId;
+      if (category === "face_photo" || category === "reference_video") {
+        const faceId = `face_${crypto9.randomUUID().slice(0, 8)}`;
+        const faceCat = req.body.faceCategory || (category === "reference_video" ? "reference_video" : "front");
+        state.twin.faceAssets.unshift({
+          id: faceId,
+          category: faceCat,
+          label: title,
+          url,
+          mimeType: req.file.mimetype,
+          filename: req.file.originalname,
+          sizeBytes: req.file.size,
+          uploadedAt: now
+        });
+        linkedTwinId = `face:${faceId}`;
+      } else if (category === "voice_sample") {
+        const voiceId = `voice_${crypto9.randomUUID().slice(0, 8)}`;
+        state.twin.voiceSamples.unshift({
+          id: voiceId,
+          label: title,
+          language: req.body.language || state.twin.personality.primaryLanguage || "English",
+          emotion: req.body.emotion || "Conversational",
+          url,
+          mimeType: req.file.mimetype,
+          filename: req.file.originalname,
+          sizeBytes: req.file.size,
+          durationSec,
+          verified: false,
+          uploadedAt: now
+        });
+        linkedTwinId = `voice:${voiceId}`;
+      }
+      const record = {
+        id: `ast_${crypto9.randomUUID().slice(0, 10)}`,
+        category,
+        title,
+        url,
+        mimeType: req.file.mimetype,
+        filename: req.file.originalname,
+        sizeBytes: req.file.size,
+        sha256,
+        durationSec,
+        ownerName,
+        sourceType,
+        licenseLabel,
+        commercialUsePermitted,
+        attributionRequired,
+        attributionText: attributionText || void 0,
+        consentAttested: Boolean(state.twin.consent.attested),
+        usedInVideoIds: [],
+        linkedTwinId,
+        createdAt: now,
+        updatedAt: now
+      };
+      state.assets = [record, ...state.assets || []];
+      appendAuditLog(state, {
+        actor: ownerName,
+        category: "identity",
+        action: `Asset Uploaded (${category})`,
+        detail: `${title} \xB7 SHA-256 ${sha256.slice(0, 12)} \xB7 License: ${licenseLabel}`
+      });
+      const saved = await writeReqWorkspace(req, state);
+      res.status(201).json({ duplicateDetected: false, asset: record, workspace: saved });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Asset upload failed." });
+    }
+  });
+  app.patch("/api/assets/:id", async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const asset = (state.assets || []).find((a) => a.id === req.params.id);
+      if (!asset) return res.status(404).json({ error: "Asset not found." });
+      const b = req.body || {};
+      if (typeof b.title === "string" && b.title.trim()) asset.title = b.title.trim().slice(0, 140);
+      if (typeof b.licenseLabel === "string" && b.licenseLabel.trim()) {
+        asset.licenseLabel = b.licenseLabel.trim().slice(0, 140);
+      }
+      if (typeof b.commercialUsePermitted === "boolean") {
+        asset.commercialUsePermitted = b.commercialUsePermitted;
+      }
+      if (typeof b.attributionRequired === "boolean") {
+        asset.attributionRequired = b.attributionRequired;
+      }
+      if (typeof b.attributionText === "string") {
+        asset.attributionText = b.attributionText.trim().slice(0, 240) || void 0;
+      }
+      asset.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      const saved = await writeReqWorkspace(req, state);
+      res.json({ asset, workspace: saved });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Could not update asset." });
+    }
+  });
+  app.delete("/api/assets/:id", async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const target = (state.assets || []).find((a) => a.id === req.params.id);
+      if (!target) return res.status(404).json({ error: "Asset not found." });
+      const forceDelete = String(req.query.force || "") === "true";
+      const dependentVideos = state.videos.filter(
+        (v) => target.usedInVideoIds.includes(v.id) || v.videoUrl === target.url || v.thumbnailUrl === target.url || v.audioUrl === target.url
+      );
+      const dependentDrafts = state.publishingDrafts.filter(
+        (d) => d.videoUrl === target.url || d.thumbnailUrl === target.url
+      );
+      if ((dependentVideos.length > 0 || dependentDrafts.length > 0) && !forceDelete) {
+        return res.status(409).json({
+          error: `Asset is referenced by ${dependentVideos.length} video(s) and ${dependentDrafts.length} publishing draft(s). Pass ?force=true to confirm removal.`,
+          dependencies: {
+            videos: dependentVideos.map((v) => ({ id: v.id, title: v.title })),
+            drafts: dependentDrafts.map((d) => ({ id: d.id, title: d.videoTitle }))
+          }
+        });
+      }
+      state.assets = (state.assets || []).filter((a) => a.id !== req.params.id);
+      if (target.linkedTwinId?.startsWith("face:")) {
+        const fid = target.linkedTwinId.slice("face:".length);
+        state.twin.faceAssets = state.twin.faceAssets.filter((f) => f.id !== fid);
+      } else if (target.linkedTwinId?.startsWith("voice:")) {
+        const vid = target.linkedTwinId.slice("voice:".length);
+        state.twin.voiceSamples = state.twin.voiceSamples.filter((v) => v.id !== vid);
+      }
+      if (target.url.startsWith("/api/media/uploads/")) {
+        await fs13.unlink(path12.join(UPLOADS_DIR, path12.basename(target.url))).catch(() => {
+        });
+      }
+      appendAuditLog(state, {
+        actor: state.twin.personality.creatorName || "Creator",
+        category: "identity",
+        action: "Asset Removed",
+        detail: `${target.title} (${target.category}) removed${forceDelete ? " (forced)" : ""}.`
+      });
+      res.json(await writeReqWorkspace(req, state));
+    } catch (err) {
+      res.status(500).json({ error: err.message });
     }
   });
   app.post("/api/twin/upload-face", upload.single("file"), async (req, res) => {
@@ -7275,22 +9180,52 @@ async function startServer() {
       if (!req.file) return res.status(400).json({ error: "No image or video file received." });
       const category = req.body.category || "front";
       const label = String(req.body.label || req.file.originalname);
+      const fileBytes = await fs13.readFile(req.file.path);
+      const sha256 = sha256BufferHex(fileBytes);
       const { state } = await readReqWorkspace(req);
+      const faceId = `face_${crypto9.randomUUID().slice(0, 8)}`;
+      const url = `/api/media/uploads/${req.file.filename}`;
+      const now = (/* @__PURE__ */ new Date()).toISOString();
       state.twin.faceAssets.unshift({
-        id: `face_${crypto7.randomUUID().slice(0, 8)}`,
+        id: faceId,
         category,
         label,
-        url: `/api/media/uploads/${req.file.filename}`,
+        url,
         mimeType: req.file.mimetype,
         filename: req.file.originalname,
         sizeBytes: req.file.size,
-        uploadedAt: (/* @__PURE__ */ new Date()).toISOString()
+        uploadedAt: now
       });
+      const assetCat = category === "reference_video" || req.file.mimetype.startsWith("video/") ? "reference_video" : "face_photo";
+      state.assets = [
+        {
+          id: `ast_${faceId}`,
+          linkedTwinId: `face:${faceId}`,
+          category: assetCat,
+          title: label,
+          url,
+          mimeType: req.file.mimetype,
+          filename: req.file.originalname,
+          sizeBytes: req.file.size,
+          sha256,
+          faceCategory: category,
+          ownerName: state.twin.personality.creatorName || "Creator",
+          sourceType: "user_upload",
+          licenseLabel: "Creator Owned Biometric / Reference Asset",
+          commercialUsePermitted: true,
+          attributionRequired: false,
+          consentAttested: Boolean(state.twin.consent.attested),
+          usedInVideoIds: [],
+          createdAt: now,
+          updatedAt: now
+        },
+        ...state.assets || []
+      ];
       appendAuditLog(state, {
         actor: state.twin.personality.creatorName || "Creator",
         category: "identity",
         action: "Face Reference Added",
-        detail: `${label} (${category}) uploaded to local identity vault.`
+        detail: `${label} (${category}) uploaded to identity & asset vault (SHA-256 ${sha256.slice(0, 12)}).`
       });
       const saved = await writeReqWorkspace(req, state);
       res.json(saved);
@@ -7303,8 +9238,11 @@ async function startServer() {
       const { state } = await readReqWorkspace(req);
       const target = state.twin.faceAssets.find((f) => f.id === req.params.id);
       state.twin.faceAssets = state.twin.faceAssets.filter((f) => f.id !== req.params.id);
+      state.assets = (state.assets || []).filter(
+        (a) => a.linkedTwinId !== `face:${req.params.id}` && a.id !== `ast_${req.params.id}`
+      );
       if (target && target.url.startsWith("/api/media/uploads/")) {
-        await fs11.unlink(path11.join(UPLOADS_DIR, path11.basename(target.url))).catch(() => {
+        await fs13.unlink(path12.join(UPLOADS_DIR, path12.basename(target.url))).catch(() => {
         });
       }
       appendAuditLog(state, {
@@ -7324,11 +9262,11 @@ async function startServer() {
       const label = String(req.body.label || req.file.originalname || "Voice Sample");
       const language = req.body.language || "English";
       const emotion = req.body.emotion || "Conversational";
-      const diskPath = path11.join(UPLOADS_DIR, req.file.filename);
+      const diskPath = path12.join(UPLOADS_DIR, req.file.filename);
       const durationSec = await getMediaDurationSec(diskPath);
       const { state } = await readReqWorkspace(req);
       state.twin.voiceSamples.unshift({
-        id: `voice_${crypto7.randomUUID().slice(0, 8)}`,
+        id: `voice_${crypto9.randomUUID().slice(0, 8)}`,
         label,
         language,
         emotion,
@@ -7412,7 +9350,7 @@ async function startServer() {
       const target = state.twin.voiceSamples.find((v) => v.id === req.params.id);
       state.twin.voiceSamples = state.twin.voiceSamples.filter((v) => v.id !== req.params.id);
       if (target && target.url.startsWith("/api/media/uploads/")) {
-        await fs11.unlink(path11.join(UPLOADS_DIR, path11.basename(target.url))).catch(() => {
+        await fs13.unlink(path12.join(UPLOADS_DIR, path12.basename(target.url))).catch(() => {
         });
       }
       res.json(await writeReqWorkspace(req, state));
@@ -7423,9 +9361,26 @@ async function startServer() {
   app.put("/api/twin/personality", async (req, res) => {
     try {
       const { state } = await readReqWorkspace(req);
+      const b = req.body || {};
+      const cur = state.twin.personality;
       state.twin.personality = {
-        ...state.twin.personality,
-        ...req.body
+        ...cur,
+        creatorName: typeof b.creatorName === "string" ? b.creatorName.slice(0, 100) : cur.creatorName,
+        handle: typeof b.handle === "string" ? b.handle.slice(0, 80) : cur.handle,
+        niche: typeof b.niche === "string" ? b.niche.slice(0, 240) : cur.niche,
+        speakingStyle: typeof b.speakingStyle === "string" ? b.speakingStyle.slice(0, 500) : cur.speakingStyle,
+        vocabularyNotes: typeof b.vocabularyNotes === "string" ? b.vocabularyNotes.slice(0, 500) : cur.vocabularyNotes,
+        humourStyle: typeof b.humourStyle === "string" ? b.humourStyle.slice(0, 200) : cur.humourStyle,
+        formalityLevel: ["Casual", "Conversational Editorial", "Authoritative", "Executive"].includes(b.formalityLevel) ? b.formalityLevel : cur.formalityLevel,
+        accentAndPronunciation: typeof b.accentAndPronunciation === "string" ? b.accentAndPronunciation.slice(0, 300) : cur.accentAndPronunciation,
+        catchphrases: Array.isArray(b.catchphrases) ? b.catchphrases.map((x) => String(x || "").trim()).filter(Boolean).slice(0, 20) : cur.catchphrases,
+        primaryLanguage: ["English", "Hindi", "Hinglish"].includes(b.primaryLanguage) ? b.primaryLanguage : cur.primaryLanguage,
+        preferredVoiceProvider: typeof b.preferredVoiceProvider === "string" ? b.preferredVoiceProvider : cur.preferredVoiceProvider,
+        preferredVoiceId: typeof b.preferredVoiceId === "string" ? b.preferredVoiceId.slice(0, 120) : cur.preferredVoiceId,
+        voiceProsodyPreset: typeof b.voiceProsodyPreset === "string" ? b.voiceProsodyPreset : cur.voiceProsodyPreset,
+        voicePitchWarmth: ["warm", "natural", "bright"].includes(b.voicePitchWarmth) ? b.voicePitchWarmth : cur.voicePitchWarmth,
+        voicePace: typeof b.voicePace === "number" && Number.isFinite(b.voicePace) ? Math.max(0.6, Math.min(1.6, b.voicePace)) : cur.voicePace,
+        naturalPausesEnabled: typeof b.naturalPausesEnabled === "boolean" ? b.naturalPausesEnabled : cur.naturalPausesEnabled
       };
       appendAuditLog(state, {
         actor: state.twin.personality.creatorName || "Creator",
@@ -7472,13 +9427,13 @@ async function startServer() {
       await Promise.all(
         enabledFeeds.map(async (feed) => {
           try {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 7e3);
-            const resp = await fetch(feed.url, {
-              signal: controller.signal,
-              headers: { "User-Agent": "TwinForgeStudio/1.0 (+RSS-Reader)" }
-            });
-            clearTimeout(timer);
+            const resp = await safeOutboundFetch(
+              feed.url,
+              {
+                headers: { "User-Agent": "TwinForgeStudio/1.0 (+RSS-Reader)" }
+              },
+              { timeoutMs: 7e3, maxRedirects: 2 }
+            );
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             const xml = await resp.text();
             const parsed = parser.parse(xml);
@@ -7495,7 +9450,7 @@ async function startServer() {
               const pubDate = entry.pubDate || entry.published || entry.updated || (/* @__PURE__ */ new Date()).toISOString();
               const rel = scoreNicheRelevance(`${title} ${desc}`, state.twin.personality.niche);
               fetchedItems.push({
-                id: `trend_${crypto7.createHash("md5").update(title).digest("hex").slice(0, 10)}`,
+                id: `trend_${crypto9.createHash("md5").update(title).digest("hex").slice(0, 10)}`,
                 topic: title,
                 platform: "RSS / News",
                 category: feed.defaultCategory,
@@ -7543,12 +9498,23 @@ async function startServer() {
       }
       const rel = scoreNicheRelevance(`${topic} ${summary || ""}`, state.twin.personality.niche);
       const hasMetrics = Boolean(views && String(views).trim() || engagementRate && String(engagementRate).trim());
+      let cleanSourceUrl = "";
+      if (typeof sourceUrl === "string" && sourceUrl.trim()) {
+        try {
+          const parsedUrl = new URL(sourceUrl.trim());
+          if (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") {
+            cleanSourceUrl = parsedUrl.toString();
+          }
+        } catch {
+          cleanSourceUrl = "";
+        }
+      }
       const item = {
-        id: `trend_${crypto7.randomUUID().slice(0, 8)}`,
+        id: `trend_${crypto9.randomUUID().slice(0, 8)}`,
         topic: String(topic).trim(),
         platform: platform || "Manual",
         category: category || "Rising",
-        sourceUrl: String(sourceUrl || ""),
+        sourceUrl: cleanSourceUrl,
         sourceName: "Creator Manual Import",
         sourceType: "manual",
         discoveredAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -7599,7 +9565,7 @@ async function startServer() {
       if (alsoImportToRadar) {
         const mappedCat = targetGenre === "Comedy" ? "Comedy" : targetGenre === "Science" ? "Science" : targetGenre === "Knowledge" || targetGenre === "History & Facts" ? "Knowledge" : targetGenre === "Tech & AI" ? "Technology" : targetGenre === "Business & Finance" ? "Business" : "Viral";
         for (const idea of ideas.slice(0, 4)) {
-          const id = `trend_${crypto7.createHash("md5").update(idea.title).digest("hex").slice(0, 10)}`;
+          const id = `trend_${crypto9.createHash("md5").update(idea.title).digest("hex").slice(0, 10)}`;
           if (!state.trends.some((t) => t.id === id)) {
             state.trends.unshift({
               id,
@@ -7646,7 +9612,7 @@ async function startServer() {
       const varId = `var_${Date.now()}_0`;
       const now = (/* @__PURE__ */ new Date()).toISOString();
       const pack = {
-        id: `scr_${crypto7.randomUUID().slice(0, 8)}`,
+        id: `scr_${crypto9.randomUUID().slice(0, 8)}`,
         trendTopic: topicTitle,
         genre: genre || "Knowledge",
         writingStyle: writingStyle || "Viral Hook & Curiosity",
@@ -7714,7 +9680,7 @@ async function startServer() {
         geminiApiKey: personalGemini.apiKey
       });
       const pack = {
-        id: `scr_${crypto7.randomUUID().slice(0, 8)}`,
+        id: `scr_${crypto9.randomUUID().slice(0, 8)}`,
         trendId: trendId || void 0,
         ...result,
         approvalStatus: "draft",
@@ -7783,12 +9749,22 @@ async function startServer() {
       const { state } = await readReqWorkspace(req);
       const idx = state.scripts.findIndex((s) => s.id === req.params.id);
       if (idx === -1) return res.status(404).json({ error: "Script pack not found." });
+      const cur = state.scripts[idx];
+      const b = req.body || {};
+      const approvalStatus = ["draft", "approved", "rejected"].includes(b.approvalStatus) ? b.approvalStatus : cur.approvalStatus;
       state.scripts[idx] = {
-        ...state.scripts[idx],
-        ...req.body,
+        ...cur,
+        trendTopic: typeof b.trendTopic === "string" ? b.trendTopic.slice(0, 240) : cur.trendTopic,
+        thesis: typeof b.thesis === "string" ? b.thesis.slice(0, 600) : cur.thesis,
+        audiencePainPoint: typeof b.audiencePainPoint === "string" ? b.audiencePainPoint.slice(0, 600) : cur.audiencePainPoint,
+        ctaStrategy: typeof b.ctaStrategy === "string" ? b.ctaStrategy.slice(0, 400) : cur.ctaStrategy,
+        language: ["English", "Hindi", "Hinglish"].includes(b.language) ? b.language : cur.language,
+        selectedVariantId: typeof b.selectedVariantId === "string" ? b.selectedVariantId.slice(0, 80) : cur.selectedVariantId,
+        variants: Array.isArray(b.variants) ? b.variants.slice(0, 6) : cur.variants,
+        approvalStatus,
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
-      if (req.body.approvalStatus === "approved") {
+      if (approvalStatus === "approved" && cur.approvalStatus !== "approved") {
         appendAuditLog(state, {
           actor: state.twin.personality.creatorName || "Creator",
           category: "intelligence",
@@ -7819,8 +9795,8 @@ async function startServer() {
       if (!text || !text.trim()) {
         return res.status(400).json({ error: "Audition script text is required." });
       }
-      const filename = `audition_${Date.now()}_${crypto7.randomUUID().slice(0, 5)}.wav`;
-      const outPath = path11.join(AUDIO_DIR, filename);
+      const filename = `audition_${Date.now()}_${crypto9.randomUUID().slice(0, 5)}.wav`;
+      const outPath = path12.join(AUDIO_DIR, filename);
       let actualTtsModel = "";
       let resolvedProvider = provider;
       let resolvedVoiceLabel = voiceIdentity || "en-US-AndrewMultilingualNeural";
@@ -7876,19 +9852,23 @@ async function startServer() {
             error: "Local Kokoro/Piper endpoint URL is not configured in Integrations. Switch to Free Natural Hindi Neural Voice ($0.00) or Gemini Speech."
           });
         }
-        const resp = await fetch(connector.endpointUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text, voice: voiceIdentity, language })
-        });
+        const resp = await safeOutboundFetch(
+          connector.endpointUrl,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text, voice: voiceIdentity, language })
+          },
+          { timeoutMs: 25e3, maxRedirects: 2 }
+        );
         if (!resp.ok) {
           return res.status(502).json({
-            error: `Local TTS endpoint returned HTTP ${resp.status}. Never silently substituting a different voice.`
+            error: `TTS endpoint returned HTTP ${resp.status}. Never silently substituting a different voice.`
           });
         }
         const buf = Buffer.from(await resp.arrayBuffer());
-        await fs11.writeFile(outPath, buf);
-        resolvedVoiceLabel = `${voiceIdentity || "Kokoro Local"} (Self-Hosted)`;
+        await fs13.writeFile(outPath, buf);
+        resolvedVoiceLabel = `${voiceIdentity || "Kokoro External"} (Configured Endpoint)`;
       } else if (provider === "elevenlabs_webhook") {
         const connector = state.integrations.find((i) => i.id === "elevenlabs_webhook");
         if (!connector?.endpointUrl) {
@@ -7897,18 +9877,21 @@ async function startServer() {
           });
         }
         const { url, headers, method } = buildHttpNodeRequestConfig(connector);
-        const resp = await fetch(url, {
-          method: method === "GET" ? "POST" : method,
-          headers,
-          body: JSON.stringify({
-            text,
-            model_id: "eleven_multilingual_v2",
-            voiceIdentity,
-            language,
-            emotion
-          }),
-          signal: AbortSignal.timeout(25e3)
-        });
+        const resp = await safeOutboundFetch(
+          url,
+          {
+            method: method === "GET" ? "POST" : method,
+            headers,
+            body: JSON.stringify({
+              text,
+              model_id: "eleven_multilingual_v2",
+              voiceIdentity,
+              language,
+              emotion
+            })
+          },
+          { timeoutMs: 25e3, maxRedirects: 2 }
+        );
         if (!resp.ok) {
           const errText = (await resp.text().catch(() => "")).slice(0, 180);
           return res.status(502).json({
@@ -7916,7 +9899,7 @@ async function startServer() {
           });
         }
         const buf = Buffer.from(await resp.arrayBuffer());
-        await fs11.writeFile(outPath, buf);
+        await fs13.writeFile(outPath, buf);
         resolvedVoiceLabel = `${voiceIdentity || "Authorized Cloned Voice"} (Your Token)`;
       } else {
         const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
@@ -7940,7 +9923,7 @@ async function startServer() {
       const estCost = resolvedProvider === "elevenlabs_webhook" ? Number((durationSec / 60 * 0.18).toFixed(4)) : 0;
       const providerLabel = resolvedProvider === "free_hindi_neural" ? "Free Natural Hindi / Indian Neural Voice" : resolvedProvider === "ambient_studio" ? "Free Studio Rhythm Bed" : actualTtsModel === "gemini-2.5-flash-preview-tts" ? "Gemini 2.5 Flash Preview TTS" : resolvedProvider === "gemini_flash_tts" ? "Gemini 3.8 Flash TTS" : resolvedProvider === "gemini_lite_tts" ? "Gemini 3.8 Flash Lite TTS" : resolvedProvider === "elevenlabs_webhook" ? "ElevenLabs Personal Clone (Your Token)" : "Local Kokoro / Piper";
       const audition = {
-        id: `aud_${crypto7.randomUUID().slice(0, 8)}`,
+        id: `aud_${crypto9.randomUUID().slice(0, 8)}`,
         provider: resolvedProvider,
         providerLabel,
         voiceIdentity: resolvedVoiceLabel,
@@ -8186,8 +10169,8 @@ async function startServer() {
       if (!audioPath && (scriptText?.trim() || title?.trim())) {
         const spokenText = (scriptText || title).trim();
         if (voiceProvider === "free_hindi_neural") {
-          const wavName = `render_hindi_${Date.now()}_${crypto7.randomUUID().slice(0, 4)}.wav`;
-          const wavOut = path11.join(AUDIO_DIR, wavName);
+          const wavName = `render_hindi_${Date.now()}_${crypto9.randomUUID().slice(0, 4)}.wav`;
+          const wavOut = path12.join(AUDIO_DIR, wavName);
           const persona = state.twin.personality;
           const isComedy = plannedVisuals.productionStyleResolved === "comedy_skit";
           const effectiveSpeed = isComedy ? Math.max(1.12, Number(speakingSpeed) || persona.voicePace || 1.14) : Number(speakingSpeed) || persona.voicePace || 1.08;
@@ -8228,34 +10211,37 @@ async function startServer() {
             });
           }
           const { url, headers, method } = buildHttpNodeRequestConfig(elConn);
-          const elResp = await fetch(url, {
-            method: method === "GET" ? "POST" : method,
-            headers,
-            body: JSON.stringify({
-              text: spokenText.slice(0, 1500),
-              model_id: "eleven_multilingual_v2",
-              voiceIdentity,
-              language,
-              emotion
-            }),
-            signal: AbortSignal.timeout(25e3)
-          });
+          const elResp = await safeOutboundFetch(
+            url,
+            {
+              method: method === "GET" ? "POST" : method,
+              headers,
+              body: JSON.stringify({
+                text: spokenText.slice(0, 1500),
+                model_id: "eleven_multilingual_v2",
+                voiceIdentity,
+                language,
+                emotion
+              })
+            },
+            { timeoutMs: 25e3, maxRedirects: 2 }
+          );
           if (!elResp.ok) {
             const errTxt = (await elResp.text().catch(() => "")).slice(0, 180);
             return res.status(502).json({
               error: `ElevenLabs webhook failed (HTTP ${elResp.status})${errTxt ? `: ${errTxt}` : ""}.`
             });
           }
-          const wavName = `render_el_${Date.now()}_${crypto7.randomUUID().slice(0, 4)}.wav`;
-          const wavOut = path11.join(AUDIO_DIR, wavName);
-          await fs11.writeFile(wavOut, Buffer.from(await elResp.arrayBuffer()));
+          const wavName = `render_el_${Date.now()}_${crypto9.randomUUID().slice(0, 4)}.wav`;
+          const wavOut = path12.join(AUDIO_DIR, wavName);
+          await fs13.writeFile(wavOut, Buffer.from(await elResp.arrayBuffer()));
           audioPath = wavOut;
           actualVoiceCost = costEst.estimatedVoiceUsd;
         } else if (voiceProvider === "gemini_flash_tts" || voiceProvider === "gemini_lite_tts") {
           const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
           if (!q.ok) return res.status(429).json({ error: q.error });
-          const wavName = `render_tts_${Date.now()}_${crypto7.randomUUID().slice(0, 4)}.wav`;
-          const wavOut = path11.join(AUDIO_DIR, wavName);
+          const wavName = `render_tts_${Date.now()}_${crypto9.randomUUID().slice(0, 4)}.wav`;
+          const wavOut = path12.join(AUDIO_DIR, wavName);
           await synthesizeGeminiSpeechWav({
             text: spokenText.slice(0, 900),
             provider: voiceProvider,
@@ -8269,17 +10255,17 @@ async function startServer() {
           actualVoiceCost = costEst.estimatedVoiceUsd;
         }
       }
-      const jobId = `vid_${crypto7.randomUUID().slice(0, 8)}`;
+      const jobId = `vid_${crypto9.randomUUID().slice(0, 8)}`;
       const outVideoName = `${jobId}.mp4`;
       const outThumbName = `${jobId}.jpg`;
-      const outVideoPath = path11.join(VIDEOS_DIR, outVideoName);
-      const outThumbPath = path11.join(COVERS_DIR, outThumbName);
+      const outVideoPath = path12.join(VIDEOS_DIR, outVideoName);
+      const outThumbPath = path12.join(COVERS_DIR, outThumbName);
       let actualVisualCost = 0;
       let durationSec = estSec;
       let provenanceNote = "";
       let costBilledTo = voiceProvider === "elevenlabs_webhook" ? "tester_byo_token" : personalGemini.isPersonalByo && (voiceProvider === "gemini_flash_tts" || voiceProvider === "gemini_lite_tts") ? "user_byo_gemini" : "free";
       if (visualProvider === "gemini_omni_veo") {
-        const rawVeoPath = path11.join(VIDEOS_DIR, `${jobId}_raw_veo.mp4`);
+        const rawVeoPath = path12.join(VIDEOS_DIR, `${jobId}_raw_veo.mp4`);
         const veoAspect = aspectRatio === "16:9" ? "16:9" : "9:16";
         await generatePremiumVeoClip({
           portraitImagePath: portraitPath,
@@ -8303,9 +10289,9 @@ async function startServer() {
         provenanceNote = veoGate?.billedTo === "owner" ? "Gemini Omni / Veo Motion (Owner Unlocked) + Local FFmpeg Mastering" : "Gemini Omni / Veo Motion (Your Personal Gemini Key) + Local FFmpeg Mastering";
       } else if (externalPaidConnector) {
         const reqOrigin = `${req.headers["x-forwarded-proto"] || req.protocol}://${req.headers["x-forwarded-host"] || req.get("host")}`;
-        const rawWorkerMp4 = path11.join(VIDEOS_DIR, `${jobId}_raw_worker.mp4`);
+        const rawWorkerMp4 = path12.join(VIDEOS_DIR, `${jobId}_raw_worker.mp4`);
         const publicPortraitUrl = chosenAsset?.url ? `${reqOrigin}${chosenAsset.url}` : "";
-        const publicAudioUrl = audioPath ? `${reqOrigin}/api/media/audio/${path11.basename(audioPath)}` : "";
+        const publicAudioUrl = audioPath ? `${reqOrigin}/api/media/audio/${path12.basename(audioPath)}` : "";
         await dispatchExternalPaidVideoWorker({
           connector: externalPaidConnector,
           vars: {
@@ -8351,17 +10337,21 @@ async function startServer() {
               error: "Free Hugging Face ZeroGPU Space URL is not configured in Integrations. Add a Gradio Space URL or choose Free Live Motion Animator / Multi-Scene FFmpeg Director."
             });
           }
-          const resp = await fetch(connector.endpointUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              title,
-              scriptText,
-              aspectRatio,
-              emotion,
-              portraitUrl: chosenAsset?.url
-            })
-          });
+          const resp = await safeOutboundFetch(
+            connector.endpointUrl,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                title,
+                scriptText,
+                aspectRatio,
+                emotion,
+                portraitUrl: chosenAsset?.url
+              })
+            },
+            { timeoutMs: 2e4, maxRedirects: 2 }
+          );
           if (!resp.ok) {
             return res.status(502).json({
               error: `Hugging Face Space returned HTTP ${resp.status}. Switch to Free Live Motion Animator or Multi-Scene FFmpeg Director for instant $0.00 output.`
@@ -8416,6 +10406,12 @@ async function startServer() {
       }
       const processingMs = Date.now() - startMs;
       const actualCostUsd = Number((actualVoiceCost + actualVisualCost).toFixed(4));
+      const studioQc = await validateRenderedDocumentaryMp4({
+        videoPath: outVideoPath,
+        expectAudio: Boolean(audioPath),
+        expectedAspectRatio: aspectRatio || "9:16",
+        minDurationSec: Math.max(2, Math.min(durationSec - 1.5, 4))
+      });
       const job = {
         id: jobId,
         title: title || "Untitled Twin Production",
@@ -8452,8 +10448,9 @@ async function startServer() {
         reviewStatus: "pending",
         videoUrl: `/api/media/videos/${outVideoName}`,
         thumbnailUrl: `/api/media/covers/${outThumbName}`,
-        audioUrl: audioPath ? `/api/media/audio/${path11.basename(audioPath)}` : void 0,
+        audioUrl: audioPath ? `/api/media/audio/${path12.basename(audioPath)}` : void 0,
         provenanceNote,
+        qualityValidation: studioQc,
         createdAt: (/* @__PURE__ */ new Date()).toISOString()
       };
       state.videos.unshift(job);
@@ -8484,16 +10481,16 @@ async function startServer() {
       }
       const startMs = Date.now();
       const meta = req.body;
-      const jobId = `vid_${crypto7.randomUUID().slice(0, 8)}`;
+      const jobId = `vid_${crypto9.randomUUID().slice(0, 8)}`;
       const outVideoName = `${jobId}.mp4`;
       const outThumbName = `${jobId}.jpg`;
-      const outVideoPath = path11.join(VIDEOS_DIR, outVideoName);
-      const outThumbPath = path11.join(COVERS_DIR, outThumbName);
+      const outVideoPath = path12.join(VIDEOS_DIR, outVideoName);
+      const outThumbPath = path12.join(COVERS_DIR, outThumbName);
       const candidateAudioPath = resolveLocalAssetPath(meta.auditionAudioUrl);
       let audioPath;
       if (candidateAudioPath) {
         try {
-          await fs11.access(candidateAudioPath);
+          await fs13.access(candidateAudioPath);
           audioPath = candidateAudioPath;
         } catch {
           audioPath = void 0;
@@ -8510,10 +10507,16 @@ async function startServer() {
         outputVideoPath: outVideoPath,
         outputThumbPath: outThumbPath
       });
-      await fs11.unlink(req.file.path).catch(() => {
+      await fs13.unlink(req.file.path).catch(() => {
       });
       const actualVoiceCost = Number(meta.actualVoiceCostUsd) || 0;
       const processingMs = Date.now() - startMs;
+      const canvasQc = await validateRenderedDocumentaryMp4({
+        videoPath: outVideoPath,
+        expectAudio: Boolean(audioPath),
+        expectedAspectRatio: meta.aspectRatio || "9:16",
+        minDurationSec: Math.max(2, Math.min(transcoded.durationSec - 1.5, 4))
+      });
       const job = {
         id: jobId,
         title: meta.title || "Free Live Motion Twin Video",
@@ -8549,8 +10552,9 @@ async function startServer() {
         reviewStatus: "pending",
         videoUrl: `/api/media/videos/${outVideoName}`,
         thumbnailUrl: `/api/media/covers/${outThumbName}`,
-        audioUrl: audioPath ? `/api/media/audio/${path11.basename(audioPath)}` : void 0,
+        audioUrl: audioPath ? `/api/media/audio/${path12.basename(audioPath)}` : void 0,
         provenanceNote: actualVoiceCost > 0 ? "Free Live Motion Animator ($0.00 Visual) + Gemini Speech + FFmpeg MP4 Master" : meta.voiceProvider === "free_hindi_neural" ? `100% Free Hindi/Indian Neural Voice (${meta.voiceIdentity || "Madhur"}) + Live Motion Animator ($0.00)` : "100% Free Live Motion & Expression Animator ($0.00) \xB7 FFmpeg H.264 Master",
+        qualityValidation: canvasQc,
         createdAt: (/* @__PURE__ */ new Date()).toISOString()
       };
       state.videos.unshift(job);
@@ -8567,16 +10571,48 @@ async function startServer() {
       res.status(500).json({ error: err.message || "Failed to master animated recording." });
     }
   });
+  app.post("/api/library/:id/qc", async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const video = state.videos.find((v) => v.id === req.params.id);
+      if (!video) return res.status(404).json({ error: "Video not found." });
+      const diskPath = resolveLocalAssetPath(video.videoUrl);
+      if (!diskPath) {
+        return res.status(400).json({ error: "Local MP4 file missing for Quality Validation." });
+      }
+      const qc = await validateRenderedDocumentaryMp4({
+        videoPath: diskPath,
+        expectAudio: false,
+        expectedAspectRatio: video.aspectRatio || "9:16",
+        minDurationSec: Math.max(2, Math.min((video.durationSec || 4) - 2, 4))
+      });
+      video.qualityValidation = qc;
+      appendAuditLog(state, {
+        actor: state.twin.personality.creatorName || "Creator",
+        category: "render",
+        action: qc.passed ? "Video QC PASS" : "Video QC FAILED",
+        detail: `${video.title} \xB7 ${qc.notes}`
+      });
+      const saved = await writeReqWorkspace(req, state);
+      res.json({ qualityValidation: qc, video, workspace: saved });
+    } catch (err) {
+      res.status(500).json({ error: err.message || "Quality validation failed." });
+    }
+  });
   app.put("/api/library/:id/review", async (req, res) => {
     try {
       const { state } = await readReqWorkspace(req);
       const video = state.videos.find((v) => v.id === req.params.id);
       if (!video) return res.status(404).json({ error: "Video not found." });
-      video.reviewStatus = req.body.reviewStatus;
+      const nextStatus = req.body?.reviewStatus;
+      if (!["pending", "approved", "rejected"].includes(nextStatus)) {
+        return res.status(400).json({ error: "Invalid reviewStatus value." });
+      }
+      video.reviewStatus = nextStatus;
       appendAuditLog(state, {
         actor: state.twin.personality.creatorName || "Creator",
         category: "render",
-        action: `Video ${req.body.reviewStatus}`,
+        action: `Video ${nextStatus}`,
         detail: video.title
       });
       res.json(await writeReqWorkspace(req, state));
@@ -8591,11 +10627,11 @@ async function startServer() {
       if (!target) return res.status(404).json({ error: "Video not found." });
       state.videos = state.videos.filter((v) => v.id !== req.params.id);
       if (target.videoUrl.startsWith("/api/media/videos/")) {
-        await fs11.unlink(path11.join(VIDEOS_DIR, path11.basename(target.videoUrl))).catch(() => {
+        await fs13.unlink(path12.join(VIDEOS_DIR, path12.basename(target.videoUrl))).catch(() => {
         });
       }
       if (target.thumbnailUrl.startsWith("/api/media/covers/")) {
-        await fs11.unlink(path11.join(COVERS_DIR, path11.basename(target.thumbnailUrl))).catch(() => {
+        await fs13.unlink(path12.join(COVERS_DIR, path12.basename(target.thumbnailUrl))).catch(() => {
         });
       }
       appendAuditLog(state, {
@@ -8636,7 +10672,7 @@ async function startServer() {
       const startMs = Date.now();
       if (providerId === "free_hindi_neural") {
         const fname = `bm_free_hindi_${Date.now()}.wav`;
-        const out = path11.join(AUDIO_DIR, fname);
+        const out = path12.join(AUDIO_DIR, fname);
         const edgeRes = await synthesizeEdgeNeuralSpeechWav({
           text: sampleScript === "Every creator assumes camera gear drives retention, when clarity in the first three seconds decides everything." ? "\u0928\u092E\u0938\u094D\u0924\u0947, \u092E\u0948\u0902 \u0906\u092A\u0915\u093E \u0921\u093F\u091C\u093F\u091F\u0932 \u091F\u094D\u0935\u093F\u0928 \u0939\u0942\u0901\u0964 \u0906\u091C \u0939\u092E \u092C\u093F\u0932\u094D\u0915\u0941\u0932 \u092A\u094D\u0930\u093E\u0915\u0943\u0924\u093F\u0915 \u0939\u093F\u0902\u0926\u0940 \u0906\u0935\u093E\u091C\u093C \u0914\u0930 \u0915\u092E \u0938\u0947 \u0915\u092E \u0924\u0940\u0938 \u0938\u0947\u0915\u0902\u0921 \u0915\u0947 \u0935\u0940\u0921\u093F\u092F\u094B \u0915\u0940 \u0917\u0941\u0923\u0935\u0924\u094D\u0924\u093E \u091C\u093E\u0902\u091A \u0930\u0939\u0947 \u0939\u0948\u0902\u0964" : sampleScript,
           voiceIdentity: state.twin.personality.preferredVoiceId || "hi-IN-MadhurNeural",
@@ -8655,7 +10691,7 @@ async function startServer() {
         const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
         if (!q.ok) return res.status(429).json({ error: q.error });
         const fname = `bm_${providerId}_${Date.now()}.wav`;
-        const out = path11.join(AUDIO_DIR, fname);
+        const out = path12.join(AUDIO_DIR, fname);
         await synthesizeGeminiSpeechWav({
           text: sampleScript,
           provider: providerId,
@@ -8681,21 +10717,24 @@ async function startServer() {
           });
         }
         const { url, headers, method } = buildHttpNodeRequestConfig(elConn);
-        const resp = await fetch(url, {
-          method: method === "GET" ? "POST" : method,
-          headers,
-          body: JSON.stringify({
-            text: sampleScript,
-            model_id: "eleven_multilingual_v2",
-            language: state.twin.personality.primaryLanguage || "English"
-          }),
-          signal: AbortSignal.timeout(25e3)
-        });
+        const resp = await safeOutboundFetch(
+          url,
+          {
+            method: method === "GET" ? "POST" : method,
+            headers,
+            body: JSON.stringify({
+              text: sampleScript,
+              model_id: "eleven_multilingual_v2",
+              language: state.twin.personality.primaryLanguage || "English"
+            })
+          },
+          { timeoutMs: 25e3, maxRedirects: 2 }
+        );
         if (!resp.ok) {
           return res.status(502).json({ error: `ElevenLabs benchmark returned HTTP ${resp.status}.` });
         }
         const fname = `bm_elevenlabs_${Date.now()}.wav`;
-        await fs11.writeFile(path11.join(AUDIO_DIR, fname), Buffer.from(await resp.arrayBuffer()));
+        await fs13.writeFile(path12.join(AUDIO_DIR, fname), Buffer.from(await resp.arrayBuffer()));
         const elapsed = Date.now() - startMs;
         bm.verified = true;
         bm.processingMs = elapsed;
@@ -8726,8 +10765,8 @@ async function startServer() {
           subtitlesEnabled: true,
           aiDisclosureWatermark: true,
           watermarkText: state.settings.watermarkText,
-          outputVideoPath: path11.join(VIDEOS_DIR, vName),
-          outputThumbPath: path11.join(COVERS_DIR, tName)
+          outputVideoPath: path12.join(VIDEOS_DIR, vName),
+          outputThumbPath: path12.join(COVERS_DIR, tName)
         });
         bm.verified = true;
         bm.processingMs = rendered.processingMs;
@@ -8751,7 +10790,7 @@ async function startServer() {
             code: "PAID_VEO_LOCKED_ZERO_DEV_BILL"
           });
         }
-        const rawVeo = path11.join(VIDEOS_DIR, `bm_veo_raw_${Date.now()}.mp4`);
+        const rawVeo = path12.join(VIDEOS_DIR, `bm_veo_raw_${Date.now()}.mp4`);
         const vName = `bm_veo_${Date.now()}.mp4`;
         const tName = `bm_veo_${Date.now()}.jpg`;
         await generatePremiumVeoClip({
@@ -8766,8 +10805,8 @@ async function startServer() {
           sourceVideoPath: rawVeo,
           aiDisclosureWatermark: true,
           watermarkText: state.settings.watermarkText,
-          outputVideoPath: path11.join(VIDEOS_DIR, vName),
-          outputThumbPath: path11.join(COVERS_DIR, tName)
+          outputVideoPath: path12.join(VIDEOS_DIR, vName),
+          outputThumbPath: path12.join(COVERS_DIR, tName)
         });
         const elapsed = Date.now() - startMs;
         bm.verified = true;
@@ -8786,7 +10825,7 @@ async function startServer() {
           });
         }
         const reqOrigin = `${req.headers["x-forwarded-proto"] || req.protocol}://${req.headers["x-forwarded-host"] || req.get("host")}`;
-        const rawWorker = path11.join(VIDEOS_DIR, `bm_worker_raw_${Date.now()}.mp4`);
+        const rawWorker = path12.join(VIDEOS_DIR, `bm_worker_raw_${Date.now()}.mp4`);
         const vName = `bm_worker_${Date.now()}.mp4`;
         const tName = `bm_worker_${Date.now()}.jpg`;
         await dispatchExternalPaidVideoWorker({
@@ -8814,8 +10853,8 @@ async function startServer() {
           sourceVideoPath: rawWorker,
           aiDisclosureWatermark: true,
           watermarkText: state.settings.watermarkText,
-          outputVideoPath: path11.join(VIDEOS_DIR, vName),
-          outputThumbPath: path11.join(COVERS_DIR, tName)
+          outputVideoPath: path12.join(VIDEOS_DIR, vName),
+          outputThumbPath: path12.join(COVERS_DIR, tName)
         });
         const elapsed = Date.now() - startMs;
         bm.verified = true;
@@ -8841,7 +10880,15 @@ async function startServer() {
       const { state } = await readReqWorkspace(req);
       const bm = state.benchmarks.find((b) => b.id === req.params.id);
       if (!bm) return res.status(404).json({ error: "Benchmark not found." });
-      bm.metrics = { ...bm.metrics, ...req.body.metrics };
+      const rawMetrics = req.body?.metrics || {};
+      const clampMetric = (v, cur) => v === null ? null : typeof v === "number" && Number.isFinite(v) ? Math.min(5, Math.max(1, v)) : cur;
+      bm.metrics = {
+        faceSimilarity: clampMetric(rawMetrics.faceSimilarity, bm.metrics.faceSimilarity),
+        voiceSimilarity: clampMetric(rawMetrics.voiceSimilarity, bm.metrics.voiceSimilarity),
+        lipSync: clampMetric(rawMetrics.lipSync, bm.metrics.lipSync),
+        naturalExpressions: clampMetric(rawMetrics.naturalExpressions, bm.metrics.naturalExpressions),
+        renderingQuality: clampMetric(rawMetrics.renderingQuality, bm.metrics.renderingQuality)
+      };
       res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -8853,10 +10900,10 @@ async function startServer() {
       const { workflowName, eventType, targetWebhookUrl, payload } = req.body;
       const n8nIntegration = state.integrations.find((i) => i.id === "n8n_webhook");
       const url = String(targetWebhookUrl || n8nIntegration?.endpointUrl || "").trim();
-      const jobId = `job_${crypto7.randomUUID().slice(0, 8)}`;
-      const idempotencyKey = `idem_${crypto7.randomUUID().slice(0, 12)}`;
+      const jobId = `job_${crypto9.randomUUID().slice(0, 8)}`;
+      const idempotencyKey = `idem_${crypto9.randomUUID().slice(0, 12)}`;
       const bodyStr = JSON.stringify({ jobId, idempotencyKey, eventType, timestamp: (/* @__PURE__ */ new Date()).toISOString(), payload });
-      const sig = crypto7.createHmac("sha256", process.env.WEBHOOK_SECRET || "twinforge-local-signing-key").update(bodyStr).digest("hex");
+      const sig = crypto9.createHmac("sha256", process.env.WEBHOOK_SECRET?.trim() || RUNTIME_WEBHOOK_FALLBACK_KEY).update(bodyStr).digest("hex");
       const logs = [
         `[${(/* @__PURE__ */ new Date()).toLocaleTimeString()}] Created job ${jobId} (idempotency=${idempotencyKey})`,
         `[${(/* @__PURE__ */ new Date()).toLocaleTimeString()}] Signed payload HMAC-SHA256 (${sig.slice(0, 14)}...)`
@@ -8868,21 +10915,25 @@ async function startServer() {
         logs.push(`[${(/* @__PURE__ */ new Date()).toLocaleTimeString()}] Dispatch halted: no target n8n webhook URL configured.`);
       } else {
         try {
-          const resp = await fetch(url, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "X-TwinForge-Signature": `sha256=${sig}`,
-              "X-Idempotency-Key": idempotencyKey
+          const resp = await safeOutboundFetch(
+            url,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-TwinForge-Signature": `sha256=${sig}`,
+                "X-Idempotency-Key": idempotencyKey
+              },
+              body: bodyStr
             },
-            body: bodyStr
-          });
+            { timeoutMs: 12e3, maxRedirects: 2 }
+          );
           responseCode = resp.status;
           status = resp.ok ? "succeeded" : "failed";
           logs.push(`[${(/* @__PURE__ */ new Date()).toLocaleTimeString()}] Target responded HTTP ${resp.status}`);
         } catch (err) {
           status = "failed";
-          logs.push(`[${(/* @__PURE__ */ new Date()).toLocaleTimeString()}] Network error: ${err.message}`);
+          logs.push(`[${(/* @__PURE__ */ new Date()).toLocaleTimeString()}] Blocked or network error: ${err.message}`);
         }
       }
       state.automationJobs.unshift({
@@ -8925,11 +10976,15 @@ async function startServer() {
         job.logs.push(`[${(/* @__PURE__ */ new Date()).toLocaleTimeString()}] Retry #${job.attempts} failed: target webhook URL missing.`);
       } else {
         try {
-          const resp = await fetch(job.targetWebhookUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "X-Idempotency-Key": job.idempotencyKey },
-            body: JSON.stringify({ jobId: job.id, retryAttempt: job.attempts })
-          });
+          const resp = await safeOutboundFetch(
+            job.targetWebhookUrl,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Idempotency-Key": job.idempotencyKey },
+              body: JSON.stringify({ jobId: job.id, retryAttempt: job.attempts })
+            },
+            { timeoutMs: 12e3, maxRedirects: 2 }
+          );
           job.responseCode = resp.status;
           job.status = resp.ok ? "succeeded" : "failed";
           job.logs.push(`[${(/* @__PURE__ */ new Date()).toLocaleTimeString()}] Retry #${job.attempts} -> HTTP ${resp.status}`);
@@ -8979,7 +11034,7 @@ async function startServer() {
       const video = state.videos.find((v) => v.id === videoId);
       if (!video) return res.status(404).json({ error: "Selected video not found in library." });
       state.publishingDrafts.unshift({
-        id: `pub_${crypto7.randomUUID().slice(0, 8)}`,
+        id: `pub_${crypto9.randomUUID().slice(0, 8)}`,
         videoId: video.id,
         videoTitle: video.title,
         thumbnailUrl: video.thumbnailUrl,
@@ -9003,7 +11058,17 @@ async function startServer() {
       const { state } = await readReqWorkspace(req);
       const idx = state.publishingDrafts.findIndex((p) => p.id === req.params.id);
       if (idx === -1) return res.status(404).json({ error: "Publishing draft not found." });
-      state.publishingDrafts[idx] = { ...state.publishingDrafts[idx], ...req.body };
+      const cur = state.publishingDrafts[idx];
+      const b = req.body || {};
+      state.publishingDrafts[idx] = {
+        ...cur,
+        platform: ["YouTube", "Instagram Reels", "TikTok", "Facebook Reels"].includes(b.platform) ? b.platform : cur.platform,
+        caption: typeof b.caption === "string" ? b.caption.slice(0, 2200) : cur.caption,
+        hashtags: Array.isArray(b.hashtags) ? b.hashtags.map((h) => String(h || "").trim()).filter(Boolean).slice(0, 30) : cur.hashtags,
+        scheduledFor: typeof b.scheduledFor === "string" ? b.scheduledFor.slice(0, 40) : cur.scheduledFor,
+        approvalStatus: ["awaiting_approval", "approved", "rejected"].includes(b.approvalStatus) ? b.approvalStatus : cur.approvalStatus,
+        publishStatus: ["draft", "scheduled", "dispatched", "published", "failed"].includes(b.publishStatus) ? b.publishStatus : cur.publishStatus
+      };
       res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -9036,10 +11101,13 @@ ${draft.hashtags.join(" ")}`.trim();
       if (chosenConnector.id === "instagram_direct") {
         const igUserId = (chosenConnector.accountId || "").trim();
         const token = (chosenConnector.apiToken || "").trim();
-        if (!igUserId || !token) {
+        if (!igUserId || !token || !META_ID_REGEX.test(igUserId)) {
           return res.status(400).json({
-            error: "Instagram Business Account ID and Meta Access Token are required in Publishing or Integrations."
+            error: "Valid Instagram Business Account ID and Meta Access Token are required in Publishing or Integrations."
           });
+        }
+        if (chosenConnector.publicMediaBaseUrl) {
+          await validateSafeOutboundUrl(chosenConnector.publicMediaBaseUrl, { skipDnsCheck: true });
         }
         const mediaBase = (chosenConnector.publicMediaBaseUrl || reqOrigin).replace(/\/+$/, "");
         const publicVideoUrl = `${mediaBase}${draft.videoUrl}`;
@@ -9049,17 +11117,20 @@ ${draft.hashtags.join(" ")}`.trim();
           return res.json(await writeReqWorkspace(req, state));
         }
         const createUrl = `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`;
-        const createResp = await fetch(createUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            media_type: "REELS",
-            video_url: publicVideoUrl,
-            caption: captionFull,
-            access_token: token
-          }),
-          signal: AbortSignal.timeout(15e3)
-        });
+        const createResp = await safeOutboundFetch(
+          createUrl,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              media_type: "REELS",
+              video_url: publicVideoUrl,
+              caption: captionFull,
+              access_token: token
+            })
+          },
+          { requireHttps: true, timeoutMs: 15e3, maxRedirects: 1 }
+        );
         const createData = await createResp.json().catch(() => ({}));
         if (!createResp.ok || !createData?.id) {
           draft.publishStatus = "failed";
@@ -9067,15 +11138,18 @@ ${draft.hashtags.join(" ")}`.trim();
         } else {
           await new Promise((r) => setTimeout(r, 1500));
           const pubUrl = `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media_publish`;
-          const pubResp = await fetch(pubUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              creation_id: createData.id,
-              access_token: token
-            }),
-            signal: AbortSignal.timeout(15e3)
-          });
+          const pubResp = await safeOutboundFetch(
+            pubUrl,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                creation_id: createData.id,
+                access_token: token
+              })
+            },
+            { requireHttps: true, timeoutMs: 15e3, maxRedirects: 1 }
+          );
           const pubData = await pubResp.json().catch(() => ({}));
           if (pubResp.ok && pubData?.id) {
             draft.publishStatus = "published";
@@ -9091,25 +11165,31 @@ ${draft.hashtags.join(" ")}`.trim();
       } else if (chosenConnector.id === "facebook_direct") {
         const pageId = (chosenConnector.accountId || "").trim();
         const token = (chosenConnector.apiToken || "").trim();
-        if (!pageId || !token) {
+        if (!pageId || !token || !META_ID_REGEX.test(pageId)) {
           return res.status(400).json({
-            error: "Facebook Page ID and Page Access Token are required in Publishing or Integrations."
+            error: "Valid Facebook Page ID and Page Access Token are required in Publishing or Integrations."
           });
+        }
+        if (chosenConnector.publicMediaBaseUrl) {
+          await validateSafeOutboundUrl(chosenConnector.publicMediaBaseUrl, { skipDnsCheck: true });
         }
         const mediaBase = (chosenConnector.publicMediaBaseUrl || reqOrigin).replace(/\/+$/, "");
         const publicVideoUrl = `${mediaBase}${draft.videoUrl}`;
         const fbUrl = `https://graph.facebook.com/v21.0/${encodeURIComponent(pageId)}/videos`;
-        const fbResp = await fetch(fbUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            file_url: publicVideoUrl,
-            title: draft.videoTitle,
-            description: captionFull,
-            access_token: token
-          }),
-          signal: AbortSignal.timeout(15e3)
-        });
+        const fbResp = await safeOutboundFetch(
+          fbUrl,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              file_url: publicVideoUrl,
+              title: draft.videoTitle,
+              description: captionFull,
+              access_token: token
+            })
+          },
+          { requireHttps: true, timeoutMs: 15e3, maxRedirects: 1 }
+        );
         const fbData = await fbResp.json().catch(() => ({}));
         if (fbResp.ok && fbData?.id) {
           draft.publishStatus = "published";
@@ -9127,6 +11207,9 @@ ${draft.hashtags.join(" ")}`.trim();
           draft.statusNote = "HTTP Node Endpoint URL is blank. Saved as Scheduled Draft.";
           return res.json(await writeReqWorkspace(req, state));
         }
+        if (chosenConnector.publicMediaBaseUrl) {
+          await validateSafeOutboundUrl(chosenConnector.publicMediaBaseUrl, { skipDnsCheck: true });
+        }
         const mediaBase = (chosenConnector.publicMediaBaseUrl || reqOrigin).replace(/\/+$/, "");
         const vars = {
           id: draft.id,
@@ -9140,15 +11223,18 @@ ${draft.hashtags.join(" ")}`.trim();
           scheduledFor: draft.scheduledFor
         };
         const bodyStr = method === "GET" ? void 0 : chosenConnector.id === "n8n_http_node" ? renderHttpNodePayload(chosenConnector.payloadTemplateJson, vars) : JSON.stringify({ ...draft, publicVideoUrl: vars.videoUrl });
-        const resp = await fetch(url, {
-          method,
-          headers,
-          body: bodyStr,
-          signal: AbortSignal.timeout(12e3)
-        });
+        const resp = await safeOutboundFetch(
+          url,
+          {
+            method,
+            headers,
+            body: bodyStr
+          },
+          { timeoutMs: 12e3, maxRedirects: 2 }
+        );
         const respPreview = (await resp.text().catch(() => "")).slice(0, 180);
         if (resp.ok) {
-          const receipt = `http_${crypto7.randomUUID().slice(0, 8)}`;
+          const receipt = `http_${crypto9.randomUUID().slice(0, 8)}`;
           draft.publishStatus = "published";
           draft.receiptId = receipt;
           draft.receiptConfirmedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -9158,11 +11244,11 @@ ${draft.hashtags.join(" ")}`.trim();
           draft.statusNote = `${chosenConnector.name} returned HTTP ${resp.status}: ${respPreview || "request failed"}`;
         }
         state.automationJobs.unshift({
-          id: `job_${crypto7.randomUUID().slice(0, 8)}`,
+          id: `job_${crypto9.randomUUID().slice(0, 8)}`,
           workflowName: `${chosenConnector.name} -> ${draft.platform}`,
           eventType: "publish.ready",
           targetWebhookUrl: url,
-          idempotencyKey: `idem_${crypto7.randomUUID().slice(0, 10)}`,
+          idempotencyKey: `idem_${crypto9.randomUUID().slice(0, 10)}`,
           payloadSummary: `${method} \xB7 ${draft.videoTitle.slice(0, 50)}`,
           status: resp.ok ? "succeeded" : "failed",
           attempts: 1,
@@ -9186,6 +11272,518 @@ ${draft.hashtags.join(" ")}`.trim();
       res.status(500).json({ error: err.message });
     }
   });
+  app.get("/api/integrations/youtube/status", async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const quota = normalizeYouTubeQuota(state);
+      const sanitized = sanitizeWorkspaceForClient(state);
+      res.json({
+        connections: sanitized.youtubeConnections || [],
+        quota,
+        backendOAuthEnabled: getBackendOAuthConfig().enabled,
+        setupGuide: getYouTubeSetupGuide()
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+  app.post("/api/integrations/youtube/connect", async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const accessToken = extractGoogleAccessTokenHeader(req);
+      if (!accessToken) {
+        return res.status(401).json({
+          error: 'Google OAuth sign-in is required. Click "Connect YouTube" to authorize your channel.'
+        });
+      }
+      const quotaCheck = ensureYouTubeQuotaAvailable(state, YOUTUBE_COST_CHANNELS_LIST);
+      if (!quotaCheck.ok) {
+        return res.status(429).json({ error: quotaCheck.error });
+      }
+      const channel = await verifyYouTubeChannelFromAccessToken(accessToken);
+      const quota = recordYouTubeQuotaUsage(state, YOUTUBE_COST_CHANNELS_LIST);
+      const requestedScopes = Array.isArray(req.body?.scopes) ? req.body.scopes.map((s) => String(s || "").trim()).filter(Boolean) : [YOUTUBE_SCOPE_READONLY];
+      const normalizedScopes = Array.from(/* @__PURE__ */ new Set([YOUTUBE_SCOPE_READONLY, ...requestedScopes]));
+      const uploadScopeGranted = normalizedScopes.includes(YOUTUBE_SCOPE_UPLOAD);
+      const googleEmail = typeof req.body?.googleAccountEmail === "string" ? req.body.googleAccountEmail.trim().slice(0, 160) : void 0;
+      const list = state.youtubeConnections || [];
+      const existingIdx = list.findIndex((c) => c.channelId === channel.channelId);
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const summary = {
+        id: existingIdx >= 0 ? list[existingIdx].id : `ytc_${crypto9.randomUUID().slice(0, 8)}`,
+        channelId: channel.channelId,
+        channelTitle: channel.channelTitle,
+        channelHandle: channel.channelHandle,
+        thumbnailUrl: channel.thumbnailUrl,
+        googleAccountEmail: googleEmail || (existingIdx >= 0 ? list[existingIdx].googleAccountEmail : void 0),
+        authMode: existingIdx >= 0 && list[existingIdx].authMode === "backend_oauth" ? "backend_oauth" : "hybrid_popup",
+        status: "connected",
+        scopes: normalizedScopes,
+        uploadScopeGranted: uploadScopeGranted || (existingIdx >= 0 ? list[existingIdx].uploadScopeGranted : false),
+        lastCheckedAt: now,
+        connectedAt: existingIdx >= 0 ? list[existingIdx].connectedAt : now,
+        encryptedRefreshToken: existingIdx >= 0 ? list[existingIdx].encryptedRefreshToken : void 0
+      };
+      if (existingIdx >= 0) {
+        list[existingIdx] = summary;
+      } else {
+        list.unshift(summary);
+      }
+      state.youtubeConnections = list;
+      appendAuditLog(state, {
+        actor: state.twin.personality.creatorName || "Creator",
+        category: "publishing",
+        action: "YouTube Channel Connected",
+        detail: `${summary.channelTitle} (${summary.channelId}) \xB7 Scopes: ${summary.uploadScopeGranted ? "Read + Upload" : "Read-Only"}`
+      });
+      const saved = await writeReqWorkspace(req, state);
+      const cleanConn = (saved.youtubeConnections || []).find((c) => c.channelId === channel.channelId);
+      res.json({ connection: cleanConn, quota, workspace: saved });
+    } catch (err) {
+      const statusCode = err instanceof YouTubeApiError ? err.statusCode : 500;
+      res.status(statusCode).json({ error: err.message || "Failed to connect YouTube channel." });
+    }
+  });
+  app.post("/api/integrations/youtube/check/:connectionId", async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const conn = (state.youtubeConnections || []).find(
+        (c) => c.id === req.params.connectionId || c.channelId === req.params.connectionId
+      );
+      if (!conn) return res.status(404).json({ error: "YouTube connection not found." });
+      const quotaCheck = ensureYouTubeQuotaAvailable(state, YOUTUBE_COST_CHANNELS_LIST);
+      if (!quotaCheck.ok) {
+        return res.status(429).json({ error: quotaCheck.error });
+      }
+      const accessToken = await resolveYouTubeAccessToken(req, conn);
+      if (!accessToken) {
+        conn.status = "expired";
+        conn.lastCheckedAt = (/* @__PURE__ */ new Date()).toISOString();
+        const saved = await writeReqWorkspace(req, state);
+        return res.status(401).json({
+          ok: false,
+          error: "Google sign-in session expired in browser memory. Click Connect YouTube to refresh permissions.",
+          connection: (saved.youtubeConnections || []).find((c) => c.id === conn.id),
+          workspace: saved
+        });
+      }
+      try {
+        const channel = await verifyYouTubeChannelFromAccessToken(accessToken);
+        const quota = recordYouTubeQuotaUsage(state, YOUTUBE_COST_CHANNELS_LIST);
+        conn.channelTitle = channel.channelTitle;
+        conn.channelHandle = channel.channelHandle;
+        conn.thumbnailUrl = channel.thumbnailUrl;
+        conn.status = "connected";
+        conn.lastCheckedAt = (/* @__PURE__ */ new Date()).toISOString();
+        const saved = await writeReqWorkspace(req, state);
+        return res.json({
+          ok: true,
+          message: `Verified active connection to ${channel.channelTitle} (${channel.channelId}).`,
+          connection: (saved.youtubeConnections || []).find((c) => c.id === conn.id),
+          quota,
+          workspace: saved
+        });
+      } catch (ytErr) {
+        conn.status = ytErr?.code === "PERMISSION_REVOKED" ? "revoked" : "expired";
+        conn.lastCheckedAt = (/* @__PURE__ */ new Date()).toISOString();
+        const saved = await writeReqWorkspace(req, state);
+        return res.status(ytErr?.statusCode || 401).json({
+          ok: false,
+          error: ytErr?.message || "YouTube connection check failed.",
+          connection: (saved.youtubeConnections || []).find((c) => c.id === conn.id),
+          workspace: saved
+        });
+      }
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+  app.post("/api/integrations/youtube/disconnect/:connectionId", async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const list = state.youtubeConnections || [];
+      const target = list.find(
+        (c) => c.id === req.params.connectionId || c.channelId === req.params.connectionId
+      );
+      if (!target) return res.status(404).json({ error: "YouTube connection not found." });
+      if (target.encryptedRefreshToken) {
+        const rawRefresh = await decryptSecretSafe(target.encryptedRefreshToken);
+        await revokeGoogleOAuthTokenBestEffort(rawRefresh);
+        target.encryptedRefreshToken = void 0;
+      }
+      const headerTok = extractGoogleAccessTokenHeader(req);
+      if (headerTok) {
+        await revokeGoogleOAuthTokenBestEffort(headerTok);
+      }
+      state.youtubeConnections = list.filter((c) => c.id !== target.id);
+      appendAuditLog(state, {
+        actor: state.twin.personality.creatorName || "Creator",
+        category: "publishing",
+        action: "YouTube Channel Disconnected",
+        detail: `Disconnected & revoked tokens for ${target.channelTitle} (${target.channelId})`
+      });
+      const saved = await writeReqWorkspace(req, state);
+      res.json({ ok: true, quota: normalizeYouTubeQuota(saved), workspace: saved });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+  app.get("/api/integrations/youtube/oauth/start", async (req, res) => {
+    const cfg = getBackendOAuthConfig();
+    if (!cfg.enabled) {
+      return res.status(400).json({
+        error: "Fixed-domain backend OAuth env vars are not set. Hybrid Google popup auth is active."
+      });
+    }
+    const mode = resolveMode2(req);
+    const sessionId = resolveSessionId(req) || "default";
+    const wantUpload = req.query.upload === "1";
+    const scopes = wantUpload ? `${YOUTUBE_SCOPE_READONLY} ${YOUTUBE_SCOPE_UPLOAD}` : YOUTUBE_SCOPE_READONLY;
+    const nonce = crypto9.randomBytes(16).toString("hex");
+    const payload = Buffer.from(JSON.stringify({ nonce, mode, sessionId })).toString("base64url");
+    const sig = crypto9.createHmac("sha256", process.env.WEBHOOK_SECRET?.trim() || RUNTIME_WEBHOOK_FALLBACK_KEY).update(payload).digest("base64url");
+    const stateParam = `${payload}.${sig}`;
+    res.cookie(YT_OAUTH_STATE_COOKIE, nonce, {
+      httpOnly: true,
+      sameSite: "lax",
+      path: "/",
+      maxAge: 10 * 60 * 1e3
+    });
+    const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+    authUrl.searchParams.set("client_id", cfg.clientId);
+    authUrl.searchParams.set("redirect_uri", cfg.redirectUri);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("access_type", "offline");
+    authUrl.searchParams.set("prompt", "consent select_account");
+    authUrl.searchParams.set("include_granted_scopes", "true");
+    authUrl.searchParams.set("scope", scopes);
+    authUrl.searchParams.set("state", stateParam);
+    res.redirect(authUrl.toString());
+  });
+  app.get("/api/integrations/youtube/oauth/callback", async (req, res) => {
+    try {
+      const rawState = String(req.query.state || "");
+      const code = String(req.query.code || "");
+      const [payload, sig] = rawState.split(".");
+      const expectedSig = crypto9.createHmac("sha256", process.env.WEBHOOK_SECRET?.trim() || RUNTIME_WEBHOOK_FALLBACK_KEY).update(payload || "").digest("base64url");
+      if (!payload || !sig || sig !== expectedSig) {
+        return res.status(403).send("Invalid OAuth state signature.");
+      }
+      const parsedState = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+      const cookieNonce = String(req.cookies?.[YT_OAUTH_STATE_COOKIE] || "");
+      if (!cookieNonce || cookieNonce !== parsedState.nonce) {
+        return res.status(403).send("OAuth browser state mismatch.");
+      }
+      res.clearCookie(YT_OAUTH_STATE_COOKIE, { path: "/" });
+      if (!code) {
+        return res.status(400).send("Authorization was cancelled or missing code.");
+      }
+      const tokens = await exchangeBackendOAuthCode(code);
+      const channel = await verifyYouTubeChannelFromAccessToken(tokens.accessToken);
+      const { ownerKey, state } = await readReqWorkspace(req);
+      const list = state.youtubeConnections || [];
+      const existingIdx = list.findIndex((c) => c.channelId === channel.channelId);
+      const encryptedRefreshToken = await encryptYouTubeRefreshToken(tokens.refreshToken);
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const summary = {
+        id: existingIdx >= 0 ? list[existingIdx].id : `ytc_${crypto9.randomUUID().slice(0, 8)}`,
+        channelId: channel.channelId,
+        channelTitle: channel.channelTitle,
+        channelHandle: channel.channelHandle,
+        thumbnailUrl: channel.thumbnailUrl,
+        authMode: "backend_oauth",
+        status: "connected",
+        scopes: tokens.scopes,
+        uploadScopeGranted: tokens.scopes.includes(YOUTUBE_SCOPE_UPLOAD),
+        lastCheckedAt: now,
+        connectedAt: existingIdx >= 0 ? list[existingIdx].connectedAt : now,
+        encryptedRefreshToken: encryptedRefreshToken || (existingIdx >= 0 ? list[existingIdx].encryptedRefreshToken : void 0)
+      };
+      if (existingIdx >= 0) list[existingIdx] = summary;
+      else list.unshift(summary);
+      state.youtubeConnections = list;
+      recordYouTubeQuotaUsage(state, YOUTUBE_COST_CHANNELS_LIST);
+      await writeWorkspace(resolveMode2(req), state, ownerKey);
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.send(
+        '<!doctype html><html><body><script>if(window.opener){window.opener.postMessage({type:"realm:youtube-oauth-done",ok:true},"*");}window.close();</script><p>YouTube connected. You can close this window.</p></body></html>'
+      );
+    } catch (err) {
+      res.status(400).send(String(err?.message || "OAuth callback error").replace(/[<>&]/g, ""));
+    }
+  });
+  app.get("/api/publishing/youtube/sessions", async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const quota = normalizeYouTubeQuota(state);
+      const sanitized = sanitizeWorkspaceForClient(state);
+      const sessions = (sanitized.youtubePublishSessions || []).map((s) => {
+        const live = activeYouTubeUploads.get(s.id);
+        return live ? { ...s, ...live } : s;
+      });
+      res.json({
+        sessions,
+        quota,
+        connections: sanitized.youtubeConnections || []
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+  app.get("/api/publishing/youtube/sessions/:sessionId", async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const quota = normalizeYouTubeQuota(state);
+      const live = activeYouTubeUploads.get(req.params.sessionId);
+      const stored = (state.youtubePublishSessions || []).find((s) => s.id === req.params.sessionId);
+      const session = live || stored;
+      if (!session) return res.status(404).json({ error: "YouTube publish session not found." });
+      res.json({ session, quota });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+  const launchYouTubeUploadBackground = (params) => {
+    const { mode, ownerKey, session, videoDiskPath, thumbnailDiskPath, accessToken, connectionId } = params;
+    activeYouTubeUploads.set(session.id, { ...session });
+    void (async () => {
+      try {
+        const result = await executeYouTubeResumableUpload({
+          session,
+          videoDiskPath,
+          thumbnailDiskPath,
+          accessToken,
+          onProgress: (snap) => {
+            activeYouTubeUploads.set(session.id, { ...snap });
+          },
+          onQuotaUnits: async (units) => {
+            const latestState2 = await readWorkspace(mode, ownerKey);
+            recordYouTubeQuotaUsage(latestState2, units);
+            await writeWorkspace(mode, latestState2, ownerKey);
+          }
+        });
+        const latestState = await readWorkspace(mode, ownerKey);
+        const list = latestState.youtubePublishSessions || [];
+        const idx = list.findIndex((s) => s.id === session.id);
+        if (idx >= 0) list[idx] = { ...result.session };
+        else list.unshift({ ...result.session });
+        latestState.youtubePublishSessions = list;
+        const conn = (latestState.youtubeConnections || []).find((c) => c.id === connectionId);
+        if (conn) {
+          conn.uploadScopeGranted = true;
+          if (!conn.scopes.includes(YOUTUBE_SCOPE_UPLOAD)) {
+            conn.scopes.push(YOUTUBE_SCOPE_UPLOAD);
+          }
+          conn.status = "connected";
+          conn.lastCheckedAt = (/* @__PURE__ */ new Date()).toISOString();
+        }
+        if (result.session.status === "published" && result.session.youtubeVideoId) {
+          const matchedVid = latestState.videos.find((v) => v.id === result.session.videoId);
+          latestState.publishingDrafts.unshift({
+            id: `pub_${crypto9.randomUUID().slice(0, 8)}`,
+            videoId: result.session.videoId,
+            videoTitle: result.session.title,
+            thumbnailUrl: result.session.thumbnailUrl || matchedVid?.thumbnailUrl || "",
+            videoUrl: matchedVid?.videoUrl || "",
+            aspectRatio: matchedVid?.aspectRatio || "16:9",
+            platform: "YouTube",
+            caption: result.session.description || result.session.title,
+            hashtags: result.session.tags.map((t) => `#${t.replace(/^#/, "")}`),
+            scheduledFor: result.session.publishAt || result.session.publishedAt || (/* @__PURE__ */ new Date()).toISOString(),
+            approvalStatus: "approved",
+            publishStatus: "published",
+            receiptId: result.session.youtubeVideoId,
+            receiptConfirmedAt: result.session.publishedAt,
+            statusNote: result.thumbnailWarning || `Uploaded to YouTube (${result.session.visibility}) \xB7 ${result.session.youtubeWatchUrl}`
+          });
+          appendAuditLog(latestState, {
+            actor: latestState.twin.personality.creatorName || "Creator",
+            category: "publishing",
+            action: "Published Video to YouTube",
+            detail: `${result.session.title} -> ${result.session.youtubeWatchUrl} (${result.session.visibility})`
+          });
+        }
+        await writeWorkspace(mode, latestState, ownerKey);
+        activeYouTubeUploads.set(session.id, { ...result.session });
+      } catch (err) {
+        session.status = "failed";
+        session.error = err?.message || "YouTube upload failed.";
+        session.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        activeYouTubeUploads.set(session.id, { ...session });
+        const latestState = await readWorkspace(mode, ownerKey).catch(() => null);
+        if (latestState) {
+          const list = latestState.youtubePublishSessions || [];
+          const idx = list.findIndex((s) => s.id === session.id);
+          if (idx >= 0) list[idx] = { ...session };
+          else list.unshift({ ...session });
+          latestState.youtubePublishSessions = list;
+          const conn = (latestState.youtubeConnections || []).find((c) => c.id === connectionId);
+          if (conn && err instanceof YouTubeApiError) {
+            if (err.code === "TOKEN_EXPIRED") conn.status = "expired";
+            if (err.code === "PERMISSION_REVOKED") conn.status = "revoked";
+          }
+          appendAuditLog(latestState, {
+            actor: latestState.twin.personality.creatorName || "Creator",
+            category: "publishing",
+            action: "YouTube Upload Failed",
+            detail: `${session.title}: ${session.error}`
+          });
+          await writeWorkspace(mode, latestState, ownerKey);
+        }
+      }
+    })();
+  };
+  app.post("/api/publishing/youtube/upload", async (req, res) => {
+    try {
+      const { mode, ownerKey, state } = await readReqWorkspace(req);
+      const validated = await validateYouTubePublishInput({
+        state,
+        body: req.body || {},
+        resolveVideoDiskPath: resolveLocalAssetPath,
+        resolveCoverDiskPath: resolveLocalAssetPath
+      });
+      const existing = (state.youtubePublishSessions || []).find(
+        (s) => s.idempotencyKey === validated.idempotencyKey
+      );
+      if (existing) {
+        const liveExisting = activeYouTubeUploads.get(existing.id) || existing;
+        if (liveExisting.status === "published" || liveExisting.status === "uploading" || liveExisting.status === "reconciling") {
+          return res.json({
+            duplicatePrevented: true,
+            session: liveExisting,
+            quota: normalizeYouTubeQuota(state),
+            workspace: sanitizeWorkspaceForClient(state)
+          });
+        }
+      }
+      const accessToken = await resolveYouTubeAccessToken(req, validated.connection);
+      if (!accessToken) {
+        return res.status(401).json({
+          code: "UPLOAD_AUTH_REQUIRED",
+          error: "YouTube upload permission is required. Approve upload access in the Google popup."
+        });
+      }
+      const quotaCheck = ensureYouTubeQuotaAvailable(state, YOUTUBE_COST_VIDEOS_INSERT);
+      if (!quotaCheck.ok) {
+        return res.status(429).json({ error: quotaCheck.error });
+      }
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const session = {
+        id: `ytp_${crypto9.randomUUID().slice(0, 10)}`,
+        idempotencyKey: validated.idempotencyKey,
+        videoId: validated.video.id,
+        channelId: validated.connection.channelId,
+        channelTitle: validated.connection.channelTitle,
+        title: validated.title,
+        description: validated.description,
+        tags: validated.tags,
+        categoryId: validated.categoryId,
+        visibility: validated.visibility,
+        madeForKids: validated.madeForKids,
+        publishAt: validated.publishAt,
+        thumbnailUrl: validated.thumbnailUrl,
+        qcPassedAtCreation: true,
+        status: "pending",
+        progressPct: 0,
+        bytesUploaded: 0,
+        totalBytes: validated.totalBytes,
+        quotaUnitsEstimated: 0,
+        createdAt: now,
+        updatedAt: now
+      };
+      state.youtubePublishSessions = [session, ...state.youtubePublishSessions || []].slice(0, 60);
+      const saved = await writeReqWorkspace(req, state);
+      launchYouTubeUploadBackground({
+        mode,
+        ownerKey,
+        session,
+        videoDiskPath: validated.videoDiskPath,
+        thumbnailDiskPath: validated.thumbnailDiskPath,
+        accessToken,
+        connectionId: validated.connection.id
+      });
+      res.status(202).json({
+        session,
+        quota: normalizeYouTubeQuota(saved),
+        workspace: saved
+      });
+    } catch (err) {
+      const statusCode = err instanceof YouTubeApiError ? err.statusCode : 500;
+      res.status(statusCode).json({ error: err.message || "Failed to start YouTube upload." });
+    }
+  });
+  app.post("/api/publishing/youtube/retry/:sessionId", async (req, res) => {
+    try {
+      const { mode, ownerKey, state } = await readReqWorkspace(req);
+      const session = (state.youtubePublishSessions || []).find((s) => s.id === req.params.sessionId);
+      if (!session) {
+        return res.status(404).json({ error: "YouTube publish session not found." });
+      }
+      const liveSession = activeYouTubeUploads.get(session.id) || session;
+      if (liveSession.status === "published" && liveSession.youtubeVideoId) {
+        return res.json({
+          duplicatePrevented: true,
+          session: liveSession,
+          quota: normalizeYouTubeQuota(state),
+          workspace: sanitizeWorkspaceForClient(state)
+        });
+      }
+      if (liveSession.status === "uploading" || liveSession.status === "reconciling") {
+        return res.json({
+          duplicatePrevented: true,
+          session: liveSession,
+          quota: normalizeYouTubeQuota(state),
+          workspace: sanitizeWorkspaceForClient(state)
+        });
+      }
+      const video = state.videos.find((v) => v.id === session.videoId);
+      if (!video || !video.qualityValidation?.passed) {
+        return res.status(400).json({
+          error: "Target video must exist and hold a verified QC PASS status before retrying YouTube upload."
+        });
+      }
+      const videoDiskPath = resolveLocalAssetPath(video.videoUrl);
+      if (!videoDiskPath) {
+        return res.status(404).json({ error: "Video MP4 file missing on disk." });
+      }
+      const connection = (state.youtubeConnections || []).find((c) => c.channelId === session.channelId);
+      if (!connection) {
+        return res.status(400).json({ error: "Connected YouTube channel was removed. Connect the channel again." });
+      }
+      const accessToken = await resolveYouTubeAccessToken(req, connection);
+      if (!accessToken) {
+        return res.status(401).json({
+          code: "UPLOAD_AUTH_REQUIRED",
+          error: "Google upload permission session expired. Re-authorize in the popup to retry safely."
+        });
+      }
+      if (!session.resumableUploadUri) {
+        const quotaCheck = ensureYouTubeQuotaAvailable(state, YOUTUBE_COST_VIDEOS_INSERT);
+        if (!quotaCheck.ok) return res.status(429).json({ error: quotaCheck.error });
+      }
+      session.status = "reconciling";
+      session.error = void 0;
+      session.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      const saved = await writeReqWorkspace(req, state);
+      launchYouTubeUploadBackground({
+        mode,
+        ownerKey,
+        session: structuredClone(session),
+        videoDiskPath,
+        thumbnailDiskPath: resolveLocalAssetPath(session.thumbnailUrl || video.thumbnailUrl) || void 0,
+        accessToken,
+        connectionId: connection.id
+      });
+      res.status(202).json({
+        session,
+        quota: normalizeYouTubeQuota(saved),
+        workspace: saved
+      });
+    } catch (err) {
+      const statusCode = err instanceof YouTubeApiError ? err.statusCode : 500;
+      res.status(statusCode).json({ error: err.message || "Failed to retry YouTube upload." });
+    }
+  });
   app.post("/api/analytics/log", async (req, res) => {
     try {
       const { state } = await readReqWorkspace(req);
@@ -9196,7 +11794,7 @@ ${draft.hashtags.join(" ")}`.trim();
       const saves = Math.max(0, Number(b.saves) || 0);
       const engagementRate = views > 0 ? Number(((shares + comments + saves) / views * 100).toFixed(2)) : 0;
       state.analytics.unshift({
-        id: `an_${crypto7.randomUUID().slice(0, 8)}`,
+        id: `an_${crypto9.randomUUID().slice(0, 8)}`,
         videoId: String(b.videoId || ""),
         title: String(b.title || "Logged Video"),
         platform: b.platform || "Instagram Reels",
@@ -9262,36 +11860,64 @@ ${draft.hashtags.join(" ")}`.trim();
       const { state } = await readReqWorkspace(req);
       const item = state.integrations.find((i) => i.id === req.params.id);
       if (!item) return res.status(404).json({ error: "Integration not found." });
-      if (typeof req.body.endpointUrl === "string") {
-        item.endpointUrl = req.body.endpointUrl.trim();
+      if (typeof req.body.endpointUrl === "string" && !INTERNAL_CONNECTOR_IDS.has(item.id)) {
+        const cleanEndpoint = req.body.endpointUrl.trim();
+        if (cleanEndpoint) {
+          try {
+            await validateSafeOutboundUrl(cleanEndpoint, { skipDnsCheck: true });
+          } catch (urlErr) {
+            return res.status(400).json({ error: urlErr.message || "Invalid external endpoint URL." });
+          }
+        }
+        item.endpointUrl = cleanEndpoint;
       }
-      if (typeof req.body.httpMethod === "string") {
+      if (typeof req.body.httpMethod === "string" && ["POST", "PUT", "PATCH", "GET"].includes(req.body.httpMethod)) {
         item.httpMethod = req.body.httpMethod;
       }
-      if (typeof req.body.authType === "string") {
+      if (typeof req.body.authType === "string" && ["none", "bearer", "header_key", "query_token", "basic"].includes(req.body.authType)) {
         item.authType = req.body.authType;
       }
       if (typeof req.body.authHeaderName === "string") {
-        item.authHeaderName = req.body.authHeaderName.trim();
+        item.authHeaderName = req.body.authHeaderName.trim().slice(0, 80);
       }
-      if (typeof req.body.apiToken === "string") {
-        item.apiToken = req.body.apiToken.trim();
+      if (req.body.clearApiToken === true) {
+        item.apiToken = "";
+      } else if (typeof req.body.apiToken === "string") {
+        const trimmedTok = req.body.apiToken.trim();
+        if (trimmedTok && !trimmedTok.startsWith("\u2022\u2022\u2022\u2022")) {
+          if (trimmedTok.length > 1024) {
+            return res.status(400).json({ error: "API token exceeds maximum allowed length." });
+          }
+          item.apiToken = trimmedTok;
+        }
       }
       if (typeof req.body.accountId === "string") {
-        item.accountId = req.body.accountId.trim();
+        const cleanAcc = req.body.accountId.trim();
+        if (cleanAcc && !META_ID_REGEX.test(cleanAcc)) {
+          return res.status(400).json({ error: "Account ID contains invalid characters." });
+        }
+        item.accountId = cleanAcc;
       }
       if (typeof req.body.publicMediaBaseUrl === "string") {
-        item.publicMediaBaseUrl = req.body.publicMediaBaseUrl.trim();
+        const cleanBase = req.body.publicMediaBaseUrl.trim();
+        if (cleanBase) {
+          try {
+            await validateSafeOutboundUrl(cleanBase, { skipDnsCheck: true });
+          } catch (baseErr) {
+            return res.status(400).json({ error: baseErr.message || "Invalid Public Media Base URL." });
+          }
+        }
+        item.publicMediaBaseUrl = cleanBase;
       }
       if (typeof req.body.customHeadersJson === "string") {
-        item.customHeadersJson = req.body.customHeadersJson;
+        item.customHeadersJson = req.body.customHeadersJson.slice(0, 4e3);
       }
       if (typeof req.body.payloadTemplateJson === "string") {
-        item.payloadTemplateJson = req.body.payloadTemplateJson;
+        item.payloadTemplateJson = req.body.payloadTemplateJson.slice(0, 8e3);
       }
       if (item.nodeKind === "instagram_graph" || item.nodeKind === "facebook_graph") {
         item.configured = Boolean(item.accountId && item.apiToken);
-      } else {
+      } else if (!INTERNAL_CONNECTOR_IDS.has(item.id)) {
         item.configured = Boolean(item.endpointUrl);
       }
       item.status = item.configured ? "connected" : "unconfigured";
@@ -9341,17 +11967,17 @@ ${draft.hashtags.join(" ")}`.trim();
           testedAt: now
         };
       } else if (item.id === "instagram_direct") {
-        if (!item.accountId || !item.apiToken) {
+        if (!item.accountId || !item.apiToken || !META_ID_REGEX.test(item.accountId)) {
           item.status = "unconfigured";
           item.lastTestResult = {
             ok: false,
-            message: "Enter both IG Business Account ID and Meta Graph Access Token first.",
+            message: "Enter a valid IG Business Account ID and Meta Graph Access Token first.",
             testedAt: now
           };
         } else {
           try {
             const url = `https://graph.facebook.com/v21.0/${encodeURIComponent(item.accountId)}?fields=id,username,name&access_token=${encodeURIComponent(item.apiToken)}`;
-            const resp = await fetch(url, { signal: AbortSignal.timeout(8e3) });
+            const resp = await safeOutboundFetch(url, {}, { requireHttps: true, timeoutMs: 8e3, maxRedirects: 1 });
             const bodyText = await resp.text();
             item.status = resp.ok ? "connected" : "unreachable";
             item.lastTestResult = {
@@ -9371,17 +11997,17 @@ ${draft.hashtags.join(" ")}`.trim();
           }
         }
       } else if (item.id === "facebook_direct") {
-        if (!item.accountId || !item.apiToken) {
+        if (!item.accountId || !item.apiToken || !META_ID_REGEX.test(item.accountId)) {
           item.status = "unconfigured";
           item.lastTestResult = {
             ok: false,
-            message: "Enter both Facebook Page ID and Page Access Token first.",
+            message: "Enter a valid Facebook Page ID and Page Access Token first.",
             testedAt: now
           };
         } else {
           try {
             const url = `https://graph.facebook.com/v21.0/${encodeURIComponent(item.accountId)}?fields=id,name&access_token=${encodeURIComponent(item.apiToken)}`;
-            const resp = await fetch(url, { signal: AbortSignal.timeout(8e3) });
+            const resp = await safeOutboundFetch(url, {}, { requireHttps: true, timeoutMs: 8e3, maxRedirects: 1 });
             const bodyText = await resp.text();
             item.status = resp.ok ? "connected" : "unreachable";
             item.lastTestResult = {
@@ -9422,12 +12048,15 @@ ${draft.hashtags.join(" ")}`.trim();
         };
         const body = method === "GET" ? void 0 : renderHttpNodePayload(item.payloadTemplateJson, testVars);
         try {
-          const resp = await fetch(url, {
-            method,
-            headers,
-            body,
-            signal: AbortSignal.timeout(8e3)
-          });
+          const resp = await safeOutboundFetch(
+            url,
+            {
+              method,
+              headers,
+              body
+            },
+            { timeoutMs: 8e3, maxRedirects: 2 }
+          );
           const respText = await resp.text().catch(() => "");
           item.status = resp.ok ? "connected" : resp.status < 500 ? "reachable" : "unreachable";
           item.lastTestResult = {
@@ -9457,7 +12086,11 @@ ${draft.hashtags.join(" ")}`.trim();
           };
         } else {
           try {
-            const resp = await fetch(url, { method: "HEAD", headers, signal: AbortSignal.timeout(6e3) });
+            const resp = await safeOutboundFetch(
+              url,
+              { method: "HEAD", headers },
+              { timeoutMs: 6e3, maxRedirects: 2 }
+            );
             item.status = resp.ok || resp.status < 500 ? "connected" : "unreachable";
             item.lastTestResult = {
               ok: resp.ok || resp.status < 500,
@@ -9476,7 +12109,11 @@ ${draft.hashtags.join(" ")}`.trim();
         }
       } else {
         try {
-          const resp = await fetch(item.endpointUrl, { method: "HEAD", signal: AbortSignal.timeout(6e3) });
+          const resp = await safeOutboundFetch(
+            item.endpointUrl,
+            { method: "HEAD" },
+            { timeoutMs: 6e3, maxRedirects: 2 }
+          );
           item.status = resp.ok || resp.status < 500 ? "reachable" : "unreachable";
           item.lastTestResult = {
             ok: resp.ok || resp.status < 500,
@@ -9501,7 +12138,41 @@ ${draft.hashtags.join(" ")}`.trim();
   app.put("/api/settings", async (req, res) => {
     try {
       const { state } = await readReqWorkspace(req);
-      state.settings = { ...state.settings, ...req.body };
+      const b = req.body || {};
+      const cur = state.settings;
+      let validatedFeeds = cur.rssFeeds;
+      if (Array.isArray(b.rssFeeds)) {
+        const nextFeeds = [];
+        for (const rawFeed of b.rssFeeds.slice(0, 25)) {
+          if (!rawFeed || typeof rawFeed !== "object") continue;
+          const url = String(rawFeed.url || "").trim();
+          if (!url) continue;
+          try {
+            await validateSafeOutboundUrl(url, { skipDnsCheck: true });
+          } catch (feedErr) {
+            return res.status(400).json({ error: `Invalid RSS feed URL: ${feedErr.message}` });
+          }
+          nextFeeds.push({
+            id: String(rawFeed.id || `rss_${crypto9.randomUUID().slice(0, 6)}`).slice(0, 60),
+            name: String(rawFeed.name || "RSS Feed").slice(0, 120),
+            url,
+            defaultCategory: rawFeed.defaultCategory || "Rising",
+            enabled: Boolean(rawFeed.enabled)
+          });
+        }
+        validatedFeeds = nextFeeds;
+      }
+      state.settings = {
+        ...cur,
+        monthlyBudgetCapUsd: typeof b.monthlyBudgetCapUsd === "number" && Number.isFinite(b.monthlyBudgetCapUsd) ? Math.max(1, Math.min(1e4, b.monthlyBudgetCapUsd)) : cur.monthlyBudgetCapUsd,
+        requireExplicitPaidApproval: typeof b.requireExplicitPaidApproval === "boolean" ? b.requireExplicitPaidApproval : cur.requireExplicitPaidApproval,
+        defaultQualityTier: ["local_free", "balanced", "premium"].includes(b.defaultQualityTier) ? b.defaultQualityTier : cur.defaultQualityTier,
+        aiDisclosureDefault: typeof b.aiDisclosureDefault === "boolean" ? b.aiDisclosureDefault : cur.aiDisclosureDefault,
+        watermarkText: typeof b.watermarkText === "string" ? b.watermarkText.slice(0, 120) : cur.watermarkText,
+        sessionLockEnabled: typeof b.sessionLockEnabled === "boolean" ? b.sessionLockEnabled : cur.sessionLockEnabled,
+        creatorEmail: typeof b.creatorEmail === "string" ? b.creatorEmail.trim().slice(0, 160) : cur.creatorEmail,
+        rssFeeds: validatedFeeds
+      };
       res.json(await writeReqWorkspace(req, state));
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -9511,7 +12182,7 @@ ${draft.hashtags.join(" ")}`.trim();
     try {
       const { mode, state } = await readReqWorkspace(req);
       res.setHeader("Content-Disposition", `attachment; filename="twinforge_${mode}_export.json"`);
-      res.json(state);
+      res.json(sanitizeWorkspaceForClient(state));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -9536,7 +12207,7 @@ ${draft.hashtags.join(" ")}`.trim();
         personalGeminiMaskedKey: personalGemini.maskedKey
       });
       applyAccountStateToWorkspace(fresh, personalGemini);
-      res.json(fresh);
+      res.json(sanitizeWorkspaceForClient(fresh));
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -9555,10 +12226,10 @@ ${draft.hashtags.join(" ")}`.trim();
     });
     app.use(viteServer.middlewares);
   } else {
-    const distPath = path11.resolve(process.cwd(), "dist");
+    const distPath = path12.resolve(process.cwd(), "dist");
     app.use(express2.static(distPath));
     app.get("*", (_req, res) => {
-      res.sendFile(path11.join(distPath, "index.html"));
+      res.sendFile(path12.join(distPath, "index.html"));
     });
   }
   const port = Number(process.env.PORT) || 3e3;

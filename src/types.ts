@@ -3,6 +3,7 @@ export type WorkspaceMode = 'demo' | 'live';
 export type NavSection =
   | 'overview'
   | 'twin'
+  | 'guide'
   | 'trends'
   | 'intelligence'
   | 'studio'
@@ -98,6 +99,58 @@ export interface TwinReadiness {
   consentVerified: boolean;
   missingItems: string[];
   externalModelStatus: 'not_trained' | 'provider_pending' | 'local_ready';
+}
+
+export type AssetCategory =
+  | 'face_photo'
+  | 'reference_video'
+  | 'voice_sample'
+  | 'cloned_voice_profile'
+  | 'avatar_preset'
+  | 'background_plate'
+  | 'stock_video'
+  | 'stock_image'
+  | 'music_track'
+  | 'sound_effect'
+  | 'brand_logo'
+  | 'watermark_badge'
+  | 'rendered_video'
+  | 'thumbnail'
+  | 'caption_template';
+
+export type AssetProvenanceSource =
+  | 'user_upload'
+  | 'stock_pexels'
+  | 'stock_pixabay'
+  | 'studio_render'
+  | 'system_preset';
+
+export interface UnifiedAssetRecord {
+  id: string;
+  category: AssetCategory;
+  title: string;
+  url: string;
+  mimeType: string;
+  filename: string;
+  sizeBytes: number;
+  sha256: string;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  language?: TwinLanguage;
+  faceCategory?: FaceCategory;
+  ownerName: string;
+  sourceType: AssetProvenanceSource;
+  sourceUrl?: string;
+  licenseLabel: string;
+  commercialUsePermitted: boolean;
+  attributionRequired: boolean;
+  attributionText?: string;
+  consentAttested: boolean;
+  usedInVideoIds: string[];
+  linkedTwinId?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface TwinProfile {
@@ -650,7 +703,7 @@ export interface PublishingDraft {
   thumbnailUrl: string;
   videoUrl: string;
   aspectRatio: '9:16' | '1:1' | '16:9';
-  platform: 'Instagram Reels' | 'TikTok' | 'Facebook Reels';
+  platform: 'YouTube' | 'Instagram Reels' | 'TikTok' | 'Facebook Reels';
   caption: string;
   hashtags: string[];
   scheduledFor: string;
@@ -665,7 +718,7 @@ export interface AnalyticsRecord {
   id: string;
   videoId: string;
   title: string;
-  platform: 'Instagram Reels' | 'TikTok' | 'Facebook Reels';
+  platform: 'YouTube' | 'Instagram Reels' | 'TikTok' | 'Facebook Reels';
   format: VideoFormatType;
   language: TwinLanguage;
   hookType: string;
@@ -705,6 +758,8 @@ export interface IntegrationConnector {
   authType?: ConnectorAuthType;
   authHeaderName?: string;
   apiToken?: string;
+  hasApiToken?: boolean;
+  maskedApiToken?: string;
   accountId?: string;
   publicMediaBaseUrl?: string;
   customHeadersJson?: string;
@@ -748,9 +803,57 @@ export interface StudioSettings {
   rssFeeds: RssFeedSource[];
 }
 
+export type YouTubeVisibility = 'private' | 'unlisted' | 'public';
+
+export interface YouTubeConnectionSummary {
+  id: string;
+  channelId: string;
+  channelTitle: string;
+  channelHandle?: string;
+  thumbnailUrl?: string;
+  googleAccountEmail?: string;
+  authMode: 'hybrid_popup' | 'backend_oauth';
+  status: 'connected' | 'expired' | 'revoked' | 'disconnected';
+  scopes: string[];
+  uploadScopeGranted: boolean;
+  lastCheckedAt: string | null;
+  connectedAt: string;
+  encryptedRefreshToken?: string;
+}
+
+export interface YouTubePublishSession {
+  id: string;
+  idempotencyKey: string;
+  videoId: string;
+  channelId: string;
+  channelTitle: string;
+  title: string;
+  description: string;
+  tags: string[];
+  categoryId: string;
+  visibility: YouTubeVisibility;
+  madeForKids: boolean;
+  publishAt?: string;
+  thumbnailUrl?: string;
+  qcPassedAtCreation: boolean;
+  status: 'pending' | 'uploading' | 'reconciling' | 'published' | 'failed';
+  progressPct: number;
+  bytesUploaded: number;
+  totalBytes: number;
+  resumableUploadUri?: string;
+  youtubeVideoId?: string;
+  youtubeWatchUrl?: string;
+  error?: string;
+  quotaUnitsEstimated: number;
+  createdAt: string;
+  updatedAt: string;
+  publishedAt?: string;
+}
+
 export interface WorkspaceState {
   mode: WorkspaceMode;
   twin: TwinProfile;
+  assets?: UnifiedAssetRecord[];
   trends: TrendItem[];
   onlineIdeas?: OnlineViralIdea[];
   scripts: ContentScriptPack[];
@@ -759,6 +862,9 @@ export interface WorkspaceState {
   benchmarks: ProviderBenchmark[];
   automationJobs: AutomationJob[];
   publishingDrafts: PublishingDraft[];
+  youtubeConnections?: YouTubeConnectionSummary[];
+  youtubePublishSessions?: YouTubePublishSession[];
+  youtubeQuotaDailyUsed?: { dateUtc: string; units: number };
   analytics: AnalyticsRecord[];
   integrations: IntegrationConnector[];
   auditLogs: AuditLogEntry[];

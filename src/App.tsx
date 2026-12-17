@@ -23,6 +23,7 @@ import {
   IntegrationsView,
   SettingsView,
 } from './components/IntegrationsAndSettingsViews';
+import { UserGuideView } from './components/UserGuideView';
 
 export default function App() {
   const [mode, setMode] = useState<WorkspaceMode>('demo');
@@ -151,7 +152,27 @@ export default function App() {
         )}
 
         {activeSection === 'twin' && (
-          <DigitalTwinView workspace={workspace} mode={mode} onUpdateWorkspace={setWorkspace} />
+          <DigitalTwinView
+            workspace={workspace}
+            mode={mode}
+            onUpdateWorkspace={setWorkspace}
+            onOpenGuide={() => setActiveSection('guide')}
+          />
+        )}
+
+        {activeSection === 'guide' && (
+          <UserGuideView
+            workspace={workspace}
+            mode={mode}
+            onNavigate={setActiveSection}
+            onChangeMode={(m) => {
+              setMode(m);
+              setPreselectedTrendId(undefined);
+              setPreselectedScriptId(undefined);
+              setPreselectedVideoId(undefined);
+            }}
+            onOpenAccountAuth={() => setShowAccountAuth(true)}
+          />
         )}
 
         {activeSection === 'trends' && (

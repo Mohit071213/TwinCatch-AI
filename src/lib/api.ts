@@ -4,6 +4,9 @@ import type {
   PublicUserAccount,
   WorkspaceMode,
   WorkspaceState,
+  YouTubeConnectionSummary,
+  YouTubePublishSession,
+  YouTubeVisibility,
 } from '../types';
 
 const SESSION_STORAGE_KEY = 'twinforge_tester_session_id';
@@ -108,15 +111,11 @@ export async function apiRequest<T = WorkspaceState>(
 export async function getAuthMe(mode: WorkspaceMode): Promise<{
   authenticated: boolean;
   user: PublicUserAccount | null;
-  bearerToken: string | null;
 }> {
-  const data = await apiRequest<{
+  return apiRequest<{
     authenticated: boolean;
     user: PublicUserAccount | null;
-    bearerToken: string | null;
   }>('/api/auth/me', mode);
-  setAuthBearerToken(data.bearerToken || '');
-  return data;
 }
 
 export async function registerAccount(
@@ -191,6 +190,179 @@ export async function testPersonalGeminiKey(
       body: JSON.stringify({ apiKey: apiKey || '' }),
     }
   );
+}
+
+export interface YouTubeQuotaStatus {
+  dateUtc: string;
+  units: number;
+  limit: number;
+  remaining: number;
+  uploadsRemainingApprox: number;
+}
+
+export interface YouTubeSetupGuide {
+  freeQuotaDailyLimit: number;
+  uploadUnitCost: number;
+  thumbnailUnitCost: number;
+  channelCheckUnitCost: number;
+  steps: Array<{ title: string; detail: string }>;
+}
+
+export async function getYouTubeIntegrationStatus(mode: WorkspaceMode): Promise<{
+  connections: YouTubeConnectionSummary[];
+  quota: YouTubeQuotaStatus;
+  backendOAuthEnabled: boolean;
+  setupGuide: YouTubeSetupGuide;
+}> {
+  return apiRequest('/api/integrations/youtube/status', mode);
+}
+
+export async function connectYouTubeWithToken(
+  mode: WorkspaceMode,
+  params: { accessToken: string; scopes: string[]; googleAccountEmail?: string }
+): Promise<{
+  connection: YouTubeConnectionSummary;
+  quota: YouTubeQuotaStatus;
+  workspace: WorkspaceState;
+}> {
+  return apiRequest('/api/integrations/youtube/connect', mode, {
+    method: 'POST',
+    headers: {
+      'x-google-access-token': params.accessToken,
+    },
+    body: JSON.stringify({
+      scopes: params.scopes,
+      googleAccountEmail: params.googleAccountEmail,
+    }),
+  });
+}
+
+export async function checkYouTubeConnection(
+  mode: WorkspaceMode,
+  connectionId: string,
+  accessToken?: string
+): Promise<{
+  ok: boolean;
+  message?: string;
+  error?: string;
+  connection: YouTubeConnectionSummary;
+  quota?: YouTubeQuotaStatus;
+  workspace: WorkspaceState;
+}> {
+  const headers: Record<string, string> = {};
+  if (accessToken) headers['x-google-access-token'] = accessToken;
+  return apiRequest(`/api/integrations/youtube/check/${encodeURIComponent(connectionId)}`, mode, {
+    method: 'POST',
+    headers,
+  });
+}
+
+export async function disconnectYouTubeConnection(
+  mode: WorkspaceMode,
+  connectionId: string,
+  accessToken?: string
+): Promise<{ ok: boolean; quota: YouTubeQuotaStatus; workspace: WorkspaceState }> {
+  const headers: Record<string, string> = {};
+  if (accessToken) headers['x-google-access-token'] = accessToken;
+  return apiRequest(`/api/integrations/youtube/disconnect/${encodeURIComponent(connectionId)}`, mode, {
+    method: 'POST',
+    headers,
+  });
+}
+
+export async function runVideoQualityCheck(
+  mode: WorkspaceMode,
+  videoId: string
+): Promise<{ qualityValidation: any; video: any; workspace: WorkspaceState }> {
+  return apiRequest(`/api/library/${encodeURIComponent(videoId)}/qc`, mode, {
+    method: 'POST',
+  });
+}
+
+export async function startYouTubeUpload(
+  mode: WorkspaceMode,
+  payload: {
+    videoId: string;
+    channelId: string;
+    title: string;
+    description: string;
+    tags: string[];
+    categoryId: string;
+    visibility: YouTubeVisibility;
+    madeForKids: boolean;
+    publishAt?: string;
+    thumbnailUrl?: string;
+    explicitUserConfirmation: boolean;
+    idempotencyKey: string;
+  },
+  accessToken?: string
+): Promise<{
+  duplicatePrevented?: boolean;
+  session: YouTubePublishSession;
+  quota: YouTubeQuotaStatus;
+  workspace: WorkspaceState;
+}> {
+  const headers: Record<string, string> = {};
+  if (accessToken) headers['x-google-access-token'] = accessToken;
+  return apiRequest('/api/publishing/youtube/upload', mode, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function retryYouTubeUpload(
+  mode: WorkspaceMode,
+  sessionId: string,
+  accessToken?: string
+): Promise<{
+  duplicatePrevented?: boolean;
+  session: YouTubePublishSession;
+  quota: YouTubeQuotaStatus;
+  workspace: WorkspaceState;
+}> {
+  const headers: Record<string, string> = {};
+  if (accessToken) headers['x-google-access-token'] = accessToken;
+  return apiRequest(`/api/publishing/youtube/retry/${encodeURIComponent(sessionId)}`, mode, {
+    method: 'POST',
+    headers,
+  });
+}
+
+export async function getYouTubeUploadSession(
+  mode: WorkspaceMode,
+  sessionId: string
+): Promise<{ session: YouTubePublishSession; quota: YouTubeQuotaStatus }> {
+  return apiRequest(`/api/publishing/youtube/sessions/${encodeURIComponent(sessionId)}`, mode);
+}
+
+export function safeExternalHref(rawUrl: string | null | undefined): string | undefined {
+  if (!rawUrl || typeof rawUrl !== 'string') return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function downloadWorkspaceExport(mode: WorkspaceMode): Promise<void> {
+  const data = await apiRequest<WorkspaceState>('/api/settings/export', mode, { method: 'GET' });
+  const jsonText = JSON.stringify(data, null, 2);
+  const blob = new Blob([jsonText], { type: 'application/json' });
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = `twinforge_${mode}_export.json`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(objectUrl);
 }
 
 export function formatCurrency(usd: number): string {

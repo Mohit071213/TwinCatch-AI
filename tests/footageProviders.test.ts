@@ -274,3 +274,143 @@ test('downloadAndCacheFootageClip validates MP4 with ffprobe and serves cache hi
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('prefers fast 720p Pexels clip over 4K, aborts hung body stream cleanly, and handles concurrent cache writes safely', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tc-fast-dl-'));
+  const cacheDir = path.join(tmpDir, 'cache');
+  const sampleA = path.join(tmpDir, 'a.mp4');
+  const sampleB = path.join(tmpDir, 'b.mp4');
+
+  await execFileAsync(
+    'ffmpeg',
+    ['-y', '-f', 'lavfi', '-i', 'testsrc=duration=1.5:size=720x1280:rate=30', '-pix_fmt', 'yuv420p', sampleA],
+    { timeout: 15000 }
+  );
+  await execFileAsync(
+    'ffmpeg',
+    ['-y', '-f', 'lavfi', '-i', 'testsrc2=duration=1.5:size=720x1280:rate=30', '-pix_fmt', 'yuv420p', sampleB],
+    { timeout: 15000 }
+  );
+  const bytesA = await fs.readFile(sampleA);
+  const bytesB = await fs.readFile(sampleB);
+
+  try {
+    // 1. Safe CDN edge domain allowlisted while private/http remain blocked
+    const edgeOk = await validateExternalFootageUrl(
+      'https://d123abc.cloudfront.net/pexels/720p.mp4',
+      'media',
+      { skipDnsCheck: true }
+    );
+    assert.equal(edgeOk.hostname, 'd123abc.cloudfront.net');
+
+    // 2. Pexels selection prefers lightweight 720p over heavy 4K/1080p
+    const pexelsRes = await searchPexelsVideos({
+      query: 'city skyline',
+      aspectRatio: '9:16',
+      apiKey: 'test_key',
+      skipDnsCheck: true,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            videos: [
+              {
+                id: 5001,
+                width: 2160,
+                height: 3840,
+                duration: 8,
+                url: 'https://www.pexels.com/video/city-skyline-5001/',
+                user: { name: 'Creator 5001' },
+                video_files: [
+                  {
+                    id: 1,
+                    quality: 'uhd',
+                    file_type: 'video/mp4',
+                    width: 2160,
+                    height: 3840,
+                    link: 'https://videos.pexels.com/video-files/5001/uhd.mp4',
+                  },
+                  {
+                    id: 2,
+                    quality: 'hd',
+                    file_type: 'video/mp4',
+                    width: 1080,
+                    height: 1920,
+                    link: 'https://videos.pexels.com/video-files/5001/1080p.mp4',
+                  },
+                  {
+                    id: 3,
+                    quality: 'hd',
+                    file_type: 'video/mp4',
+                    width: 720,
+                    height: 1280,
+                    link: 'https://videos.pexels.com/video-files/5001/720p.mp4',
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200 }
+        ),
+    });
+    assert.equal(pexelsRes.candidates[0]?.width, 720);
+    assert.equal(pexelsRes.candidates[0]?.height, 1280);
+
+    // 3. Stalled body stream aborts strictly within timeoutMs instead of hanging
+    const hungCandidate = {
+      ...pexelsRes.candidates[0],
+      id: 'pexels_hung_5002',
+      downloadUrl: 'https://videos.pexels.com/video-files/5002/hung.mp4',
+    };
+    const t0 = Date.now();
+    await assert.rejects(() =>
+      downloadAndCacheFootageClip({
+        candidate: hungCandidate,
+        cacheRoot: cacheDir,
+        skipDnsCheck: true,
+        timeoutMs: 4000,
+        fetchFn: async (_url, init) => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array([0, 0, 0, 24]));
+              init?.signal?.addEventListener('abort', () => {
+                try {
+                  controller.error(new Error('Aborted'));
+                } catch {
+                  // ignore
+                }
+              });
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'content-type': 'video/mp4' },
+          });
+        },
+      })
+    );
+    const elapsedMs = Date.now() - t0;
+    assert.ok(elapsedMs < 11000, `Expected hung stream to abort quickly (<11s), took ${elapsedMs}ms`);
+
+    // 4. Concurrent downloads serialize cache index writes cleanly without ENOENT collisions
+    const candA = { ...pexelsRes.candidates[0], id: 'pexels_concurrent_a', downloadUrl: 'https://videos.pexels.com/video-files/a.mp4' };
+    const candB = { ...pexelsRes.candidates[0], id: 'pexels_concurrent_b', downloadUrl: 'https://videos.pexels.com/video-files/b.mp4' };
+    const [dlA, dlB] = await Promise.all([
+      downloadAndCacheFootageClip({
+        candidate: candA,
+        cacheRoot: cacheDir,
+        skipDnsCheck: true,
+        fetchFn: async () => new Response(bytesA, { status: 200 }),
+      }),
+      downloadAndCacheFootageClip({
+        candidate: candB,
+        cacheRoot: cacheDir,
+        skipDnsCheck: true,
+        fetchFn: async () => new Response(bytesB, { status: 200 }),
+      }),
+    ]);
+    assert.equal(dlA.width, 720);
+    assert.equal(dlB.width, 720);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

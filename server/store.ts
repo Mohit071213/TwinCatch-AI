@@ -2,15 +2,22 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
+  AssetCategory,
   AuditLogEntry,
   IntegrationConnector,
   ProviderBenchmark,
   RssFeedSource,
   TwinProfile,
   TwinReadiness,
+  UnifiedAssetRecord,
   WorkspaceMode,
   WorkspaceState,
 } from '../src/types.ts';
+import {
+  decryptSecretSafe,
+  encryptSecretValue,
+  isEncryptedSecret,
+} from './cryptoVault.ts';
 import { isGeminiConfigured, synthesizeGeminiSpeechWav } from './gemini.ts';
 import {
   MIN_VIDEO_DURATION_SEC,
@@ -29,6 +36,27 @@ export const DEMO_ASSETS_DIR = path.join(DATA_ROOT, 'demo-assets');
 
 const LIVE_DB_PATH = path.join(DATA_ROOT, 'live-workspace.json');
 const DEMO_DB_PATH = path.join(DATA_ROOT, 'demo-workspace.json');
+
+const workspaceWriteQueues = new Map<string, Promise<void>>();
+function serializeWorkspaceWrite<T>(targetPath: string, fn: () => Promise<T>): Promise<T> {
+  const prev = workspaceWriteQueues.get(targetPath) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  workspaceWriteQueues.set(
+    targetPath,
+    next.then(
+      () => undefined,
+      () => undefined
+    )
+  );
+  return next;
+}
+
+async function writeJsonAtomic(targetPath: string, payload: unknown): Promise<void> {
+  await fs.mkdir(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
+  await fs.rename(tmpPath, targetPath);
+}
 
 function resolveWorkspacePath(mode: WorkspaceMode, sessionId?: string | null): string {
   if (sessionId && /^[a-zA-Z0-9_-]{8,64}$/.test(sessionId)) {
@@ -662,7 +690,7 @@ function createInitialLiveState(geminiOk: boolean, ffmpegOk: boolean): Workspace
       aiDisclosureDefault: true,
       watermarkText: 'AI DIGITAL TWIN · AUTHORIZED LIKENESS',
       sessionLockEnabled: false,
-      creatorEmail: 'Samymehra071213@gmail.com',
+      creatorEmail: '',
       rssFeeds: defaultRssFeeds(),
     },
     capabilities: {
@@ -1099,7 +1127,7 @@ function createInitialDemoState(geminiOk: boolean, ffmpegOk: boolean): Workspace
       aiDisclosureDefault: true,
       watermarkText: 'AI DIGITAL TWIN · AUTHORIZED LIKENESS',
       sessionLockEnabled: false,
-      creatorEmail: 'Samymehra071213@gmail.com',
+      creatorEmail: 'demo-creator@example.com',
       rssFeeds: defaultRssFeeds(),
     },
     capabilities: {
@@ -1340,6 +1368,176 @@ async function preRenderDemoVideos(): Promise<void> {
   }
 }
 
+function inferAssetCategoryFromFace(cat: string, mime: string): AssetCategory {
+  if (cat === 'reference_video' || mime.startsWith('video/')) return 'reference_video';
+  return 'face_photo';
+}
+
+export function syncWorkspaceAssets(state: WorkspaceState): UnifiedAssetRecord[] {
+  const existing = Array.isArray(state.assets) ? [...state.assets] : [];
+  const byLinkedOrId = new Map<string, UnifiedAssetRecord>();
+  for (const item of existing) {
+    byLinkedOrId.set(item.linkedTwinId || item.id, item);
+  }
+
+  const owner = state.twin.personality.creatorName || (state.mode === 'demo' ? 'Demo Creator' : 'Creator');
+  const consentOk = Boolean(state.twin.consent?.attested);
+
+  for (const face of state.twin.faceAssets || []) {
+    const key = `face:${face.id}`;
+    if (!byLinkedOrId.has(key) && !byLinkedOrId.has(face.id)) {
+      const rec: UnifiedAssetRecord = {
+        id: `ast_${face.id}`,
+        linkedTwinId: key,
+        category: inferAssetCategoryFromFace(face.category, face.mimeType),
+        title: face.label,
+        url: face.url,
+        mimeType: face.mimeType,
+        filename: face.filename,
+        sizeBytes: face.sizeBytes,
+        sha256: `legacy_${face.id}`,
+        width: face.width,
+        height: face.height,
+        faceCategory: face.category,
+        ownerName: owner,
+        sourceType: 'user_upload',
+        licenseLabel: 'Creator Owned Biometric / Reference Asset',
+        commercialUsePermitted: true,
+        attributionRequired: false,
+        consentAttested: consentOk,
+        usedInVideoIds: [],
+        createdAt: face.uploadedAt,
+        updatedAt: face.uploadedAt,
+      };
+      byLinkedOrId.set(key, rec);
+    } else {
+      const cur = byLinkedOrId.get(key) || byLinkedOrId.get(face.id)!;
+      cur.consentAttested = consentOk;
+    }
+  }
+
+  for (const voice of state.twin.voiceSamples || []) {
+    const key = `voice:${voice.id}`;
+    if (!byLinkedOrId.has(key) && !byLinkedOrId.has(voice.id)) {
+      const rec: UnifiedAssetRecord = {
+        id: `ast_${voice.id}`,
+        linkedTwinId: key,
+        category: 'voice_sample',
+        title: voice.label,
+        url: voice.url,
+        mimeType: voice.mimeType,
+        filename: voice.filename,
+        sizeBytes: voice.sizeBytes,
+        sha256: `legacy_${voice.id}`,
+        durationSec: voice.durationSec,
+        language: voice.language,
+        ownerName: owner,
+        sourceType: 'user_upload',
+        licenseLabel: 'Creator Owned Voice Sample',
+        commercialUsePermitted: true,
+        attributionRequired: false,
+        consentAttested: consentOk,
+        usedInVideoIds: [],
+        createdAt: voice.uploadedAt,
+        updatedAt: voice.uploadedAt,
+      };
+      byLinkedOrId.set(key, rec);
+    } else {
+      const cur = byLinkedOrId.get(key) || byLinkedOrId.get(voice.id)!;
+      cur.consentAttested = consentOk;
+    }
+  }
+
+  for (const vid of state.videos || []) {
+    if (vid.status !== 'completed') continue;
+    const vKey = `video:${vid.id}`;
+    if (!byLinkedOrId.has(vKey)) {
+      byLinkedOrId.set(vKey, {
+        id: `ast_${vid.id}`,
+        linkedTwinId: vKey,
+        category: 'rendered_video',
+        title: vid.title,
+        url: vid.videoUrl,
+        mimeType: 'video/mp4',
+        filename: path.basename(vid.videoUrl || `${vid.id}.mp4`),
+        sizeBytes: 0,
+        sha256: `render_${vid.id}`,
+        durationSec: vid.durationSec,
+        language: vid.language,
+        ownerName: owner,
+        sourceType: 'studio_render',
+        licenseLabel: 'REALM Studio Rendered Export',
+        commercialUsePermitted: true,
+        attributionRequired: false,
+        consentAttested: consentOk || vid.presenterMode === 'faceless_broll',
+        usedInVideoIds: [vid.id],
+        createdAt: vid.createdAt,
+        updatedAt: vid.createdAt,
+      });
+    }
+    if (vid.thumbnailUrl) {
+      const tKey = `thumb:${vid.id}`;
+      if (!byLinkedOrId.has(tKey)) {
+        byLinkedOrId.set(tKey, {
+          id: `ast_thumb_${vid.id}`,
+          linkedTwinId: tKey,
+          category: 'thumbnail',
+          title: `${vid.title} Poster`,
+          url: vid.thumbnailUrl,
+          mimeType: 'image/jpeg',
+          filename: path.basename(vid.thumbnailUrl),
+          sizeBytes: 0,
+          sha256: `thumb_${vid.id}`,
+          ownerName: owner,
+          sourceType: 'studio_render',
+          licenseLabel: 'REALM Studio Generated Cover',
+          commercialUsePermitted: true,
+          attributionRequired: false,
+          consentAttested: true,
+          usedInVideoIds: [vid.id],
+          createdAt: vid.createdAt,
+          updatedAt: vid.createdAt,
+        });
+      }
+    }
+  }
+
+  const next = Array.from(byLinkedOrId.values()).sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+  state.assets = next;
+  return next;
+}
+
+async function encryptWorkspaceSecretsClone(state: WorkspaceState): Promise<WorkspaceState> {
+  const cloned = structuredClone(state);
+  if (Array.isArray(cloned.integrations)) {
+    for (const conn of cloned.integrations) {
+      if (conn.apiToken && !isEncryptedSecret(conn.apiToken)) {
+        conn.apiToken = await encryptSecretValue(conn.apiToken);
+      }
+    }
+  }
+  if (Array.isArray(cloned.youtubeConnections)) {
+    for (const yt of cloned.youtubeConnections) {
+      if (yt.encryptedRefreshToken && !isEncryptedSecret(yt.encryptedRefreshToken)) {
+        yt.encryptedRefreshToken = await encryptSecretValue(yt.encryptedRefreshToken);
+      }
+    }
+  }
+  return cloned;
+}
+
+async function decryptWorkspaceSecretsInPlace(state: WorkspaceState): Promise<void> {
+  if (Array.isArray(state.integrations)) {
+    for (const conn of state.integrations) {
+      if (conn.apiToken && isEncryptedSecret(conn.apiToken)) {
+        conn.apiToken = await decryptSecretSafe(conn.apiToken);
+      }
+    }
+  }
+}
+
 export async function readWorkspace(mode: WorkspaceMode, sessionId?: string | null): Promise<WorkspaceState> {
   const target = resolveWorkspacePath(mode, sessionId);
   let raw: string;
@@ -1366,26 +1564,36 @@ export async function readWorkspace(mode: WorkspaceMode, sessionId?: string | nu
             lastTestResult: undefined,
           };
         });
-        await fs.mkdir(path.dirname(target), { recursive: true });
-        await fs.writeFile(target, JSON.stringify(seedState, null, 2));
+        await serializeWorkspaceWrite(target, () => writeJsonAtomic(target, seedState));
         raw = JSON.stringify(seedState);
       } catch {
         const freshDemo = createInitialDemoState(geminiOk, ffmpegOk);
-        await fs.mkdir(path.dirname(target), { recursive: true });
-        await fs.writeFile(target, JSON.stringify(freshDemo, null, 2));
+        await serializeWorkspaceWrite(target, () => writeJsonAtomic(target, freshDemo));
         raw = JSON.stringify(freshDemo);
       }
     } else {
       const freshLive = createInitialLiveState(geminiOk, ffmpegOk);
-      await fs.mkdir(path.dirname(target), { recursive: true });
-      await fs.writeFile(target, JSON.stringify(freshLive, null, 2));
+      await serializeWorkspaceWrite(target, () => writeJsonAtomic(target, freshLive));
       raw = JSON.stringify(freshLive);
     }
   }
   const parsed: WorkspaceState = JSON.parse(raw);
   parsed.mode = mode;
+  await decryptWorkspaceSecretsInPlace(parsed);
+  if (
+    parsed.settings?.creatorEmail &&
+    parsed.settings.creatorEmail.toLowerCase() === 'samymehra071213@gmail.com'
+  ) {
+    parsed.settings.creatorEmail = mode === 'demo' ? 'demo-creator@example.com' : '';
+  }
   if (!Array.isArray(parsed.onlineIdeas) || (mode === 'demo' && parsed.onlineIdeas.length === 0)) {
     parsed.onlineIdeas = mode === 'demo' ? defaultDemoOnlineIdeas() : [];
+  }
+  if (!Array.isArray(parsed.youtubeConnections)) {
+    parsed.youtubeConnections = [];
+  }
+  if (!Array.isArray(parsed.youtubePublishSessions)) {
+    parsed.youtubePublishSessions = [];
   }
   if (!parsed.twin.personality.preferredVoiceProvider) {
     parsed.twin.personality.preferredVoiceProvider = 'free_hindi_neural';
@@ -1471,6 +1679,7 @@ export async function readWorkspace(mode: WorkspaceMode, sessionId?: string | nu
       existingBm.providerName = bm.providerName;
     }
   }
+  syncWorkspaceAssets(parsed);
   return parsed;
 }
 
@@ -1482,8 +1691,9 @@ export async function writeWorkspace(
   const target = resolveWorkspacePath(mode, sessionId);
   state.mode = mode;
   state.twin.readiness = computeReadiness(state.twin);
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.writeFile(target, JSON.stringify(state, null, 2));
+  syncWorkspaceAssets(state);
+  const encryptedCopy = await encryptWorkspaceSecretsClone(state);
+  await serializeWorkspaceWrite(target, () => writeJsonAtomic(target, encryptedCopy));
   return state;
 }
 
@@ -1491,9 +1701,9 @@ export async function resetLiveWorkspace(sessionId?: string | null): Promise<Wor
   const geminiOk = isGeminiConfigured();
   const ffmpegOk = await checkFfmpegAvailable();
   const fresh = createInitialLiveState(geminiOk, ffmpegOk);
+  syncWorkspaceAssets(fresh);
   const target = resolveWorkspacePath('live', sessionId);
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.writeFile(target, JSON.stringify(fresh, null, 2));
+  await serializeWorkspaceWrite(target, () => writeJsonAtomic(target, fresh));
   return fresh;
 }
 

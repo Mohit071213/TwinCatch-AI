@@ -9,7 +9,7 @@ import type {
   WorkspaceMode,
   WorkspaceState,
 } from '../types';
-import { apiRequest, formatDateShort } from '../lib/api';
+import { apiRequest, formatDateShort, safeExternalHref } from '../lib/api';
 
 interface TrendRadarViewProps {
   workspace: WorkspaceState;
@@ -591,11 +591,11 @@ export const TrendRadarView: React.FC<TrendRadarViewProps> = ({
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  {t.sourceUrl ? (
+                  {safeExternalHref(t.sourceUrl) ? (
                     <a
-                      href={t.sourceUrl}
+                      href={safeExternalHref(t.sourceUrl)}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noreferrer noopener"
                       className="text-[12px] text-[#77766F] hover:text-[#242421] inline-flex items-center gap-1"
                     >
                       <span>Source</span>

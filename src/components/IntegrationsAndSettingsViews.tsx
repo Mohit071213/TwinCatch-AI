@@ -19,12 +19,13 @@ import type {
 } from '../types';
 import {
   apiRequest,
+  downloadWorkspaceExport,
   formatCurrency,
   formatDateShort,
-  getTesterSessionId,
 } from '../lib/api';
 import { AccountVaultCard } from './AccountVaultCard';
 import { FootageCredentialsCard } from './FootageCredentialsCard';
+import { YouTubeConnectionCard } from './YouTubeConnectionCard';
 
 /* ============================================================================
  * INTEGRATIONS VIEW (Direct Social Graph API + n8n-Style HTTP Node + Workers)
@@ -48,7 +49,7 @@ function draftFromConnector(c: IntegrationConnector): ConnectorDraft {
     httpMethod: c.httpMethod || 'POST',
     authType: c.authType || 'none',
     authHeaderName: c.authHeaderName || 'Authorization',
-    apiToken: c.apiToken || '',
+    apiToken: '',
     accountId: c.accountId || '',
     publicMediaBaseUrl: c.publicMediaBaseUrl || '',
     customHeadersJson: c.customHeadersJson || '{}',
@@ -232,11 +233,30 @@ export const IntegrationsView: React.FC<{
     }
   };
 
+  const handleClearToken = async (conn: IntegrationConnector) => {
+    setSavingId(conn.id);
+    setNotice('');
+    try {
+      const updated = await apiRequest<WorkspaceState>(`/api/integrations/${conn.id}`, mode, {
+        method: 'PUT',
+        body: JSON.stringify({ clearApiToken: true }),
+      });
+      onUpdateWorkspace(updated);
+      setNotice(`Cleared saved token for ${conn.name}.`);
+    } finally {
+      setSavingId(null);
+    }
+  };
+
   const connectedFreeCount = workspace.integrations.filter(
     (i) => FREE_AUTO_CONNECT_IDS.has(i.id) && (i.status === 'connected' || i.status === 'reachable')
   ).length;
   const connectedByoCount = workspace.integrations.filter(
-    (i) => BYO_PAID_IDS.has(i.id) && i.id !== 'gemini_omni_veo' && i.configured && Boolean(i.apiToken)
+    (i) =>
+      BYO_PAID_IDS.has(i.id) &&
+      i.id !== 'gemini_omni_veo' &&
+      i.configured &&
+      Boolean(i.hasApiToken || i.apiToken)
   ).length;
 
   const filteredIntegrations = workspace.integrations.filter((conn) => {
@@ -317,6 +337,14 @@ export const IntegrationsView: React.FC<{
         <FootageCredentialsCard mode={mode} />
       )}
 
+      {(filterGroup === 'all' || filterGroup === 'social') && (
+        <YouTubeConnectionCard
+          mode={mode}
+          workspace={workspace}
+          onUpdateWorkspace={onUpdateWorkspace}
+        />
+      )}
+
       {notice && (
         <div className="p-3 bg-[#E9ECE4] border border-[#777D68]/40 text-[#242421] text-[13px] rounded-sm">
           {notice}
@@ -326,7 +354,11 @@ export const IntegrationsView: React.FC<{
       {filterGroup !== 'footage' && (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         {filteredIntegrations.map((conn) => {
-          const isInternal = conn.endpointUrl?.startsWith('server://') || conn.endpointUrl?.startsWith('local://');
+          const isInternal =
+            conn.endpointUrl?.startsWith('server://') ||
+            conn.endpointUrl?.startsWith('local://') ||
+            conn.endpointUrl?.startsWith('free://') ||
+            conn.endpointUrl?.startsWith('browser://');
           const d = drafts[conn.id] || draftFromConnector(conn);
           const isMetaGraph =
             conn.nodeKind === 'instagram_graph' ||
@@ -400,15 +432,30 @@ export const IntegrationsView: React.FC<{
                     </div>
 
                     <div>
-                      <label className="block text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[#77766F] mb-1">
-                        Meta Graph API Access Token (v21.0)
-                      </label>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label className="block text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[#77766F]">
+                          Meta Graph API Access Token (v21.0)
+                        </label>
+                        {conn.hasApiToken && (
+                          <button
+                            type="button"
+                            onClick={() => void handleClearToken(conn)}
+                            className="text-[10.5px] font-mono text-[#9E3B33] hover:underline"
+                          >
+                            Clear saved ({conn.maskedApiToken || '••••'})
+                          </button>
+                        )}
+                      </div>
                       <div className="flex gap-2">
                         <input
                           type={tokenVisible ? 'text' : 'password'}
                           value={d.apiToken}
                           onChange={(e) => updateDraft(conn.id, { apiToken: e.target.value })}
-                          placeholder="EAAG..."
+                          placeholder={
+                            conn.hasApiToken
+                              ? `Saved server-only (${conn.maskedApiToken || '••••'}) — paste new to replace`
+                              : 'EAAG...'
+                          }
                           className="flex-1 px-3 py-1.5 border border-[#E4DDD0] bg-[#FFFFFF] text-[12.5px] font-mono rounded-sm"
                         />
                         <button
@@ -541,16 +588,31 @@ export const IntegrationsView: React.FC<{
                         />
                       </div>
                       <div className="md:col-span-6">
-                        <label className="block text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[#77766F] mb-1">
-                          API Token / Secret Key
-                        </label>
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <label className="block text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[#77766F]">
+                            API Token / Secret Key
+                          </label>
+                          {conn.hasApiToken && (
+                            <button
+                              type="button"
+                              onClick={() => void handleClearToken(conn)}
+                              className="text-[10.5px] font-mono text-[#9E3B33] hover:underline"
+                            >
+                              Clear saved ({conn.maskedApiToken || '••••'})
+                            </button>
+                          )}
+                        </div>
                         <div className="flex gap-2">
                           <input
                             type={tokenVisible ? 'text' : 'password'}
                             value={d.apiToken}
                             onChange={(e) => updateDraft(conn.id, { apiToken: e.target.value })}
                             disabled={d.authType === 'none'}
-                            placeholder="Paste Bearer / API Key / Basic credentials..."
+                            placeholder={
+                              conn.hasApiToken
+                                ? `Saved server-only (${conn.maskedApiToken || '••••'}) — paste new to replace`
+                                : 'Paste Bearer / API Key / Basic credentials...'
+                            }
                             className="flex-1 px-3 py-1.5 border border-[#E4DDD0] bg-[#FFFFFF] text-[12.5px] font-mono rounded-sm disabled:opacity-50"
                           />
                           <button
@@ -715,9 +777,23 @@ export const IntegrationsView: React.FC<{
                         type={tokenVisible ? 'text' : 'password'}
                         value={d.apiToken}
                         onChange={(e) => updateDraft(conn.id, { apiToken: e.target.value })}
-                        placeholder="Paste YOUR personal API key / token..."
+                        placeholder={
+                          conn.hasApiToken
+                            ? `Saved server-only (${conn.maskedApiToken || '••••'}) — paste new to replace`
+                            : 'Paste YOUR personal API key / token...'
+                        }
                         className="flex-1 px-3 py-1.5 border border-[#E4DDD0] text-[12px] font-mono rounded-sm"
                       />
+                      {conn.hasApiToken && (
+                        <button
+                          type="button"
+                          onClick={() => void handleClearToken(conn)}
+                          className="px-2.5 py-1.5 border border-[#E4DDD0] text-[#9E3B33] text-[11px] font-mono rounded-sm hover:bg-[#9E3B33]/10"
+                          title="Clear Saved Token"
+                        >
+                          Clear
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setShowTokens((p) => ({ ...p, [conn.id]: !p[conn.id] }))}
@@ -992,13 +1068,14 @@ export const SettingsView: React.FC<{
           </p>
 
           <div className="flex flex-wrap gap-3">
-            <a
-              href={`/api/settings/export?mode=${mode}&session=${encodeURIComponent(getTesterSessionId())}`}
+            <button
+              type="button"
+              onClick={() => void downloadWorkspaceExport(mode)}
               className="px-4 py-2.5 bg-[#F6F3EC] border border-[#E4DDD0] text-[#242421] text-[12.5px] font-semibold rounded-sm inline-flex items-center gap-2 hover:border-[#B69A65]"
             >
               <Download className="w-4 h-4 text-[#B69A65]" />
               <span>Export Workspace JSON</span>
-            </a>
+            </button>
 
             {!confirmWipe ? (
               <button

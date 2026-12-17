@@ -45,6 +45,7 @@ import {
   recordFootageCredentialTestResult,
   resolveFootageApiKey,
   resolvePersonalGeminiApiKey,
+  sanitizeWorkspaceForClient,
   setSessionFootageApiKey,
 } from './providerSecrets.ts';
 import {
@@ -59,6 +60,7 @@ import {
 } from './store.ts';
 
 const ACTIVE_RENDER_JOBS = new Map<string, DocumentaryRenderProgress>();
+const JOB_OWNERS = new Map<string, string>();
 
 const STAGE_META: Record<
   DocumentaryRenderStageId,
@@ -102,7 +104,10 @@ function updateJobProgress(
   // Keep recent 40 jobs bounded
   if (ACTIVE_RENDER_JOBS.size > 40) {
     const oldest = ACTIVE_RENDER_JOBS.keys().next().value;
-    if (oldest) ACTIVE_RENDER_JOBS.delete(oldest);
+    if (oldest) {
+      ACTIVE_RENDER_JOBS.delete(oldest);
+      JOB_OWNERS.delete(oldest);
+    }
   }
 }
 
@@ -166,7 +171,16 @@ function rescaleScenesToAudioDuration(
 export async function registerDocumentaryRoutes(app: express.Application) {
   const clipsStaticDir = path.join(FOOTAGE_CACHE_ROOT, 'clips');
   await fs.mkdir(clipsStaticDir, { recursive: true });
-  app.use('/api/media/footage-cache', express.static(clipsStaticDir));
+  app.use('/api/media/footage-cache', async (req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    const authUser = await resolveAuthenticatedAccount(req);
+    const hasCookieOrSession = Boolean(authUser || resolveSessionId(req) || req.headers.cookie);
+    if (!hasCookieOrSession) {
+      return res.status(401).json({ error: 'Authentication or active workspace session required.' });
+    }
+    next();
+  }, express.static(clipsStaticDir));
 
   // Masked credentials status (never leaks raw API keys)
   app.get('/api/footage/credentials', async (req, res) => {
@@ -255,8 +269,13 @@ export async function registerDocumentaryRoutes(app: express.Application) {
     }
   });
 
-  app.get('/api/footage/cache', async (_req, res) => {
+  app.get('/api/footage/cache', async (req, res) => {
     try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      const ownerKey = resolveAccountOwnerKey(authUser, resolveSessionId(req));
+      if (!ownerKey) {
+        return res.status(401).json({ error: 'Active workspace session or sign-in required.' });
+      }
       const clips = await listCachedFootageMetadata();
       res.json({ clips });
     } catch (err: any) {
@@ -266,6 +285,11 @@ export async function registerDocumentaryRoutes(app: express.Application) {
 
   app.delete('/api/footage/cache/:clipId', async (req, res) => {
     try {
+      const authUser = await resolveAuthenticatedAccount(req);
+      const ownerKey = resolveAccountOwnerKey(authUser, resolveSessionId(req));
+      if (!ownerKey) {
+        return res.status(401).json({ error: 'Sign-in or active session required to remove cached clips.' });
+      }
       const safeId = req.params.clipId.replace(/[^a-zA-Z0-9_-]/g, '_');
       const deleted = await deleteCachedFootageClip(safeId);
       if (!deleted) return res.status(404).json({ error: 'Cached clip not found.' });
@@ -415,6 +439,7 @@ export async function registerDocumentaryRoutes(app: express.Application) {
       }
 
       const jobId = `vid_${crypto.randomUUID().slice(0, 8)}`;
+      JOB_OWNERS.set(jobId, ownerKey || '__shared__');
       updateJobProgress(jobId, 'planning_scenes', 'Initializing documentary production pipeline');
 
       // Launch background render task and return 202 with pollable jobId
@@ -435,99 +460,115 @@ export async function registerDocumentaryRoutes(app: express.Application) {
             Math.min(120, Number(body.targetDurationSec) || Math.round(words / 2.2) || 32)
           );
 
-          // Step 1: Scene plan (use user's reviewed/swapped scenes if passed, otherwise generate dynamically)
-          let scenes: DocumentaryScenePlan[] = Array.isArray(body.plannedScenes)
-            ? body.plannedScenes
-            : [];
-          if (!scenes.length) {
-            updateJobProgress(
-              jobId,
-              'searching_footage',
-              'Planning scenes and searching Pexels & Pixabay footage'
-            );
-            const plan = await planDocumentaryProduction({
-              title,
-              scriptText: spokenText,
-              language,
-              totalDurationSec: estDur,
-              aspectRatio,
-              avatarPlacement,
-              genre: body.genre,
-              writingStyle: body.writingStyle,
-              pexelsApiKey: pexelsKey.apiKey,
-              pixabayApiKey: pixabayKey.apiKey,
-              geminiApiKey: personalGemini.apiKey,
-            });
-            scenes = plan.scenes;
-          }
+          // Step 1 & 2 IN PARALLEL: Scene planning + Pexels/Pixabay search AND Narration Voiceover
+          updateJobProgress(
+            jobId,
+            'searching_footage',
+            'Planning scenes, searching stock footage & generating narration voiceover in parallel',
+            { pct: 18 }
+          );
 
-          // Step 2: Narration Audio
-          updateJobProgress(jobId, 'generating_voiceover', 'Synthesizing documentary narration audio');
-          let audioPath = resolveAudioDiskPath(body.auditionAudioUrl);
-          if (audioPath) {
-            try {
-              await fs.access(audioPath);
-            } catch {
-              audioPath = undefined;
-            }
-          }
+          const hasUserPlannedScenes = Array.isArray(body.plannedScenes) && body.plannedScenes.length > 0;
 
-          let actualVoiceCost = 0;
-          let usedByoGeminiAudio = false;
-          if (!audioPath && spokenText) {
-            const wavName = `doc_voice_${Date.now()}_${crypto.randomUUID().slice(0, 4)}.wav`;
-            const wavOut = path.join(AUDIO_DIR, wavName);
-            const persona = state.twin.personality;
-            if (voiceProvider === 'free_hindi_neural') {
+          const planPromise: Promise<DocumentaryScenePlan[]> = hasUserPlannedScenes
+            ? Promise.resolve(body.plannedScenes!)
+            : planDocumentaryProduction({
+                title,
+                scriptText: spokenText,
+                language,
+                totalDurationSec: estDur,
+                aspectRatio,
+                avatarPlacement,
+                genre: body.genre,
+                writingStyle: body.writingStyle,
+                pexelsApiKey: pexelsKey.apiKey,
+                pixabayApiKey: pixabayKey.apiKey,
+                geminiApiKey: personalGemini.apiKey,
+              }).then((plan) => {
+                updateJobProgress(
+                  jobId,
+                  'searching_footage',
+                  `Matched ${plan.sceneCount - plan.missingFootageCount}/${plan.sceneCount} documentary clips`,
+                  { pct: 32 }
+                );
+                return plan.scenes;
+              });
+
+          const voicePromise = (async (): Promise<{
+            audioPath?: string;
+            usedByoGeminiAudio: boolean;
+          }> => {
+            let resolvedAudio = resolveAudioDiskPath(body.auditionAudioUrl);
+            if (resolvedAudio) {
               try {
-                await synthesizeEdgeNeuralSpeechWav({
-                  text: spokenText.slice(0, 2200),
-                  voiceIdentity: body.voiceIdentity || persona.preferredVoiceId || 'en-US-AndrewMultilingualNeural',
-                  language,
-                  speakingSpeed: Number(body.speakingSpeed) || persona.voicePace || 1.04,
-                  prosodyPreset: persona.voiceProsodyPreset || 'warm_storyteller',
-                  pitchWarmth: persona.voicePitchWarmth || 'warm',
-                  naturalPauses: persona.naturalPausesEnabled !== false,
-                  outputWavPath: wavOut,
-                });
-                audioPath = wavOut;
+                await fs.access(resolvedAudio);
               } catch {
+                resolvedAudio = undefined;
+              }
+            }
+            let usedByo = false;
+            if (!resolvedAudio && spokenText) {
+              const wavName = `doc_voice_${Date.now()}_${crypto.randomUUID().slice(0, 4)}.wav`;
+              const wavOut = path.join(AUDIO_DIR, wavName);
+              const persona = state.twin.personality;
+              if (voiceProvider === 'free_hindi_neural') {
+                try {
+                  await synthesizeEdgeNeuralSpeechWav({
+                    text: spokenText.slice(0, 2200),
+                    voiceIdentity: body.voiceIdentity || persona.preferredVoiceId || 'en-US-AndrewMultilingualNeural',
+                    language,
+                    speakingSpeed: Number(body.speakingSpeed) || persona.voicePace || 1.04,
+                    prosodyPreset: persona.voiceProsodyPreset || 'warm_storyteller',
+                    pitchWarmth: persona.voicePitchWarmth || 'warm',
+                    naturalPauses: persona.naturalPausesEnabled !== false,
+                    outputWavPath: wavOut,
+                  });
+                  resolvedAudio = wavOut;
+                } catch {
+                  const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
+                  if (!q.ok) throw new Error(q.error);
+                  await synthesizeGeminiSpeechWav({
+                    text: spokenText.slice(0, 900),
+                    provider: 'gemini_lite_tts',
+                    voiceIdentity: 'Charon',
+                    language,
+                    emotion: body.emotion || 'Documentary Editorial',
+                    outputWavPath: wavOut,
+                    geminiApiKey: personalGemini.apiKey,
+                  });
+                  usedByo = personalGemini.isPersonalByo;
+                  resolvedAudio = wavOut;
+                }
+              } else if (voiceProvider === 'gemini_flash_tts' || voiceProvider === 'gemini_lite_tts') {
                 const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
                 if (!q.ok) throw new Error(q.error);
                 await synthesizeGeminiSpeechWav({
                   text: spokenText.slice(0, 900),
-                  provider: 'gemini_lite_tts',
-                  voiceIdentity: 'Charon',
+                  provider: voiceProvider,
+                  voiceIdentity: body.voiceIdentity || 'Charon',
                   language,
                   emotion: body.emotion || 'Documentary Editorial',
                   outputWavPath: wavOut,
                   geminiApiKey: personalGemini.apiKey,
                 });
-                usedByoGeminiAudio = personalGemini.isPersonalByo;
-                audioPath = wavOut;
+                usedByo = personalGemini.isPersonalByo;
+                resolvedAudio = wavOut;
+              } else {
+                await synthesizeAmbientStudioWav({
+                  durationSec: estDur,
+                  outputWavPath: wavOut,
+                });
+                resolvedAudio = wavOut;
               }
-            } else if (voiceProvider === 'gemini_flash_tts' || voiceProvider === 'gemini_lite_tts') {
-              const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
-              if (!q.ok) throw new Error(q.error);
-              await synthesizeGeminiSpeechWav({
-                text: spokenText.slice(0, 900),
-                provider: voiceProvider,
-                voiceIdentity: body.voiceIdentity || 'Charon',
-                language,
-                emotion: body.emotion || 'Documentary Editorial',
-                outputWavPath: wavOut,
-                geminiApiKey: personalGemini.apiKey,
-              });
-              usedByoGeminiAudio = personalGemini.isPersonalByo;
-              audioPath = wavOut;
-            } else {
-              await synthesizeAmbientStudioWav({
-                durationSec: estDur,
-                outputWavPath: wavOut,
-              });
-              audioPath = wavOut;
             }
-          }
+            return { audioPath: resolvedAudio, usedByoGeminiAudio: usedByo };
+          })();
+
+          const [plannedScenesResult, voiceResult] = await Promise.all([planPromise, voicePromise]);
+          let scenes = plannedScenesResult;
+          const audioPath = voiceResult.audioPath;
+          const actualVoiceCost = 0;
+          const usedByoGeminiAudio = voiceResult.usedByoGeminiAudio;
 
           if (audioPath) {
             const audioDur = await getMediaDurationSec(audioPath);
@@ -536,38 +577,113 @@ export async function registerDocumentaryRoutes(app: express.Application) {
             }
           }
 
-          // Step 3 & 4: Download & ffprobe-validate real stock MP4 clips
+          // Step 3 & 4: Bounded 4-worker clip download with alternative fallback, 48s overall budget & per-clip progress
+          const scenesWithClips = scenes.filter((s) => s.selectedClip).length;
           updateJobProgress(
             jobId,
             'downloading_clips',
-            `Downloading & validating ${scenes.filter((s) => s.selectedClip).length}/${scenes.length} stock video clips`
+            scenesWithClips > 0
+              ? `Downloading 0/${scenesWithClips} stock video clips...`
+              : 'Preparing local motion backgrounds',
+            { pct: 36 }
           );
 
-          const clipDiskPaths: Array<string | undefined> = await Promise.all(
-            scenes.map(async (scene) => {
-              if (!scene.selectedClip) return undefined;
-              try {
-                const dl = await downloadAndCacheFootageClip({
-                  candidate: scene.selectedClip,
-                });
-                scene.selectedClip.cachedDiskPath = dl.filePath;
-                scene.selectedClip.localStreamUrl = dl.localStreamUrl;
-                return dl.filePath;
-              } catch {
-                scene.usedFallback = true;
-                scene.fallbackReason = 'Clip download failed FFprobe verification; used controlled fallback.';
-                return undefined;
+          const clipDiskPaths = new Array<string | undefined>(scenes.length);
+          const clipDurationsSec = new Array<number | undefined>(scenes.length);
+          let downloadedCount = 0;
+          const dlPhaseStart = Date.now();
+          const DL_PHASE_BUDGET_MS = 48000;
+
+          let nextSceneCursor = 0;
+          const dlWorkerCount = Math.min(4, Math.max(1, scenesWithClips));
+          await Promise.all(
+            Array.from({ length: dlWorkerCount }, async () => {
+              while (true) {
+                const idx = nextSceneCursor++;
+                if (idx >= scenes.length) break;
+                const scene = scenes[idx];
+                if (!scene.selectedClip) continue;
+
+                const remainingBudget = DL_PHASE_BUDGET_MS - (Date.now() - dlPhaseStart);
+                if (remainingBudget < 2500) {
+                  scene.usedFallback = true;
+                  scene.fallbackReason = 'Download phase budget reached; used fast local motion clip.';
+                  continue;
+                }
+
+                const perClipTimeout = Math.min(12000, Math.max(4500, remainingBudget));
+                let resolved = false;
+                try {
+                  const dl = await downloadAndCacheFootageClip({
+                    candidate: scene.selectedClip,
+                    timeoutMs: perClipTimeout,
+                  });
+                  scene.selectedClip.cachedDiskPath = dl.filePath;
+                  scene.selectedClip.localStreamUrl = dl.localStreamUrl;
+                  clipDiskPaths[idx] = dl.filePath;
+                  clipDurationsSec[idx] = dl.durationSec;
+                  resolved = true;
+                } catch {
+                  // Try top alternative clip quickly if primary stalled/failed
+                  const alt = scene.alternativeCandidates?.[0];
+                  const altBudget = DL_PHASE_BUDGET_MS - (Date.now() - dlPhaseStart);
+                  if (alt && altBudget >= 4000) {
+                    try {
+                      const dlAlt = await downloadAndCacheFootageClip({
+                        candidate: alt,
+                        timeoutMs: Math.min(9000, altBudget),
+                      });
+                      alt.cachedDiskPath = dlAlt.filePath;
+                      alt.localStreamUrl = dlAlt.localStreamUrl;
+                      scene.selectedClip = alt;
+                      scene.usedFallback = false;
+                      clipDiskPaths[idx] = dlAlt.filePath;
+                      clipDurationsSec[idx] = dlAlt.durationSec;
+                      resolved = true;
+                    } catch {
+                      resolved = false;
+                    }
+                  }
+                }
+
+                if (!resolved) {
+                  scene.usedFallback = true;
+                  scene.fallbackReason = 'Clip download timed out or failed verification; used fast local fallback.';
+                }
+
+                downloadedCount++;
+                const dlPct = Math.min(
+                  55,
+                  36 + Math.round((downloadedCount / Math.max(1, scenesWithClips)) * 19)
+                );
+                updateJobProgress(
+                  jobId,
+                  'downloading_clips',
+                  `Verified ${downloadedCount}/${Math.max(1, scenesWithClips)} stock video clips`,
+                  { pct: dlPct }
+                );
               }
             })
           );
 
-          // Optional Digital Twin portrait path
+          // Optional Digital Twin portrait or real presenter video clip (C05)
           let portraitDiskPath: string | undefined;
+          let presenterIsVideo = false;
           if (avatarPlacement !== 'no_avatar') {
-            const faceAsset =
-              state.twin.faceAssets.find((f) => f.id === body.portraitAssetId) ||
-              state.twin.faceAssets.find((f) => !/\.(mp4|mov|webm)$/i.test(f.url));
-            portraitDiskPath = resolvePortraitDiskPath(faceAsset?.url);
+            const explicitAsset = body.portraitAssetId
+              ? state.twin.faceAssets.find((f) => f.id === body.portraitAssetId) ||
+                state.assets?.find((a) => a.id === body.portraitAssetId)
+              : undefined;
+            const referenceClipAsset = state.twin.faceAssets.find(
+              (f) => f.category === 'reference_video' || /\.(mp4|mov|webm)$/i.test(f.url)
+            );
+            const fallbackFaceAsset = state.twin.faceAssets[0];
+            const chosen = explicitAsset || referenceClipAsset || fallbackFaceAsset;
+            portraitDiskPath = resolvePortraitDiskPath(chosen?.url);
+            if (chosen && portraitDiskPath) {
+              presenterIsVideo =
+                chosen.mimeType?.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(chosen.url);
+            }
           }
 
           const outVideoName = `${jobId}.mp4`;
@@ -578,7 +694,9 @@ export async function registerDocumentaryRoutes(app: express.Application) {
           const rendered = await renderDocumentaryVideoFFmpeg({
             scenes,
             clipDiskPaths,
+            clipDurationsSec,
             portraitDiskPath,
+            presenterIsVideo,
             audioPath,
             aspectRatio,
             colorGrade: body.colorGrade || 'teal_amber_cinema',
@@ -589,7 +707,8 @@ export async function registerDocumentaryRoutes(app: express.Application) {
             watermarkText: state.settings.watermarkText,
             outputVideoPath: outVideoPath,
             outputThumbPath: outThumbPath,
-            onStage: (stage, detail) => updateJobProgress(jobId, stage, detail),
+            onStage: (stage, detail, pctOverride) =>
+              updateJobProgress(jobId, stage, detail, pctOverride ? { pct: pctOverride } : undefined),
           });
 
           if (!rendered.quality.passed) {
@@ -666,7 +785,7 @@ export async function registerDocumentaryRoutes(app: express.Application) {
 
           updateJobProgress(jobId, 'completed', 'Documentary MP4 ready for playback', {
             video: job,
-            workspace: savedWorkspace,
+            workspace: sanitizeWorkspaceForClient(savedWorkspace),
           });
         } catch (err: any) {
           updateJobProgress(jobId, 'failed', err?.message || 'Documentary render failed', {
@@ -684,11 +803,17 @@ export async function registerDocumentaryRoutes(app: express.Application) {
     }
   });
 
-  app.get('/api/studio/render-jobs/:jobId', (req, res) => {
+  app.get('/api/studio/render-jobs/:jobId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const job = ACTIVE_RENDER_JOBS.get(req.params.jobId);
     if (!job) {
       return res.status(404).json({ error: 'Render job not found or expired.' });
+    }
+    const authUser = await resolveAuthenticatedAccount(req);
+    const callerOwner = resolveAccountOwnerKey(authUser, resolveSessionId(req)) || '__shared__';
+    const jobOwner = JOB_OWNERS.get(req.params.jobId) || '__shared__';
+    if (jobOwner !== callerOwner) {
+      return res.status(403).json({ error: 'You do not have permission to inspect this render job.' });
     }
     res.json(job);
   });

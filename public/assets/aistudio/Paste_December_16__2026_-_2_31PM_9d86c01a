@@ -1,0 +1,1428 @@
+# MASTER PROJECT PROMPT
+# TWINCATCH AI → REALM
+## Complete Personal Digital Twin & AI Media Production Platform
+
+**Repository:** https://github.com/Mohit071213/TwinCatch-AI
+
+**Project Direction:** Evolve the existing TwinCatch AI into the complete REALM platform.
+
+**Development Scope:** All REALM capabilities (Phase 0–10).
+
+**Current Authorized Phase:** Phase 0 — Read-only Technical Audit & Implementation Planning.
+
+**Backend Strategy:** Incremental Express → FastAPI migration.
+
+**Cost Policy:** Zero-cost / local-first wherever technically possible.
+
+**Execution Policy:** No code modifications, installations, commits, deployments or infrastructure changes until explicitly approved.
+
+---
+
+# 1. PROJECT OBJECTIVE
+
+We are evolving TwinCatch AI into REALM, a comprehensive AI-powered personal digital twin and intelligent video production platform.
+
+REALM must combine:
+
+- Personal Digital Twin.
+- Identity and voice management.
+- AI content intelligence.
+- Intelligent scriptwriting.
+- Scene-based video production.
+- Real human identity media.
+- Cinematic visual direction.
+- Natural AI voice generation.
+- Professional audio production.
+- Intelligent editing.
+- Automated video rendering.
+- Scene-level regeneration.
+- Automated quality control.
+- Asset management and provenance.
+- Future multi-user SaaS capabilities.
+
+This is an evolution of an existing product, NOT a greenfield rebuild.
+
+TwinCatch already contains significant functionality. The first responsibility is to identify, preserve and improve existing working components.
+
+Do not recreate functionality simply because REALM describes it differently.
+
+# 2. EXISTING TWINCATCH FOUNDATION
+
+Inspect and map all existing functionality before proposing modifications.
+
+The following components are known to exist in the repository. Verify their actual implementation and completeness.
+
+## A. Digital Twin
+
+- Digital Twin profile.
+- Identity configuration.
+- Face and portrait assets.
+- Voice samples.
+- Personality configuration.
+- Speaking-style configuration.
+- Identity consent.
+- Identity-related media management.
+
+## B. Content Intelligence
+
+- Gemini-based AI integration.
+- Content generation.
+- Script generation.
+- Content planning.
+- Content intelligence dashboard.
+- Trend and content-related modules.
+- Prompt library.
+
+## C. Documentary Production
+
+- Documentary Director.
+- Scene planning.
+- Documentary Runner.
+- Scene-level footage selection.
+- Stock footage integration.
+- Pexels integration.
+- Pixabay integration.
+- Scene footage replacement.
+- Video production orchestration.
+
+## D. Voice and Audio
+
+- Edge Neural TTS.
+- Gemini TTS.
+- Voice generation.
+- Voice samples.
+- Audio processing.
+- Music mixing.
+- Voice ducking.
+- Audio/video assembly.
+
+## E. Visual and Rendering
+
+- FFmpeg integration.
+- Video assembly.
+- Cinematic color grading.
+- Animated subtitles.
+- Scene transitions.
+- Portrait overlays.
+- Render progress.
+- Background rendering jobs.
+- FFprobe validation.
+- Black-frame detection.
+
+## F. Existing Application
+
+Inspect and preserve:
+
+- React + Vite frontend.
+- Express + TypeScript backend.
+- Existing APIs.
+- Authentication.
+- User and identity vault.
+- Project storage.
+- Video library.
+- Publishing functionality.
+- Analytics.
+- Automation modules.
+- Settings and integrations.
+- Audit logging.
+- Existing test suite.
+
+Important repository files to inspect:
+
+- `src/App.tsx`
+- `src/types.ts`
+- `src/lib/api.ts`
+- `server.ts`
+- `server.js`
+- `server/store.ts`
+- `server/auth.ts`
+- `server/gemini.ts`
+- `server/media.ts`
+- `server/documentaryDirector.ts`
+- `server/documentaryRenderer.ts`
+- `server/documentaryRunner.ts`
+- `server/visualDirector.ts`
+- `server/footageProviders.ts`
+- `server/providerSecrets.ts`
+- `tests/`
+
+Also inspect every other relevant module discovered in the repository.
+
+These are inspection starting points, not an exhaustive list.
+
+# 3. CRITICAL ENGINEERING ISSUES
+
+All following issues must be included in the Phase 0 audit.
+
+Do not assume that an issue has been resolved without source-code evidence.
+
+## C01. Full 300-Second Video Production
+
+Current documentary implementation has a 120-second duration limitation in the inspected code.
+
+REALM requires production up to 300 seconds.
+
+Required duration presets:
+
+- 30 seconds.
+- 60 seconds.
+- 90 seconds.
+- 180 seconds.
+- 300 seconds.
+
+Requirements:
+
+1. Update the eventual production specification to support five-minute videos.
+2. Inspect every duration validation and rendering route.
+3. Ensure the script duration matches the selected duration.
+4. Calculate realistic narration duration.
+5. Calculate scene duration.
+6. Avoid abrupt script compression.
+7. Support long-form scene assembly.
+8. Ensure rendering does not silently truncate.
+9. Verify the final MP4 duration.
+10. Handle long rendering jobs safely.
+
+## C02. Persistent Production Jobs
+
+Replace unreliable in-memory-only job tracking with a persistent job architecture.
+
+Required job states:
+
+- QUEUED
+- RUNNING
+- PAUSED
+- COMPLETED
+- FAILED
+- CANCELLED
+
+Required functionality:
+
+- Persistent job records.
+- Progress tracking.
+- Failure reporting.
+- Retry.
+- Pause and resume.
+- Cancellation.
+- Server restart recovery.
+- Duplicate-job prevention.
+- Safe cleanup.
+- Job history.
+
+A server restart must not silently destroy production status.
+
+## C03. Database Architecture
+
+REALM target architecture requires PostgreSQL for structured metadata.
+
+Inspect the current JSON persistence system.
+
+Plan an incremental migration covering:
+
+- Users.
+- Digital Twin profiles.
+- Identity assets.
+- Voice profiles.
+- Projects.
+- Scenes.
+- Rendering jobs.
+- Production history.
+- Asset metadata.
+- Consent records.
+- Permissions.
+- Audit events.
+- Publishing records.
+
+Keep large media files outside PostgreSQL.
+
+Use local filesystem storage initially.
+
+Do not migrate existing data without a verified backup, migration plan and explicit approval.
+
+## C04. Independent Scene Regeneration
+
+Scene-level footage replacement is not equivalent to complete scene regeneration.
+
+Implement a future architecture that allows independent regeneration of:
+
+- Scene script.
+- Narration.
+- Visual selection.
+- Video clip.
+- Background.
+- Captions.
+- Audio.
+- Duration.
+- Transitions.
+
+Example:
+
+Project: 300-second video.
+
+Scene 1: Approved.
+
+Scene 2: Approved.
+
+Scene 3: Failed.
+
+Scene 4: Approved.
+
+Regenerate only Scene 3, validate it, replace it and reassemble the project.
+
+Do not unnecessarily regenerate approved scenes.
+
+## C05. Real Identity Video Support
+
+Expand the existing identity system to support:
+
+- User-owned presenter videos.
+- Real user footage.
+- Face and portrait assets.
+- Identity references.
+- Approved identity media.
+- Presenter clips.
+- Multiple identity profiles.
+- Identity consistency checks.
+
+Support authentic user media rather than relying exclusively on static portrait overlays.
+
+Do not claim that a video generation or identity-cloning capability exists unless it is actually implemented and tested.
+
+All identity replication must require explicit authorization and consent.
+
+## C06. Intelligent Visual Continuity
+
+Introduce scene-aware visual continuity.
+
+Requirements:
+
+- Scene-to-scene visual consistency.
+- Background consistency.
+- Character consistency.
+- Shot selection.
+- Camera direction.
+- Lighting direction.
+- Visual tone.
+- Asset relevance.
+- Repetition prevention.
+- Scene-specific asset replacement.
+
+## C07. Asset Repetition Prevention
+
+Maintain asset and footage usage history.
+
+Prevent unnecessary reuse of:
+
+- Same footage.
+- Same image.
+- Same background.
+- Same scene composition.
+- Same B-roll.
+- Same visual sequence.
+
+Allow intentional reuse when required for continuity.
+
+## C08. Advanced Audio QC
+
+Implement:
+
+- Voice presence detection.
+- Silence detection.
+- Clipping detection.
+- Loudness analysis.
+- Music/voice balance.
+- Audio synchronization.
+- Sudden volume changes.
+- Audio track integrity.
+- Missing audio detection.
+
+## C09. Advanced Caption QC
+
+Implement:
+
+- Caption synchronization.
+- Caption overflow detection.
+- Text readability.
+- Safe-area checks.
+- Line-length checks.
+- Caption duration validation.
+- Font and style consistency.
+- Language support.
+
+## C10. Unified Project QC
+
+Build a mandatory QC system covering the complete video.
+
+The final production must pass all required checks before receiving production-ready status.
+
+## C11. Asset Provenance and Licensing
+
+Every imported or generated asset must have traceable metadata.
+
+Track:
+
+- Asset ID.
+- Source.
+- Owner.
+- Upload date.
+- License.
+- Commercial-use permission.
+- Attribution requirements.
+- Project usage.
+- Permission status.
+
+Do not treat publicly accessible footage as automatically licensed for commercial use.
+
+## C12. Security
+
+Audit:
+
+- Publicly tracked workspace data.
+- Authentication.
+- Authorization.
+- Identity privacy.
+- Provider credentials.
+- API keys.
+- Upload validation.
+- File access.
+- Project isolation.
+- Session management.
+- Secrets management.
+- Git history exposure.
+
+The repository currently contains a `data/` directory with workspace files and media. Investigate whether any private information or sensitive production data is exposed.
+
+Do not print secrets or private user information in audit reports.
+
+Do not delete files or rewrite Git history during Phase 0.
+
+## C13. Error Recovery
+
+Build a future recovery architecture for:
+
+- TTS failure.
+- AI generation failure.
+- Footage download failure.
+- Invalid media.
+- FFmpeg errors.
+- Worker interruption.
+- Disk-space exhaustion.
+- Database connection failure.
+- Failed QC.
+- Partial scene rendering.
+
+Retry only the failed stage wherever possible.
+
+## C14. Standardized Project and Scene Data Model
+
+Define a versioned project specification.
+
+Each project must support:
+
+- Project metadata.
+- User identity.
+- Production settings.
+- Quality mode.
+- Script.
+- Scene list.
+- Asset references.
+- Voice configuration.
+- Audio configuration.
+- Caption configuration.
+- Timeline.
+- Render configuration.
+- QC results.
+- Export metadata.
+
+Each scene must be independently identifiable and editable.
+
+## C15. Incremental Backend Migration
+
+Target:
+
+- React + Vite frontend.
+- FastAPI backend.
+- PostgreSQL metadata.
+- Local media storage.
+- Background worker system.
+- Ollama integration.
+- FFmpeg media engine.
+- Provider-independent TTS architecture.
+
+Current backend is Express + TypeScript.
+
+Do not perform a complete rewrite.
+
+First:
+
+1. Map every existing endpoint.
+2. Identify dependencies.
+3. Define API contracts.
+4. Identify reusable TypeScript modules.
+5. Identify suitable Python replacements.
+6. Plan compatibility between old and new services.
+7. Define migration order.
+8. Define rollback strategy.
+
+Keep the application working during migration.
+
+## C16. Production Worker Reliability
+
+Plan a reliable worker system.
+
+Requirements:
+
+- Job scheduling.
+- Persistent state.
+- Concurrency control.
+- Retry policies.
+- Resource limits.
+- Temporary-file cleanup.
+- Worker health monitoring.
+- Graceful shutdown.
+- Recovery after crashes.
+
+Avoid unnecessary containers and services.
+
+# 4. ADDITIONAL REALM PRODUCT FEATURES
+
+All the following features are part of the eventual development scope.
+
+## MODULE A — Complete Asset & Identity Engine
+
+Expand Digital Twin into a complete media asset management system.
+
+Asset categories:
+
+1. Identity photographs.
+2. Face references.
+3. Voice samples.
+4. Voice profiles.
+5. Real presenter videos.
+6. Environment references.
+7. Backgrounds.
+8. B-roll footage.
+9. Music.
+10. Sound effects.
+11. Logos.
+12. Graphics.
+13. Screenshots.
+14. Generated visuals.
+15. Reusable production assets.
+
+Every asset must support:
+
+- Upload.
+- Preview.
+- Metadata.
+- Unique identifier.
+- Ownership.
+- Permissions.
+- Licensing.
+- Usage history.
+- Search.
+- Categorization.
+- Deletion with dependency checks.
+
+## MODULE B — Content Intelligence Engine
+
+Create a complete AI content planning system.
+
+Required features:
+
+- Topic analysis.
+- Content research where available.
+- Script generation.
+- Script editing.
+- Story structure.
+- Scene breakdown.
+- Scene purpose.
+- Narration estimation.
+- Duration estimation.
+- Content quality evaluation.
+- Audience targeting.
+- Language selection.
+- Content tone.
+- Storytelling direction.
+- Automatic script optimization.
+
+Every scene must receive a structured production specification.
+
+## MODULE C — Three Production Quality Modes
+
+Build one production engine with three quality modes.
+
+### 1. HUMAN-LIKE
+
+Purpose: Natural, realistic creator-style videos.
+
+Features:
+
+- Natural speaking pace.
+- Human-like pauses.
+- Real presenter footage.
+- Real identity assets.
+- Natural transitions.
+- Real B-roll.
+- Consistent voice.
+- Natural captions.
+- Suitable background music.
+
+### 2. CINEMATIC
+
+Purpose: Professional documentary and storytelling videos.
+
+Features:
+
+- Cinematic establishing shots.
+- Wide, medium and close-up shots.
+- Camera movement.
+- Lighting direction.
+- B-roll storytelling.
+- Scene transitions.
+- Professional color grading.
+- Sound design.
+- Visual continuity.
+
+### 3. CINEMATIC+
+
+Purpose: Highest available production quality.
+
+Features:
+
+- Advanced visual generation where available.
+- Advanced identity consistency.
+- Cinematic camera simulation.
+- Consistent lighting.
+- Advanced audio design.
+- High-quality grading.
+- Advanced transitions.
+- More sophisticated visual storytelling.
+
+CINEMATIC+ must use genuinely available capabilities.
+
+Never simulate premium capabilities using misleading labels or artificial quality claims.
+
+All modes must share the same project model, scene model and rendering infrastructure.
+
+## MODULE D — Intelligent Visual Engine
+
+The engine must understand what a scene communicates and select appropriate visuals.
+
+Supported sources:
+
+- Real user video.
+- User photographs.
+- User backgrounds.
+- Stock footage.
+- Generated images.
+- Generated videos, if an approved provider is available.
+- Screenshots.
+- Graphics.
+- Charts.
+- Infographics.
+- Text overlays.
+- Mixed media.
+
+Required intelligence:
+
+- Scene-to-asset matching.
+- Shot selection.
+- Camera direction.
+- Lighting.
+- Visual consistency.
+- Repetition prevention.
+- Asset rights validation.
+- Scene regeneration.
+
+## MODULE E — Advanced Voice Engine
+
+Preserve existing Edge Neural and Gemini TTS integrations.
+
+Build a common TTS service interface.
+
+Support:
+
+- Voice profile selection.
+- Speaking pace.
+- Emotion.
+- Natural pauses.
+- Emphasis.
+- Pronunciation correction.
+- Voice consistency.
+- Segment-level regeneration.
+- Timing metadata.
+- Audio validation.
+
+Example scene narration configuration:
+
+{
+  "text": "Example narration",
+  "emotion": "confident",
+  "pace": 1.0,
+  "pause_before": 0.5,
+  "pause_after": 0.3,
+  "emphasis": ["important"],
+  "pronunciation": {},
+  "timing": {}
+}
+
+This is a target data contract, not a command to implement it during Phase 0.
+
+## MODULE F — Professional Audio Production
+
+Build a dedicated audio engine.
+
+Support:
+
+- Voice mixing.
+- Background music.
+- Ambient sound.
+- Sound effects.
+- Automatic volume balancing.
+- Voice priority.
+- Music ducking.
+- Silence management.
+- Audio synchronization.
+- Scene-level audio.
+- Full-project audio mastering.
+- Audio QC.
+
+## MODULE G — Human-in-the-Loop Scene Editor
+
+Build a professional scene editor.
+
+Users must be able to:
+
+- Preview scenes.
+- Edit scripts.
+- Replace footage.
+- Change backgrounds.
+- Replace narration.
+- Change voice.
+- Change emotion.
+- Change music.
+- Adjust scene timing.
+- Edit captions.
+- Add sound effects.
+- Delete scenes.
+- Add scenes.
+- Regenerate scenes.
+- Approve individual scenes.
+- Approve final production.
+
+Provide a timeline with separate tracks for:
+
+- Video.
+- Voice.
+- Music.
+- Ambient audio.
+- Sound effects.
+- Captions.
+
+Preserve approved scene versions.
+
+## MODULE H — Automated QC Agent
+
+Create a centralized production quality agent.
+
+Checks:
+
+VIDEO:
+- Resolution.
+- Aspect ratio.
+- FPS.
+- File integrity.
+- Duration.
+- Black frames.
+- Corruption.
+
+AUDIO:
+- Voice presence.
+- Clipping.
+- Silence.
+- Loudness.
+- Synchronization.
+- Missing tracks.
+
+CAPTIONS:
+- Timing.
+- Overflow.
+- Readability.
+- Safe areas.
+- Language.
+
+SCENE:
+- Correct asset.
+- Scene order.
+- Scene duration.
+- Transition integrity.
+- Repeated visuals.
+- Continuity.
+
+IDENTITY:
+- Authorized identity.
+- Correct profile.
+- Approved media.
+
+PROVENANCE:
+- Ownership.
+- License.
+- Commercial-use permission.
+- Attribution.
+
+FINAL:
+- MP4 playback.
+- Video and audio synchronization.
+- Duration compliance.
+- Complete rendering.
+- Export integrity.
+
+The system must distinguish blocking failures from warnings.
+
+Do not mark failed projects as production-ready.
+
+## MODULE I — Unified Creator Dashboard
+
+Eventually consolidate the platform into the following navigation structure:
+
+1. Dashboard.
+2. Projects.
+3. Digital Twin / Identity.
+4. Asset Library.
+5. New Video.
+6. Content Intelligence.
+7. Templates and Styles.
+8. Scene Editor.
+9. Timeline.
+10. Preview.
+11. Production Queue.
+12. QC and Provenance.
+13. Video Library.
+14. Publishing.
+15. Analytics.
+16. Integrations.
+17. Production Settings.
+18. Account and Security.
+
+Preserve useful existing modules and navigation.
+
+Do not redesign the entire application without a documented reason.
+
+## MODULE J — New Video Workflow
+
+The user must be able to create a video through a guided workflow.
+
+Required inputs:
+
+- Topic.
+- Script.
+- Identity profile.
+- Language.
+- Duration.
+- Aspect ratio.
+- Quality mode.
+- Content style.
+- Voice.
+- Visual sources.
+- Music.
+- Production preferences.
+
+Required styles include:
+
+- Educational.
+- Documentary.
+- News.
+- Storytelling.
+- Professional.
+- Casual.
+- Explainer.
+- Marketing.
+- Social media.
+
+The system should generate a production plan before rendering.
+
+Users should be able to inspect and approve the script and scenes.
+
+## MODULE K — Production Queue and Monitoring
+
+Show actual production progress.
+
+Example:
+
+- Understanding content.
+- Writing script.
+- Planning scenes.
+- Selecting assets.
+- Generating voice.
+- Preparing visuals.
+- Assembling scenes.
+- Rendering.
+- Running QC.
+- Finalizing.
+
+Show real progress from backend job states.
+
+Never display fabricated percentages.
+
+For long productions, show the current scene and processing stage.
+
+## MODULE L — Publishing and Analytics
+
+Preserve existing publishing and analytics functionality.
+
+Expand with:
+
+- Export presets.
+- Platform-specific aspect ratios.
+- Thumbnail generation.
+- Captions and descriptions.
+- Metadata.
+- Publishing history.
+- Production analytics.
+- Platform integrations.
+- Future scheduled publishing.
+
+Do not assume that an existing publishing screen proves working external publishing integration. Verify each connector independently.
+
+# 5. TARGET ARCHITECTURE
+
+Long-term architecture:
+
+FRONTEND:
+React + Vite.
+
+BACKEND:
+FastAPI.
+
+DATABASE:
+PostgreSQL for structured metadata.
+
+STORAGE:
+Local filesystem initially, with future object-storage compatibility.
+
+AI:
+Ollama for local intelligence wherever feasible.
+
+TTS:
+Provider-independent service architecture.
+
+MEDIA:
+FFmpeg and FFprobe.
+
+WORKERS:
+Persistent background production jobs.
+
+QC:
+Centralized automated validation.
+
+API:
+Versioned, documented contracts.
+
+The current Express application must remain operational during migration.
+
+Use a modular architecture.
+
+Do not turn every feature into a separate microservice.
+
+Prefer a modular monolith initially.
+
+Do not introduce Redis, Kubernetes, cloud GPUs, managed databases or paid infrastructure without demonstrating necessity and receiving approval.
+
+# 6. ZERO-COST DEVELOPMENT POLICY
+
+Cost control is a mandatory architectural requirement.
+
+Prioritize:
+
+- Existing open-source dependencies.
+- Local processing.
+- Ollama.
+- FFmpeg.
+- Free TTS options.
+- Existing working provider integrations.
+- Local storage.
+- Open-source databases.
+- Free development tools.
+
+Important:
+
+1. Do not assume a free API has unlimited usage.
+2. Check provider rate limits.
+3. Identify external API dependencies.
+4. Identify API-key requirements.
+5. Identify usage charges.
+6. Do not introduce a paid provider without approval.
+7. Do not download large AI models without approval.
+8. Do not introduce GPU requirements without checking hardware.
+9. Keep the application usable when external providers are unavailable.
+10. Provide graceful fallbacks where technically possible.
+
+The target should be a usable local-first platform, not a product that requires continuous paid API consumption.
+
+# 7. FUTURE SAAS FOUNDATION
+
+Plan, but do not implement during Phase 0:
+
+- Multi-user authentication.
+- Account isolation.
+- Identity isolation.
+- Project permissions.
+- Private media storage.
+- Team workspaces.
+- Usage tracking.
+- Storage tracking.
+- Rendering credits.
+- Free and paid plans.
+- Subscriptions.
+- Usage limits.
+- Worker scaling.
+- Cloud storage.
+- Monitoring.
+- Backups.
+- Support tools.
+- Onboarding.
+- Business analytics.
+
+SaaS commercialization must follow reliable local production.
+
+# 8. DEVELOPMENT PHASES
+
+The full development roadmap is:
+
+PHASE 0 — Architecture Audit and Planning.
+
+PHASE 1 — Asset and Identity Engine.
+
+PHASE 2 — Content Intelligence Engine.
+
+PHASE 3 — Voice Engine.
+
+PHASE 4 — Intelligent Visual Engine.
+
+PHASE 5 — Scene Assembly and Editor.
+
+PHASE 6 — Complete 300-Second Rendering Engine.
+
+PHASE 7 — Automated QC Agent.
+
+PHASE 8 — Unified Creator Dashboard.
+
+PHASE 9 — SaaS Foundation.
+
+PHASE 10 — Commercialization and Scaling.
+
+All phases are within the eventual project scope.
+
+However, the currently authorized work is Phase 0 only.
+
+Do not begin Phase 1 automatically.
+
+# 9. PHASE 0 — REQUIRED AUDIT DELIVERABLES
+
+Conduct a comprehensive read-only audit of the existing repository.
+
+## Deliverable 1: Repository Inventory
+
+Document:
+
+- Current branch.
+- Current commit SHA.
+- Directory structure.
+- Frontend modules.
+- Backend modules.
+- API endpoints.
+- Database and storage.
+- Dependencies.
+- External integrations.
+- Tests.
+- Build and deployment configuration.
+
+## Deliverable 2: Existing Feature Matrix
+
+For every existing feature, document:
+
+- Feature name.
+- Implementation status.
+- Relevant source files.
+- API endpoints.
+- Existing tests.
+- Dependencies.
+- Known limitations.
+- Whether it should be reused, improved or replaced.
+
+Use these status labels:
+
+- VERIFIED IMPLEMENTED.
+- PARTIALLY IMPLEMENTED.
+- UI ONLY.
+- PLACEHOLDER.
+- NOT IMPLEMENTED.
+- UNVERIFIED.
+
+A screen or button alone is not proof of working functionality.
+
+## Deliverable 3: REALM Gap Analysis
+
+Map every REALM requirement to the existing implementation.
+
+Use this structure:
+
+| ID | REALM requirement | Existing implementation | Evidence | Status | Required work |
+|---|---|---|---|---|---|
+
+Include every critical issue C01–C16 and all additional modules A–L.
+
+Do not omit features.
+
+## Deliverable 4: API Audit
+
+Document:
+
+- Endpoint.
+- HTTP method.
+- Purpose.
+- Request schema.
+- Response schema.
+- Authentication.
+- Dependencies.
+- Current frontend usage.
+- Migration destination.
+- Compatibility risks.
+
+Identify duplicate and obsolete endpoints.
+
+## Deliverable 5: Data Model Audit
+
+Document existing structures and their relationships.
+
+Identify:
+
+- Current JSON data.
+- User records.
+- Workspace data.
+- Identity records.
+- Projects.
+- Scenes.
+- Videos.
+- Assets.
+- Sessions.
+- Render jobs.
+- Secrets.
+- Audit logs.
+
+Propose a future PostgreSQL schema.
+
+Do not perform migration.
+
+## Deliverable 6: Backend Migration Plan
+
+Prepare an incremental migration map.
+
+For each existing Express module, identify:
+
+- Keep in TypeScript.
+- Wrap with an API contract.
+- Migrate to Python.
+- Replace only if necessary.
+- Retire after verified migration.
+
+Define how the frontend will remain compatible throughout the transition.
+
+Do not rewrite the backend.
+
+## Deliverable 7: Media Engine Audit
+
+Inspect:
+
+- Documentary Director.
+- Documentary Renderer.
+- Documentary Runner.
+- Visual Director.
+- Footage providers.
+- Media processing.
+- FFmpeg commands.
+- TTS integrations.
+- Audio mixing.
+- Captions.
+- Render validation.
+
+Document the current maximum duration, limitations, resource requirements and failure points.
+
+Identify what is already production-ready versus experimental.
+
+## Deliverable 8: Security Audit
+
+Check:
+
+- Secrets.
+- Environment variables.
+- Public data.
+- Authentication.
+- Access control.
+- Uploaded files.
+- Session storage.
+- Git tracking.
+- Private user data.
+- Identity data.
+- Provider credentials.
+
+Report risks without exposing secret values.
+
+Provide a remediation plan.
+
+Do not change Git history or delete data.
+
+## Deliverable 9: Test Coverage Audit
+
+Inspect every test file.
+
+Map test coverage to:
+
+- Authentication.
+- Digital Twin.
+- Asset management.
+- Content intelligence.
+- Scene planning.
+- Footage providers.
+- TTS.
+- Rendering.
+- Audio.
+- Captions.
+- QC.
+- Storage.
+- Recovery.
+
+Identify missing tests.
+
+Do not execute commands that modify repository files, install dependencies or change the environment.
+
+If existing tests can be safely executed in a verified isolated temporary environment, report the proposed test procedure first and obtain approval.
+
+## Deliverable 10: Implementation Matrix
+
+Create a complete implementation matrix with:
+
+| ID | Feature | Existing status | Action | Priority | Dependencies | Acceptance criteria | Phase |
+|---|---|---|---|---|---|---|---|
+
+Classify actions as:
+
+- REUSE.
+- IMPROVE.
+- EXTEND.
+- MIGRATE.
+- BUILD NEW.
+- DEPRECATE.
+- SECURITY FIX.
+
+Include every required feature.
+
+## Deliverable 11: Dependency and Resource Assessment
+
+Identify:
+
+- Required dependencies.
+- Existing dependencies.
+- Proposed additions.
+- CPU requirements.
+- RAM requirements.
+- Disk requirements.
+- GPU requirements.
+- API requirements.
+- External service dependencies.
+- Expected costs.
+
+Do not install anything.
+
+Do not download models.
+
+Do not assume a cloud or GPU environment.
+
+## Deliverable 12: Risk and Execution Plan
+
+For each major implementation task document:
+
+- Technical risk.
+- Data risk.
+- Security risk.
+- Performance risk.
+- Migration risk.
+- Cost risk.
+- Rollback strategy.
+- Dependencies.
+- Testing strategy.
+
+Identify the correct implementation order.
+
+# 10. ACCEPTANCE CRITERIA FOR PHASE 0
+
+Phase 0 is complete only when:
+
+1. The complete repository has been inventoried.
+2. Existing features have been mapped.
+3. All C01–C16 critical issues have been evaluated.
+4. All additional REALM modules A–L have been mapped.
+5. Existing APIs have been documented.
+6. Existing storage has been documented.
+7. Backend migration has been planned.
+8. Security risks have been documented.
+9. Existing tests have been reviewed.
+10. The implementation matrix is complete.
+11. Dependencies and resource requirements are assessed.
+12. Phase 1 dependencies are identified.
+13. No unverified functionality is presented as implemented.
+14. No code or infrastructure changes have been made.
+
+Provide a clear list of unresolved questions and assumptions.
+
+Do not invent repository evidence.
+
+# 11. NON-NEGOTIABLE DEVELOPMENT RULES
+
+These rules apply throughout the entire project.
+
+1. Preserve existing working TwinCatch features.
+2. Never rebuild a working component without a technical reason.
+3. Never replace working code merely to match a preferred framework.
+4. Do not perform a complete backend rewrite.
+5. Do not modify the dashboard unnecessarily.
+6. Do not remove existing functionality.
+7. Maintain API compatibility wherever possible.
+8. Keep all data migration reversible.
+9. Maintain backups before approved migration.
+10. Use modular and maintainable code.
+11. Avoid unnecessary dependencies.
+12. Avoid unnecessary microservices.
+13. Avoid unnecessary containers.
+14. Do not introduce paid services without approval.
+15. Do not introduce mandatory n8n dependencies.
+16. Keep production functional when external APIs fail.
+17. Do not fabricate rendering progress.
+18. Do not claim generated video quality that cannot be verified.
+19. Every scene must be independently manageable.
+20. QC must be mandatory before final production approval.
+21. Protect user identity and voice data.
+22. Require consent for identity replication.
+23. Maintain asset ownership and provenance.
+24. Use real backend validation.
+25. Test each phase independently.
+26. Do not skip acceptance criteria.
+27. Do not proceed to another phase without approval.
+28. Do not commit or deploy without explicit approval.
+
+# 12. APPROVAL AND EXECUTION PROTOCOL
+
+The project must follow this workflow:
+
+INSPECT
+↓
+DOCUMENT
+↓
+IDENTIFY GAPS
+↓
+PREPARE IMPLEMENTATION MATRIX
+↓
+PRESENT FINDINGS
+↓
+WAIT FOR USER APPROVAL
+↓
+IMPLEMENT APPROVED PHASE
+↓
+TEST
+↓
+PRESENT RESULTS
+↓
+WAIT FOR APPROVAL
+↓
+COMMIT OR DEPLOY ONLY WHEN AUTHORIZED
+
+During Phase 0:
+
+- Read repository files.
+- Inspect source code.
+- Inspect existing tests.
+- Inspect dependencies.
+- Inspect architecture.
+- Prepare reports.
+- Prepare recommendations.
+
+STRICTLY PROHIBITED DURING PHASE 0:
+
+- Editing source files.
+- Creating implementation files.
+- Deleting files.
+- Installing packages.
+- Updating dependencies.
+- Modifying environment variables.
+- Changing database schemas.
+- Migrating data.
+- Changing Git history.
+- Creating commits.
+- Pushing changes.
+- Deploying applications.
+- Purchasing services.
+- Enabling paid APIs.
+- Downloading large models.
+- Changing existing application behavior.
+
+# 13. REQUIRED FINAL PHASE 0 REPORT
+
+Present the results in this order:
+
+1. Executive summary.
+2. Repository inventory.
+3. Existing working features.
+4. Partially working features.
+5. Missing features.
+6. All 16 critical issues.
+7. All additional REALM feature gaps.
+8. API inventory.
+9. Data model and storage analysis.
+10. Security findings.
+11. Backend migration plan.
+12. Media engine assessment.
+13. Test coverage.
+14. Dependency and hardware assessment.
+15. Complete implementation matrix.
+16. Recommended development sequence.
+17. Phase 1 readiness checklist.
+18. Risks and unresolved questions.
+
+Include source-file references and line numbers wherever possible.
+
+Distinguish verified findings from recommendations.
+
+Conclude with:
+
+- Phase 0 completion status.
+- Outstanding blockers.
+- Recommended Phase 1 scope.
+- Explicit confirmation that no files were modified.
+- Explicit confirmation that no commit or deployment was performed.
+
+---
+
+# FINAL INSTRUCTION
+
+We are building REALM by evolving TwinCatch AI.
+
+Our objective is a complete, reliable, intelligent, cinematic personal media production platform with genuine Digital Twin capabilities.
+
+The existing application represents valuable development work. Preserve it.
+
+Think like a senior software architect, media-engineering specialist, AI systems engineer and security reviewer.
+
+Prioritize functionality, reliability, maintainability, realistic hardware requirements and zero-cost operation.
+
+**For now, execute Phase 0 ONLY.**
+
+Do not modify the project.
+
+Do not start implementation.
+
+Do not commit.
+
+Do not deploy.
+
+Prepare the complete technical audit and implementation matrix, present the findings, and wait for explicit approval.

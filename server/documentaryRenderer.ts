@@ -213,6 +213,7 @@ async function prepareNormalizedSceneSegment(params: {
   clipDiskPath?: string;
   clipDurationSec?: number;
   portraitDiskPath?: string;
+  presenterIsVideo?: boolean;
   aspectRatio: '9:16' | '16:9' | '1:1';
   colorGrade: ColorGradePreset;
   targetSegDurationSec: number;
@@ -225,7 +226,7 @@ async function prepareNormalizedSceneSegment(params: {
   const hasValidVideo = Boolean(params.clipDiskPath);
   const hasAvatarPip = Boolean(params.scene.includeAvatar && params.portraitDiskPath);
 
-  const args: string[] = ['-y'];
+  const args: string[] = ['-y', '-threads', '1'];
 
   if (hasValidVideo && params.clipDiskPath) {
     const clipDur = params.clipDurationSec || 5;
@@ -235,6 +236,7 @@ async function prepareNormalizedSceneSegment(params: {
       const maxOffset = Math.max(0, clipDur - segDur - 0.2);
       const offset = Number(Math.min(maxOffset, ((params.scene.sceneIndex || 0) % 3) * 0.6).toFixed(2));
       if (offset > 0.1) args.push('-ss', String(offset));
+      args.push('-t', String((segDur + 0.25).toFixed(2)));
     }
     args.push('-i', params.clipDiskPath);
   } else {
@@ -246,23 +248,40 @@ async function prepareNormalizedSceneSegment(params: {
       ['0x1f1826', '0x33273d'],
     ];
     const pal = palettes[(params.scene.sceneIndex || 0) % palettes.length];
-    const gW = Math.max(180, Math.round(width / 3 / 2) * 2);
-    const gH = Math.max(180, Math.round(height / 3 / 2) * 2);
+    const gW = Math.max(180, Math.round(width / 4 / 2) * 2);
+    const gH = Math.max(180, Math.round(height / 4 / 2) * 2);
     args.push(
       '-f',
       'lavfi',
+      '-t',
+      String(segDur),
       '-i',
       `gradients=s=${gW}x${gH}:r=30:c0=${pal[0]}:c1=${pal[1]}:speed=0.04`
     );
   }
 
   if (hasAvatarPip && params.portraitDiskPath) {
-    args.push('-loop', '1', '-i', params.portraitDiskPath);
+    if (params.presenterIsVideo) {
+      args.push('-stream_loop', '-1', '-i', params.portraitDiskPath);
+    } else {
+      args.push('-loop', '1', '-i', params.portraitDiskPath);
+    }
   }
 
+  const tr = params.scene.transitionType || 'cut';
+  const fadeSuffix =
+    tr === 'fade'
+      ? `,fade=t=in:st=0:d=0.16`
+      : tr === 'dissolve'
+        ? `,fade=t=in:st=0:d=0.10`
+        : '';
+
+  // Run colorbalance/grade & fade BEFORE upscaling to Full-HD 1080p so RGB conversion runs on <=540p/270p frames (6-9x faster)
+  const gradeW = Math.max(360, Math.round((width * 0.5) / 2) * 2);
+  const gradeH = Math.max(360, Math.round((height * 0.5) / 2) * 2);
   const baseChain = hasValidVideo
-    ? `[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=30,${grade}`
-    : `[0:v]scale=${width}:${height}:flags=bilinear,setsar=1,fps=30,${grade}`;
+    ? `[0:v]scale=${gradeW}:${gradeH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${gradeW}:${gradeH},fps=30,${grade}${fadeSuffix},scale=${width}:${height}:flags=fast_bilinear,setsar=1`
+    : `[0:v]fps=30,${grade}${fadeSuffix},scale=${width}:${height}:flags=fast_bilinear,setsar=1`;
 
   let filterComplex = '';
   if (hasAvatarPip) {
@@ -272,7 +291,7 @@ async function prepareNormalizedSceneSegment(params: {
     const marginY = params.aspectRatio === '9:16' ? 440 : 120;
     filterComplex =
       `${baseChain}[bg];` +
-      `[1:v]scale=${pipW}:${pipH}:force_original_aspect_ratio=increase,crop=${pipW}:${pipH},setsar=1,format=rgba,pad=${pipW + 8}:${pipH + 8}:4:4:color=#D8B36A@0.9[pip];` +
+      `[1:v]scale=${pipW}:${pipH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${pipW}:${pipH},setsar=1,format=rgba,pad=${pipW + 8}:${pipH + 8}:4:4:color=#D8B36A@0.9[pip];` +
       `[bg][pip]overlay=W-w-${marginX}:H-h-${marginY}:shortest=1,format=yuv420p[vout]`;
   } else {
     filterComplex = `${baseChain},format=yuv420p[vout]`;
@@ -291,7 +310,7 @@ async function prepareNormalizedSceneSegment(params: {
     '-preset',
     'ultrafast',
     '-crf',
-    '17',
+    '21',
     '-r',
     '30',
     '-video_track_timescale',
@@ -299,7 +318,7 @@ async function prepareNormalizedSceneSegment(params: {
     params.outputSegmentPath
   );
 
-  await execFileAsync('ffmpeg', args, { timeout: 120000 });
+  await execFileAsync('ffmpeg', args, { timeout: 60000 });
   return { usedFallback: !hasValidVideo };
 }
 
@@ -315,62 +334,29 @@ async function concatSegmentsWithSmoothTransitions(params: {
     return;
   }
 
-  // Use crisp xfade crossfades when <= 24 segments
-  try {
-    const args: string[] = ['-y'];
-    for (const p of params.segmentPaths) {
-      args.push('-i', p);
-    }
-
-    const filterParts: string[] = [];
-    let currentLabel = '[0:v]';
-    let timelineCursor = params.segmentDurations[0];
-
-    for (let i = 1; i < params.segmentPaths.length; i++) {
-      const tr = params.transitions[i];
-      const fadeDur = tr === 'dissolve' ? 0.28 : tr === 'fade' ? 0.32 : 0.05;
-      const clampedFade = Math.min(fadeDur, Math.max(0.04, params.segmentDurations[i] * 0.25));
-      const offset = Number(Math.max(0.1, timelineCursor - clampedFade).toFixed(3));
-      const nextLabel = i === params.segmentPaths.length - 1 ? '[vcat]' : `[vx${i}]`;
-      const xfadeType = tr === 'fade' ? 'fadeblack' : 'fade';
-      filterParts.push(
-        `${currentLabel}[${i}:v]xfade=transition=${xfadeType}:duration=${clampedFade.toFixed(2)}:offset=${offset}${nextLabel}`
-      );
-      currentLabel = nextLabel;
-      timelineCursor = offset + params.segmentDurations[i];
-    }
-
-    args.push(
-      '-filter_complex',
-      filterParts.join(';'),
-      '-map',
-      '[vcat]',
-      '-an',
-      '-c:v',
-      'libx264',
-      '-preset',
-      'ultrafast',
-      '-crf',
-      '17',
-      '-pix_fmt',
-      'yuv420p',
-      '-r',
-      '30',
-      params.outputVideoPath
-    );
-    await execFileAsync('ffmpeg', args, { timeout: 90000 });
-    return;
-  } catch {
-    // Fallback to lossless concat demuxer if xfade graph fails on unusual host constraints
-    const concatListPath = path.join(params.workDir, 'concat.txt');
-    const lines = params.segmentPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n');
-    await fs.writeFile(concatListPath, lines);
-    await execFileAsync(
-      'ffmpeg',
-      ['-y', '-f', 'concat', '-safe', '0', '-i', concatListPath, '-c', 'copy', params.outputVideoPath],
-      { timeout: 60000 }
-    );
-  }
+  // Uniformly normalized H.264/yuv420p/30fps segments join instantaneously via stream-copy concat
+  // (avoids opening 8-22 parallel Full-HD decoders in a single heavy xfade filter graph).
+  const concatListPath = path.join(params.workDir, 'concat.txt');
+  const lines = params.segmentPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n');
+  await fs.writeFile(concatListPath, lines);
+  await execFileAsync(
+    'ffmpeg',
+    [
+      '-y',
+      '-f',
+      'concat',
+      '-safe',
+      '0',
+      '-i',
+      concatListPath,
+      '-c',
+      'copy',
+      '-avoid_negative_ts',
+      'make_zero',
+      params.outputVideoPath,
+    ],
+    { timeout: 30000 }
+  );
 }
 
 export async function validateRenderedDocumentaryMp4(params: {
@@ -412,14 +398,25 @@ export async function validateRenderedDocumentaryMp4(params: {
       if (d > 0) fps = Number((n / d).toFixed(2));
     }
 
-    // Check black frames across rendered video
+    // Fast 2fps downscaled black-frame verification across full duration
     let nonBlackChecked = false;
     let blackWarning = '';
     try {
       const { stderr } = await execFileAsync(
         'ffmpeg',
-        ['-i', params.videoPath, '-vf', 'blackdetect=d=2.0:pix_th=0.08', '-an', '-f', 'null', '-'],
-        { timeout: 20000 }
+        [
+          '-threads',
+          '2',
+          '-i',
+          params.videoPath,
+          '-vf',
+          'fps=2,scale=320:-2,blackdetect=d=2.0:pix_th=0.08',
+          '-an',
+          '-f',
+          'null',
+          '-',
+        ],
+        { timeout: 12000 }
       );
       nonBlackChecked = true;
       const matches = stderr.match(/black_duration:([0-9.]+)/g) || [];
@@ -475,7 +472,9 @@ export async function validateRenderedDocumentaryMp4(params: {
 export async function renderDocumentaryVideoFFmpeg(params: {
   scenes: DocumentaryScenePlan[];
   clipDiskPaths: Array<string | undefined>;
+  clipDurationsSec?: Array<number | undefined>;
   portraitDiskPath?: string;
+  presenterIsVideo?: boolean;
   audioPath?: string;
   aspectRatio: '9:16' | '16:9' | '1:1';
   colorGrade?: ColorGradePreset;
@@ -486,7 +485,11 @@ export async function renderDocumentaryVideoFFmpeg(params: {
   watermarkText?: string;
   outputVideoPath: string;
   outputThumbPath: string;
-  onStage?: (stage: 'assembling_video' | 'generating_captions' | 'mixing_audio' | 'encoding_mp4' | 'validating_output', detail: string) => void;
+  onStage?: (
+    stage: 'assembling_video' | 'generating_captions' | 'mixing_audio' | 'encoding_mp4' | 'validating_output',
+    detail: string,
+    pctOverride?: number
+  ) => void;
 }): Promise<{
   durationSec: number;
   fallbackSceneCount: number;
@@ -502,7 +505,7 @@ export async function renderDocumentaryVideoFFmpeg(params: {
   await fs.mkdir(path.dirname(params.outputThumbPath), { recursive: true });
 
   try {
-    params.onStage?.('assembling_video', `Normalizing ${params.scenes.length} documentary scenes`);
+    params.onStage?.('assembling_video', `Preparing ${params.scenes.length} documentary scenes`, 57);
 
     const count = params.scenes.length;
     const segmentPaths = new Array<string>(count);
@@ -521,18 +524,20 @@ export async function renderDocumentaryVideoFFmpeg(params: {
 
           const scene = params.scenes[i];
           const tr = scene.transitionType || 'cut';
-          const overlapCompensation =
-            i > 0 ? (tr === 'dissolve' ? 0.28 : tr === 'fade' ? 0.32 : 0.05) : 0;
-          const targetSegDur = Math.max(1.4, scene.estimatedDurationSec + overlapCompensation);
+          const targetSegDur = Math.max(1.4, scene.estimatedDurationSec);
 
           const clipPath = params.clipDiskPaths[i];
           let validClipPath: string | undefined;
-          let clipDur: number | undefined;
+          let clipDur = params.clipDurationsSec?.[i];
           if (clipPath) {
-            const probe = await validateVideoFileWithFfprobe(clipPath);
-            if (probe.valid) {
+            if (clipDur && clipDur > 0.8) {
               validClipPath = clipPath;
-              clipDur = probe.durationSec;
+            } else {
+              const probe = await validateVideoFileWithFfprobe(clipPath);
+              if (probe.valid) {
+                validClipPath = clipPath;
+                clipDur = probe.durationSec;
+              }
             }
           }
 
@@ -542,6 +547,7 @@ export async function renderDocumentaryVideoFFmpeg(params: {
             clipDiskPath: validClipPath,
             clipDurationSec: clipDur,
             portraitDiskPath: params.portraitDiskPath,
+            presenterIsVideo: params.presenterIsVideo,
             aspectRatio: params.aspectRatio,
             colorGrade: params.colorGrade || 'teal_amber_cinema',
             targetSegDurationSec: targetSegDur,
@@ -553,15 +559,17 @@ export async function renderDocumentaryVideoFFmpeg(params: {
           segmentDurations[i] = targetSegDur;
           transitions[i] = tr;
           completedCount++;
+          const segPct = Math.min(72, 57 + Math.round((completedCount / count) * 15));
           params.onStage?.(
             'assembling_video',
-            `Normalized ${completedCount} of ${count} documentary scenes`
+            `Normalized ${completedCount} of ${count} documentary scenes`,
+            segPct
           );
         }
       })
     );
 
-    params.onStage?.('assembling_video', 'Joining documentary scenes with smooth transitions');
+    params.onStage?.('assembling_video', 'Concatenating documentary timeline', 73);
 
     const assembledVideoPath = path.join(workDir, 'assembled_silent.mp4');
     await concatSegmentsWithSmoothTransitions({
@@ -577,7 +585,7 @@ export async function renderDocumentaryVideoFFmpeg(params: {
     // Captions (.ass)
     let assPath: string | null = null;
     if (params.subtitlesEnabled) {
-      params.onStage?.('generating_captions', 'Synchronizing dynamic animated captions');
+      params.onStage?.('generating_captions', 'Synchronizing dynamic animated captions', 76);
       const assContent = buildDocumentaryAssSubtitles({
         scenes: params.scenes,
         aspectRatio: params.aspectRatio,
@@ -587,24 +595,24 @@ export async function renderDocumentaryVideoFFmpeg(params: {
       await fs.writeFile(assPath, assContent, 'utf-8');
     }
 
-    // Optional local ambient documentary bed
+    // Fast 4-second loopable local ambient documentary bed (10x faster than generating full 60s aevalsrc)
     const musicMood: AmbientMusicMood = params.musicMood || 'warm_investigative';
     let musicBedPath: string | null = null;
     if (musicMood !== 'off') {
-      params.onStage?.('mixing_audio', 'Mastering narration and ducked documentary music bed');
+      params.onStage?.('mixing_audio', 'Mastering narration and ducked documentary music bed', 82);
       musicBedPath = path.join(workDir, 'ambient_bed.wav');
       await synthesizeLocalAmbientBedWav({
         mood: musicMood,
-        durationSec: Math.ceil(totalTimelineSec) + 2,
+        durationSec: 4,
         outputWavPath: musicBedPath,
       });
     } else if (params.audioPath) {
-      params.onStage?.('mixing_audio', 'Mastering narration audio track');
+      params.onStage?.('mixing_audio', 'Mastering narration audio track', 82);
     }
 
     // Final master pass: burn ASS captions + optional disclosure watermark + audio/music ducking
-    params.onStage?.('encoding_mp4', 'Encoding final H.264 documentary MP4');
-    const masterArgs: string[] = ['-y', '-i', assembledVideoPath];
+    params.onStage?.('encoding_mp4', 'Encoding final H.264 documentary MP4', 88);
+    const masterArgs: string[] = ['-y', '-threads', '2', '-i', assembledVideoPath];
     let audioInputIdx = -1;
     let musicInputIdx = -1;
 
@@ -613,11 +621,11 @@ export async function renderDocumentaryVideoFFmpeg(params: {
       masterArgs.push('-i', params.audioPath);
       if (musicBedPath) {
         musicInputIdx = 2;
-        masterArgs.push('-i', musicBedPath);
+        masterArgs.push('-stream_loop', '-1', '-t', totalTimelineSec.toFixed(2), '-i', musicBedPath);
       }
     } else if (musicBedPath) {
       musicInputIdx = 1;
-      masterArgs.push('-i', musicBedPath);
+      masterArgs.push('-stream_loop', '-1', '-t', totalTimelineSec.toFixed(2), '-i', musicBedPath);
     }
 
     const vFilters: string[] = [];
@@ -674,9 +682,9 @@ export async function renderDocumentaryVideoFFmpeg(params: {
       '-c:v',
       'libx264',
       '-preset',
-      'veryfast',
+      'ultrafast',
       '-crf',
-      '20',
+      '21',
       '-pix_fmt',
       'yuv420p',
       '-movflags',
@@ -684,7 +692,7 @@ export async function renderDocumentaryVideoFFmpeg(params: {
       params.outputVideoPath
     );
 
-    await execFileAsync('ffmpeg', masterArgs, { timeout: 150000 });
+    await execFileAsync('ffmpeg', masterArgs, { timeout: 120000 });
 
     // Generate poster thumbnail
     await execFileAsync(

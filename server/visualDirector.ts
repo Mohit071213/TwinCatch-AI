@@ -19,6 +19,7 @@ import {
   getPromptTemplateById,
   selectFallbackTemplatesForScript,
 } from '../src/lib/promptLibrary.ts';
+import { safeOutboundFetch } from './networkGuard.ts';
 
 export const SCENE_CACHE_DIR = path.resolve(process.cwd(), 'data', 'scene-cache');
 const PUBLIC_CAST_DIR = path.resolve(process.cwd(), 'public', 'cast');
@@ -504,10 +505,13 @@ interface DownloadedMediaBuffer {
 
 async function downloadCandidateBuffer(cand: CandidateAsset): Promise<DownloadedMediaBuffer | null> {
   try {
-    const resp = await fetch(cand.url, {
-      headers: { 'User-Agent': 'TwinForgeStudio/1.0' },
-      signal: AbortSignal.timeout(3500),
-    });
+    const resp = await safeOutboundFetch(
+      cand.url,
+      {
+        headers: { 'User-Agent': 'TwinForgeStudio/1.0' },
+      },
+      { timeoutMs: 3500, maxRedirects: 2 }
+    );
     if (!resp.ok) return null;
     const ct = (resp.headers.get('content-type') || '').toLowerCase();
     const isGif = ct.includes('image/gif') || cand.isAnimatedGif;

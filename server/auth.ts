@@ -342,3 +342,58 @@ export function resolveAccountOwnerKey(
   if (authUser?.id) return authUser.id;
   return fallbackSessionId;
 }
+
+const AUTH_RATE_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_RATE_MAX_ATTEMPTS = 12;
+const authAttemptBuckets = new Map<string, number[]>();
+
+export function extractAuthClientKey(req: express.Request, emailRaw?: string): string {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const ip = fwd || req.ip || req.socket?.remoteAddress || 'unknown';
+  const email = normalizeAccountEmail(emailRaw || '');
+  return email ? `${ip}::${email}` : `${ip}::global`;
+}
+
+export function checkAuthRateLimit(
+  bucketKey: string,
+  opts?: { maxAttempts?: number; windowMs?: number; nowMs?: number }
+): { allowed: boolean; retryAfterSec?: number; remaining: number } {
+  const now = opts?.nowMs ?? Date.now();
+  const windowMs = opts?.windowMs ?? AUTH_RATE_WINDOW_MS;
+  const maxAttempts = opts?.maxAttempts ?? AUTH_RATE_MAX_ATTEMPTS;
+
+  if (authAttemptBuckets.size > 2000) {
+    for (const [k, stamps] of authAttemptBuckets.entries()) {
+      const fresh = stamps.filter((t) => now - t < windowMs);
+      if (fresh.length === 0) authAttemptBuckets.delete(k);
+      else authAttemptBuckets.set(k, fresh);
+    }
+  }
+
+  const existing = (authAttemptBuckets.get(bucketKey) || []).filter((t) => now - t < windowMs);
+  authAttemptBuckets.set(bucketKey, existing);
+
+  if (existing.length >= maxAttempts) {
+    const oldest = existing[0] ?? now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+    return { allowed: false, retryAfterSec, remaining: 0 };
+  }
+
+  return { allowed: true, remaining: Math.max(0, maxAttempts - existing.length) };
+}
+
+export function recordAuthAttemptFailure(
+  bucketKey: string,
+  opts?: { windowMs?: number; nowMs?: number }
+): void {
+  const now = opts?.nowMs ?? Date.now();
+  const windowMs = opts?.windowMs ?? AUTH_RATE_WINDOW_MS;
+  const existing = (authAttemptBuckets.get(bucketKey) || []).filter((t) => now - t < windowMs);
+  existing.push(now);
+  authAttemptBuckets.set(bucketKey, existing);
+}
+
+export function clearAuthAttemptBucket(bucketKey: string): void {
+  authAttemptBuckets.delete(bucketKey);
+}
+

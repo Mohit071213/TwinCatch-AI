@@ -11,17 +11,24 @@ const execFileAsync = promisify(execFile);
 
 export const FOOTAGE_CACHE_ROOT = path.resolve(process.cwd(), 'data', 'footage-cache');
 const QUERY_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (compliant with Pixabay API cache policy)
-const MAX_VIDEO_DOWNLOAD_BYTES = 65 * 1024 * 1024; // 65 MB safety cap per stock clip
+const MAX_VIDEO_DOWNLOAD_BYTES = 24 * 1024 * 1024; // 24 MB fast stock clip safety cap
 const MAX_CACHE_CLIPS = 160;
+const DNS_CACHE_TTL_MS = 60 * 1000;
+const SAFE_DNS_CACHE = new Map<string, number>();
 
 const ALLOWED_API_HOSTS = new Set(['api.pexels.com', 'pixabay.com']);
 const ALLOWED_MEDIA_HOST_PATTERNS: RegExp[] = [
   /^videos\.pexels\.com$/i,
   /^images\.pexels\.com$/i,
   /^static-videos\.pexels\.com$/i,
+  /^[a-z0-9-]+\.pexels\.com$/i,
   /^player\.vimeo\.com$/i,
   /^[a-z0-9-]+\.vimeocdn\.com$/i,
   /^[a-z0-9.-]+\.akamaized\.net$/i,
+  /^[a-z0-9.-]+\.cloudfront\.net$/i,
+  /^[a-z0-9.-]+\.fastly\.net$/i,
+  /^[a-z0-9.-]+\.cloudflarestream\.com$/i,
+  /^[a-z0-9.-]+\.llnwd\.net$/i,
   /^cdn\.pixabay\.com$/i,
   /^pixabay\.com$/i,
 ];
@@ -91,18 +98,109 @@ export async function validateExternalFootageUrl(
   }
 
   if (!options?.skipDnsCheck) {
-    const resolved = await dns.lookup(host, { all: true }).catch(() => []);
-    if (!resolved.length) {
-      throw new Error(`DNS resolution failed for footage host: ${host}`);
-    }
-    for (const entry of resolved) {
-      if (isPrivateOrReservedIp(entry.address)) {
-        throw new Error(`Blocked private/loopback address resolved for ${host}`);
+    const cachedAt = SAFE_DNS_CACHE.get(host);
+    if (!cachedAt || Date.now() - cachedAt > DNS_CACHE_TTL_MS) {
+      const resolved = await dns.lookup(host, { all: true }).catch(() => []);
+      if (!resolved.length) {
+        throw new Error(`DNS resolution failed for footage host: ${host}`);
       }
+      for (const entry of resolved) {
+        if (isPrivateOrReservedIp(entry.address)) {
+          throw new Error(`Blocked private/loopback address resolved for ${host}`);
+        }
+      }
+      SAFE_DNS_CACHE.set(host, Date.now());
     }
   }
 
   return parsed;
+}
+
+class NonRetryableFootageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NonRetryableFootageError';
+  }
+}
+
+async function readResponseBufferWithTimeout(params: {
+  resp: Response;
+  controller: AbortController;
+  totalTimeoutMs: number;
+  idleTimeoutMs: number;
+  maxBytes: number;
+}): Promise<Buffer> {
+  const { resp, controller, totalTimeoutMs, idleTimeoutMs, maxBytes } = params;
+  const startedAt = Date.now();
+
+  if (!resp.body || typeof resp.body.getReader !== 'function') {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const buf = await Promise.race([
+        resp.arrayBuffer().then((ab) => Buffer.from(ab)),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error(`Footage download exceeded ${totalTimeoutMs}ms deadline.`));
+          }, totalTimeoutMs);
+        }),
+      ]);
+      if (buf.length > maxBytes) {
+        throw new NonRetryableFootageError(
+          `Footage clip exceeded ${Math.round(maxBytes / (1024 * 1024))}MB size cap.`
+        );
+      }
+      return buf;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  const reader = resp.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  while (true) {
+    const elapsed = Date.now() - startedAt;
+    const remainingTotal = totalTimeoutMs - elapsed;
+    if (remainingTotal <= 0) {
+      controller.abort();
+      await reader.cancel().catch(() => {});
+      throw new Error(`Footage download exceeded ${totalTimeoutMs}ms deadline.`);
+    }
+
+    const stepTimeout = Math.min(idleTimeoutMs, remainingTotal);
+    let stepTimer: ReturnType<typeof setTimeout> | undefined;
+    let readRes: ReadableStreamReadResult<Uint8Array>;
+    try {
+      readRes = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => {
+          stepTimer = setTimeout(() => {
+            controller.abort();
+            reject(new Error(`Footage stream stalled for ${stepTimeout}ms.`));
+          }, stepTimeout);
+        }),
+      ]);
+    } finally {
+      if (stepTimer) clearTimeout(stepTimer);
+    }
+
+    if (readRes.done) break;
+    if (readRes.value && readRes.value.byteLength > 0) {
+      totalBytes += readRes.value.byteLength;
+      if (totalBytes > maxBytes) {
+        controller.abort();
+        await reader.cancel().catch(() => {});
+        throw new NonRetryableFootageError(
+          `Footage clip exceeded ${Math.round(maxBytes / (1024 * 1024))}MB size cap.`
+        );
+      }
+      chunks.push(Buffer.from(readRes.value));
+    }
+  }
+
+  return Buffer.concat(chunks, totalBytes);
 }
 
 async function fetchWithSafeRedirects(params: {
@@ -113,27 +211,42 @@ async function fetchWithSafeRedirects(params: {
   maxRedirects?: number;
   fetchFn?: FetchLike;
   skipDnsCheck?: boolean;
+  externalController?: AbortController;
 }): Promise<Response> {
   const fetcher = params.fetchFn || (globalThis.fetch as FetchLike);
-  const maxRedirects = params.maxRedirects ?? 3;
+  const maxRedirects = params.maxRedirects ?? 4;
   let currentUrl = params.url;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    await validateExternalFootageUrl(currentUrl, params.kind, {
-      skipDnsCheck: params.skipDnsCheck,
-    });
+    try {
+      await validateExternalFootageUrl(currentUrl, params.kind, {
+        skipDnsCheck: params.skipDnsCheck,
+      });
+    } catch (err: any) {
+      throw new NonRetryableFootageError(err?.message || 'Blocked footage URL');
+    }
 
-    const resp = await fetcher(currentUrl, {
-      method: 'GET',
-      headers: params.headers,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(params.timeoutMs ?? 15000),
-    });
+    const controller = params.externalController || new AbortController();
+    const timer = params.externalController
+      ? undefined
+      : setTimeout(() => controller.abort(), params.timeoutMs ?? 12000);
+
+    let resp: Response;
+    try {
+      resp = await fetcher(currentUrl, {
+        method: 'GET',
+        headers: params.headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
 
     if (resp.status >= 300 && resp.status < 400) {
       const location = resp.headers.get('location');
       if (!location) {
-        throw new Error(`Redirect response (${resp.status}) missing location header.`);
+        throw new NonRetryableFootageError(`Redirect response (${resp.status}) missing location header.`);
       }
       const nextUrl = new URL(location, currentUrl).toString();
       currentUrl = nextUrl;
@@ -143,7 +256,7 @@ async function fetchWithSafeRedirects(params: {
     return resp;
   }
 
-  throw new Error('Exceeded maximum safe redirect hops while fetching footage.');
+  throw new NonRetryableFootageError('Exceeded maximum safe redirect hops while fetching footage.');
 }
 
 async function fetchWithRetry(params: {
@@ -155,24 +268,30 @@ async function fetchWithRetry(params: {
   fetchFn?: FetchLike;
   skipDnsCheck?: boolean;
 }): Promise<Response> {
-  const maxRetries = params.maxRetries ?? 2;
+  const maxRetries = params.maxRetries ?? 1;
   let lastErr: Error | null = null;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       const resp = await fetchWithSafeRedirects(params);
+      if (resp.status === 400 || resp.status === 401 || resp.status === 403 || resp.status === 404) {
+        return resp;
+      }
       if (resp.status === 429 || resp.status >= 500) {
         if (attempt < maxRetries) {
-          const delayMs = 350 * Math.pow(2, attempt);
+          const delayMs = 300 * Math.pow(2, attempt);
           await new Promise((r) => setTimeout(r, delayMs));
           continue;
         }
       }
       return resp;
     } catch (err: any) {
+      if (err instanceof NonRetryableFootageError) {
+        throw err;
+      }
       lastErr = err instanceof Error ? err : new Error(String(err));
       if (attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, 300 * Math.pow(2, attempt)));
+        await new Promise((r) => setTimeout(r, 250 * Math.pow(2, attempt)));
       }
     }
   }
@@ -224,11 +343,12 @@ function pickBestPexelsVideoFile(
       else if (targetOrientation === 'square' || ori === 'square') s += 15;
       const minSide = Math.min(w, h);
       const maxSide = Math.max(w, h);
-      if (minSide >= 1080 && maxSide <= 2160) s += 35; // Ideal 1080p Full HD
-      else if (minSide >= 720 && maxSide <= 1920) s += 30; // Ideal 720p HD
-      else if (minSide > 1440) s += 18; // 4K usable but heavier download
-      else s += 8;
-      if ((f.quality || '').toLowerCase() === 'hd') s += 8;
+      // Strongly prefer lightweight 720p/540p HD over bloated 1080p/4K files for ultra-fast downloads & decoding
+      if (minSide >= 640 && maxSide <= 1440) s += 40; // Fast 720p HD (ideal speed + crispness)
+      else if (minSide >= 480 && maxSide <= 1080) s += 34; // Lightweight SD/540p
+      else if (minSide >= 960 && maxSide <= 2048) s += 26; // 1080p Full HD (slower)
+      else s += 10; // 4K+ very heavy download
+      if ((f.quality || '').toLowerCase() === 'hd' && maxSide <= 1440) s += 6;
       return s;
     };
     return scoreFile(b) - scoreFile(a);
@@ -414,9 +534,10 @@ function pickBestPixabayVariant(
       const ori = classifyDimensions(w, h);
       let s = ori === targetOrientation ? 40 : 12;
       const minSide = Math.min(w, h);
-      if (minSide >= 1080) s += 35;
-      else if (minSide >= 720) s += 30;
-      else s += 10;
+      const maxSide = Math.max(w, h);
+      if (minSide >= 540 && maxSide <= 1440) s += 38;
+      else if (minSide >= 960 && maxSide <= 2048) s += 26;
+      else s += 12;
       return s;
     };
     return score(b) - score(a);
@@ -578,6 +699,29 @@ function cachePaths(cacheRoot = FOOTAGE_CACHE_ROOT) {
   };
 }
 
+const CACHE_INDEX_LOCKS = new Map<string, Promise<unknown>>();
+const INFLIGHT_CLIP_DOWNLOADS = new Map<string, Promise<any>>();
+
+async function withCacheIndexLock<T>(cacheRoot: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const key = path.resolve(cacheRoot || FOOTAGE_CACHE_ROOT);
+  const prev = CACHE_INDEX_LOCKS.get(key) || Promise.resolve();
+  let release!: () => void;
+  const barrier = new Promise<void>((res) => {
+    release = res;
+  });
+  const chained = prev.then(() => barrier, () => barrier);
+  CACHE_INDEX_LOCKS.set(key, chained);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (CACHE_INDEX_LOCKS.get(key) === chained) {
+      CACHE_INDEX_LOCKS.delete(key);
+    }
+  }
+}
+
 async function readCacheIndex(cacheRoot = FOOTAGE_CACHE_ROOT): Promise<CacheIndex> {
   const { indexFile } = cachePaths(cacheRoot);
   try {
@@ -595,7 +739,7 @@ async function readCacheIndex(cacheRoot = FOOTAGE_CACHE_ROOT): Promise<CacheInde
 async function writeCacheIndex(idx: CacheIndex, cacheRoot = FOOTAGE_CACHE_ROOT): Promise<void> {
   const { root, clipsDir, indexFile } = cachePaths(cacheRoot);
   await fs.mkdir(clipsDir, { recursive: true });
-  const tmp = path.join(root, `index.${Date.now()}.tmp`);
+  const tmp = path.join(root, `index.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`);
   await fs.writeFile(tmp, JSON.stringify(idx, null, 2));
   await fs.rename(tmp, indexFile);
 }
@@ -683,6 +827,7 @@ export async function downloadAndCacheFootageClip(params: {
   cacheRoot?: string;
   fetchFn?: FetchLike;
   skipDnsCheck?: boolean;
+  timeoutMs?: number;
 }): Promise<{
   filePath: string;
   localStreamUrl: string;
@@ -691,110 +836,278 @@ export async function downloadAndCacheFootageClip(params: {
   durationSec: number;
   fromCache: boolean;
 }> {
-  const { clipsDir } = cachePaths(params.cacheRoot);
-  await fs.mkdir(clipsDir, { recursive: true });
+  const { clipsDir, root } = cachePaths(params.cacheRoot);
   const safeClipId = params.candidate.id.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const fileName = `${safeClipId}.mp4`;
-  const targetPath = path.join(clipsDir, fileName);
+  const inflightKey = `${root}:${safeClipId}`;
 
-  // Security check: confine path inside clipsDir
-  const resolvedTarget = path.resolve(targetPath);
-  if (!resolvedTarget.startsWith(path.resolve(clipsDir) + path.sep)) {
-    throw new Error('Blocked unsafe footage cache path traversal.');
+  const existingPromise = INFLIGHT_CLIP_DOWNLOADS.get(inflightKey);
+  if (existingPromise) {
+    return existingPromise;
   }
 
-  // Return cached file if already on disk and valid
-  try {
-    const probe = await validateVideoFileWithFfprobe(resolvedTarget);
-    if (probe.valid) {
-      const idx = await readCacheIndex(params.cacheRoot);
-      if (idx.clips[safeClipId]) {
-        idx.clips[safeClipId].lastUsedAt = new Date().toISOString();
-        await writeCacheIndex(idx, params.cacheRoot);
+  const runPromise = (async () => {
+    await fs.mkdir(clipsDir, { recursive: true });
+    const fileName = `${safeClipId}.mp4`;
+    const targetPath = path.join(clipsDir, fileName);
+
+    // Security check: confine path inside clipsDir
+    const resolvedTarget = path.resolve(targetPath);
+    if (!resolvedTarget.startsWith(path.resolve(clipsDir) + path.sep)) {
+      throw new Error('Blocked unsafe footage cache path traversal.');
+    }
+
+    // Fast cache hit if already on disk and valid
+    try {
+      const idxPre = await readCacheIndex(params.cacheRoot);
+      const indexed = idxPre.clips[safeClipId];
+      if (indexed && indexed.width > 0 && indexed.height > 0 && indexed.durationSec > 0.8) {
+        const stat = await fs.stat(resolvedTarget).catch(() => null);
+        if (stat && stat.size >= 4096) {
+          await withCacheIndexLock(params.cacheRoot, async () => {
+            const idx = await readCacheIndex(params.cacheRoot);
+            if (idx.clips[safeClipId]) {
+              idx.clips[safeClipId].lastUsedAt = new Date().toISOString();
+              await writeCacheIndex(idx, params.cacheRoot);
+            }
+          });
+          return {
+            filePath: resolvedTarget,
+            localStreamUrl: `/api/media/footage-cache/${fileName}`,
+            width: indexed.width,
+            height: indexed.height,
+            durationSec: indexed.durationSec,
+            fromCache: true,
+          };
+        }
       }
-      return {
+
+      const probe = await validateVideoFileWithFfprobe(resolvedTarget);
+      if (probe.valid) {
+        await withCacheIndexLock(params.cacheRoot, async () => {
+          const idx = await readCacheIndex(params.cacheRoot);
+          if (idx.clips[safeClipId]) {
+            idx.clips[safeClipId].lastUsedAt = new Date().toISOString();
+            await writeCacheIndex(idx, params.cacheRoot);
+          }
+        });
+        return {
+          filePath: resolvedTarget,
+          localStreamUrl: `/api/media/footage-cache/${fileName}`,
+          width: probe.width,
+          height: probe.height,
+          durationSec: probe.durationSec,
+          fromCache: true,
+        };
+      }
+    } catch {
+      // Re-download below
+    }
+
+    const perAttemptTimeoutMs = Math.max(4000, Math.min(25000, params.timeoutMs ?? 12000));
+    const maxRetries = 1;
+    let buf: Buffer | null = null;
+    let lastErr: Error | null = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const attemptController = new AbortController();
+      const attemptDeadline = setTimeout(() => attemptController.abort(), perAttemptTimeoutMs);
+      try {
+        const resp = await fetchWithSafeRedirects({
+          url: params.candidate.downloadUrl,
+          kind: 'media',
+          timeoutMs: perAttemptTimeoutMs,
+          fetchFn: params.fetchFn,
+          skipDnsCheck: params.skipDnsCheck,
+          externalController: attemptController,
+        });
+
+        if (resp.status === 400 || resp.status === 401 || resp.status === 403 || resp.status === 404) {
+          throw new NonRetryableFootageError(
+            `Failed to download clip ${params.candidate.id} (HTTP ${resp.status}).`
+          );
+        }
+        if (!resp.ok) {
+          throw new Error(`Failed to download clip ${params.candidate.id} (HTTP ${resp.status}).`);
+        }
+
+        const contentLength = Number(resp.headers.get('content-length') || '0');
+        if (contentLength > MAX_VIDEO_DOWNLOAD_BYTES) {
+          attemptController.abort();
+          throw new NonRetryableFootageError(
+            `Footage clip exceeded ${MAX_VIDEO_DOWNLOAD_BYTES / (1024 * 1024)}MB size cap.`
+          );
+        }
+
+        buf = await readResponseBufferWithTimeout({
+          resp,
+          controller: attemptController,
+          totalTimeoutMs: perAttemptTimeoutMs,
+          idleTimeoutMs: Math.min(6000, perAttemptTimeoutMs),
+          maxBytes: MAX_VIDEO_DOWNLOAD_BYTES,
+        });
+        break;
+      } catch (err: any) {
+        lastErr = err instanceof Error ? err : new Error(String(err));
+        if (err instanceof NonRetryableFootageError || attempt >= maxRetries) {
+          throw lastErr;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      } finally {
+        clearTimeout(attemptDeadline);
+      }
+    }
+
+    if (!buf || buf.length > MAX_VIDEO_DOWNLOAD_BYTES || buf.length < 4096) {
+      throw lastErr || new Error('Downloaded footage clip failed byte-size integrity checks.');
+    }
+
+    const tmpPath = `${resolvedTarget}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+    await fs.writeFile(tmpPath, buf);
+    const probe = await validateVideoFileWithFfprobe(tmpPath);
+    if (!probe.valid) {
+      await fs.unlink(tmpPath).catch(() => {});
+      throw new Error(`Downloaded clip failed ffprobe verification: ${probe.reason}`);
+    }
+
+    await fs.rename(tmpPath, resolvedTarget);
+
+    await withCacheIndexLock(params.cacheRoot, async () => {
+      const idx = await readCacheIndex(params.cacheRoot);
+      idx.clips[safeClipId] = {
+        clipId: safeClipId,
+        provider: params.candidate.provider,
         filePath: resolvedTarget,
-        localStreamUrl: `/api/media/footage-cache/${fileName}`,
+        fileName,
+        creatorName: params.candidate.creatorName,
+        sourcePageUrl: params.candidate.sourcePageUrl,
+        licenseLabel: params.candidate.licenseLabel,
         width: probe.width,
         height: probe.height,
         durationSec: probe.durationSec,
-        fromCache: true,
+        sizeBytes: buf!.length,
+        cachedAt: new Date().toISOString(),
+        lastUsedAt: new Date().toISOString(),
       };
-    }
-  } catch {
-    // Re-download below
+
+      // LRU prune if exceeding MAX_CACHE_CLIPS
+      const entries = Object.values(idx.clips);
+      if (entries.length > MAX_CACHE_CLIPS) {
+        entries.sort((a, b) => a.lastUsedAt.localeCompare(b.lastUsedAt));
+        const toRemove = entries.slice(0, entries.length - MAX_CACHE_CLIPS);
+        for (const victim of toRemove) {
+          delete idx.clips[victim.clipId];
+          await fs.unlink(victim.filePath).catch(() => {});
+        }
+      }
+      await writeCacheIndex(idx, params.cacheRoot);
+    });
+
+    return {
+      filePath: resolvedTarget,
+      localStreamUrl: `/api/media/footage-cache/${fileName}`,
+      width: probe.width,
+      height: probe.height,
+      durationSec: probe.durationSec,
+      fromCache: false,
+    };
+  })();
+
+  INFLIGHT_CLIP_DOWNLOADS.set(inflightKey, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    INFLIGHT_CLIP_DOWNLOADS.delete(inflightKey);
   }
+}
 
-  const resp = await fetchWithRetry({
-    url: params.candidate.downloadUrl,
-    kind: 'media',
-    timeoutMs: 35000,
-    maxRetries: 2,
-    fetchFn: params.fetchFn,
-    skipDnsCheck: params.skipDnsCheck,
-  });
+export async function prefetchFootageQueries(params: {
+  queries: string[];
+  aspectRatio: '9:16' | '16:9' | '1:1';
+  targetDurationSec: number;
+  pexelsApiKey?: string | null;
+  pixabayApiKey?: string | null;
+  cacheRoot?: string;
+  fetchFn?: FetchLike;
+  skipDnsCheck?: boolean;
+}): Promise<void> {
+  const uniqueQueries = Array.from(
+    new Set(params.queries.map((q) => q.trim()).filter(Boolean))
+  ).slice(0, 16);
+  if (!uniqueQueries.length) return;
 
-  if (!resp.ok) {
-    throw new Error(`Failed to download clip ${params.candidate.id} (HTTP ${resp.status}).`);
-  }
-
-  const contentLength = Number(resp.headers.get('content-length') || '0');
-  if (contentLength > MAX_VIDEO_DOWNLOAD_BYTES) {
-    throw new Error(`Footage clip exceeded ${MAX_VIDEO_DOWNLOAD_BYTES / (1024 * 1024)}MB size cap.`);
-  }
-
-  const buf = Buffer.from(await resp.arrayBuffer());
-  if (buf.length > MAX_VIDEO_DOWNLOAD_BYTES || buf.length < 4096) {
-    throw new Error('Downloaded footage clip failed byte-size integrity checks.');
-  }
-
-  const tmpPath = `${resolvedTarget}.${Date.now()}.tmp`;
-  await fs.writeFile(tmpPath, buf);
-  const probe = await validateVideoFileWithFfprobe(tmpPath);
-  if (!probe.valid) {
-    await fs.unlink(tmpPath).catch(() => {});
-    throw new Error(`Downloaded clip failed ffprobe verification: ${probe.reason}`);
-  }
-
-  await fs.rename(tmpPath, resolvedTarget);
+  const provider: 'pexels' | 'pixabay' | null = params.pexelsApiKey
+    ? 'pexels'
+    : params.pixabayApiKey
+      ? 'pixabay'
+      : null;
+  const apiKey = (params.pexelsApiKey || params.pixabayApiKey || '').trim();
+  if (!provider || !apiKey) return;
 
   const idx = await readCacheIndex(params.cacheRoot);
-  idx.clips[safeClipId] = {
-    clipId: safeClipId,
-    provider: params.candidate.provider,
-    filePath: resolvedTarget,
-    fileName,
-    creatorName: params.candidate.creatorName,
-    sourcePageUrl: params.candidate.sourcePageUrl,
-    licenseLabel: params.candidate.licenseLabel,
-    width: probe.width,
-    height: probe.height,
-    durationSec: probe.durationSec,
-    sizeBytes: buf.length,
-    cachedAt: new Date().toISOString(),
-    lastUsedAt: new Date().toISOString(),
-  };
+  const now = Date.now();
+  const missing = uniqueQueries.filter((q) => {
+    const hit = idx.queries[buildQueryCacheKey(provider, q, params.aspectRatio)];
+    return !(hit && hit.expiresAt > now && hit.candidates.length > 0);
+  });
+  if (!missing.length) return;
 
-  // LRU prune if exceeding MAX_CACHE_CLIPS
-  const entries = Object.values(idx.clips);
-  if (entries.length > MAX_CACHE_CLIPS) {
-    entries.sort((a, b) => a.lastUsedAt.localeCompare(b.lastUsedAt));
-    const toRemove = entries.slice(0, entries.length - MAX_CACHE_CLIPS);
-    for (const victim of toRemove) {
-      delete idx.clips[victim.clipId];
-      await fs.unlink(victim.filePath).catch(() => {});
-    }
+  const fetchedEntries: Array<{ key: string; candidates: FootageClipCandidate[] }> = [];
+  let cursor = 0;
+  const workerCount = Math.min(4, missing.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const i = cursor++;
+        if (i >= missing.length) break;
+        const q = missing[i];
+        try {
+          const res =
+            provider === 'pexels'
+              ? await searchPexelsVideos({
+                  query: q,
+                  keywords: [q],
+                  aspectRatio: params.aspectRatio,
+                  targetDurationSec: params.targetDurationSec,
+                  apiKey,
+                  fetchFn: params.fetchFn,
+                  skipDnsCheck: params.skipDnsCheck,
+                })
+              : await searchPixabayVideos({
+                  query: q,
+                  keywords: [q],
+                  aspectRatio: params.aspectRatio,
+                  targetDurationSec: params.targetDurationSec,
+                  apiKey,
+                  fetchFn: params.fetchFn,
+                  skipDnsCheck: params.skipDnsCheck,
+                });
+          if (res.candidates.length > 0) {
+            fetchedEntries.push({
+              key: buildQueryCacheKey(provider, q, params.aspectRatio),
+              candidates: res.candidates,
+            });
+          }
+        } catch {
+          // Ignore individual prefetch failure; per-scene fallback search handles retries
+        }
+      }
+    })
+  );
+
+  if (fetchedEntries.length > 0) {
+    const ts = new Date().toISOString();
+    await withCacheIndexLock(params.cacheRoot, async () => {
+      const latest = await readCacheIndex(params.cacheRoot);
+      for (const entry of fetchedEntries) {
+        latest.queries[entry.key] = {
+          cachedAt: ts,
+          expiresAt: Date.now() + QUERY_CACHE_TTL_MS,
+          candidates: entry.candidates,
+        };
+      }
+      await writeCacheIndex(latest, params.cacheRoot);
+    });
   }
-  await writeCacheIndex(idx, params.cacheRoot);
-
-  return {
-    filePath: resolvedTarget,
-    localStreamUrl: `/api/media/footage-cache/${fileName}`,
-    width: probe.width,
-    height: probe.height,
-    durationSec: probe.durationSec,
-    fromCache: false,
-  };
 }
 
 export async function searchFootageWithProviderOrder(params: {
@@ -847,12 +1160,17 @@ export async function searchFootageWithProviderOrder(params: {
             skipDnsCheck: params.skipDnsCheck,
           });
     if (res.candidates.length > 0) {
-      idx.queries[cacheKey] = {
+      const entry = {
         cachedAt: new Date().toISOString(),
         expiresAt: now + QUERY_CACHE_TTL_MS,
         candidates: res.candidates,
       };
-      await writeCacheIndex(idx, params.cacheRoot);
+      idx.queries[cacheKey] = entry;
+      await withCacheIndexLock(params.cacheRoot, async () => {
+        const latest = await readCacheIndex(params.cacheRoot);
+        latest.queries[cacheKey] = entry;
+        await writeCacheIndex(latest, params.cacheRoot);
+      });
     }
     return res;
   };
@@ -983,11 +1301,13 @@ export async function listCachedFootageMetadata(cacheRoot = FOOTAGE_CACHE_ROOT) 
 }
 
 export async function deleteCachedFootageClip(clipId: string, cacheRoot = FOOTAGE_CACHE_ROOT) {
-  const idx = await readCacheIndex(cacheRoot);
-  const existing = idx.clips[clipId];
-  if (!existing) return false;
-  delete idx.clips[clipId];
-  await fs.unlink(existing.filePath).catch(() => {});
-  await writeCacheIndex(idx, cacheRoot);
-  return true;
+  return withCacheIndexLock(cacheRoot, async () => {
+    const idx = await readCacheIndex(cacheRoot);
+    const existing = idx.clips[clipId];
+    if (!existing) return false;
+    delete idx.clips[clipId];
+    await fs.unlink(existing.filePath).catch(() => {});
+    await writeCacheIndex(idx, cacheRoot);
+    return true;
+  });
 }
