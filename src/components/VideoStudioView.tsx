@@ -46,7 +46,12 @@ import type {
   WorkspaceState,
   WritingStyleMode,
 } from '../types';
-import { apiRequest, formatCurrency } from '../lib/api';
+import {
+  apiRequest,
+  downloadMediaFile,
+  fetchAuthenticatedMediaBlob,
+  formatCurrency,
+} from '../lib/api';
 import { renderCanvasMotionVideo } from '../lib/canvasAnimator';
 import { FREE_HINDI_VOICES, GEMINI_STUDIO_VOICES, defaultVoiceForProvider } from '../lib/voices';
 import { DocumentaryStudioSection } from './DocumentaryStudioSection';
@@ -178,6 +183,54 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
     'Every creator assumes camera gear drives retention, when clarity in the first three seconds decides everything.'
   );
   const [error, setError] = useState('');
+  const [downloadPct, setDownloadPct] = useState<number | null>(null);
+  const [fallbackBlobUrl, setFallbackBlobUrl] = useState('');
+  const [videoFallbackBusy, setVideoFallbackBusy] = useState(false);
+
+  useEffect(() => {
+    setFallbackBlobUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return '';
+    });
+  }, [latestVideo?.videoUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (fallbackBlobUrl) URL.revokeObjectURL(fallbackBlobUrl);
+    };
+  }, [fallbackBlobUrl]);
+
+  const handleDownloadLatestMp4 = async () => {
+    if (!latestVideo || downloadPct !== null) return;
+    setError('');
+    setDownloadPct(0);
+    try {
+      await downloadMediaFile(
+        latestVideo.videoUrl,
+        `${latestVideo.id}.mp4`,
+        mode,
+        (pct) => setDownloadPct(pct)
+      );
+    } catch (err: any) {
+      setError(err.message || 'Could not download MP4.');
+    } finally {
+      setDownloadPct(null);
+    }
+  };
+
+  const handleVideoPlaybackError = async () => {
+    if (!latestVideo || fallbackBlobUrl || videoFallbackBusy) return;
+    setVideoFallbackBusy(true);
+    try {
+      const { blob } = await fetchAuthenticatedMediaBlob(latestVideo.videoUrl, mode);
+      const nextUrl = URL.createObjectURL(blob);
+      setFallbackBlobUrl(nextUrl);
+    } catch (err: any) {
+      setError(err.message || 'Video playback failed. Please try downloading the MP4.');
+    } finally {
+      setVideoFallbackBusy(false);
+    }
+  };
 
   // Auto-align recommended providers when quality mode changes (preserving explicit user control)
   const applyQualityTier = (tier: QualityTier) => {
@@ -1271,6 +1324,16 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
                     >
                       {voiceProvider === 'free_hindi_neural' ? (
                         <>
+                          {(workspace.twin.customVoiceProfiles || []).length > 0 && (
+                            <optgroup label="My Saved Own Voice Profiles ($0.00 · Calibrated)">
+                              {(workspace.twin.customVoiceProfiles || []).map((cv) => (
+                                <option key={cv.id} value={`custom:${cv.id}`}>
+                                  {cv.name} · Own Voice ({cv.language} · {cv.pitchOffsetHz >= 0 ? '+' : ''}
+                                  {cv.pitchOffsetHz}Hz)
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
                           <optgroup label="Male — Conversational Hindi / Hinglish">
                             {FREE_HINDI_VOICES.filter((v) => v.gender === 'Male').map((v) => (
                               <option key={v.id} value={v.id}>
@@ -1878,14 +1941,15 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
                   </div>
                 </div>
                 {latestVideo && (
-                  <a
-                    href={latestVideo.videoUrl}
-                    download={`${latestVideo.id}.mp4`}
-                    className="px-3 py-1.5 bg-[#2A2824] border border-[#3E3B35] text-[12px] rounded-sm inline-flex items-center gap-1.5 hover:border-[#B69A65]"
+                  <button
+                    type="button"
+                    disabled={downloadPct !== null}
+                    onClick={handleDownloadLatestMp4}
+                    className="px-3 py-1.5 bg-[#2A2824] border border-[#3E3B35] text-[12px] rounded-sm inline-flex items-center gap-1.5 hover:border-[#B69A65] whitespace-nowrap shrink-0 disabled:opacity-60"
                   >
                     <Download className="w-3.5 h-3.5 text-[#B69A65]" />
-                    <span>MP4</span>
-                  </a>
+                    <span>{downloadPct !== null ? `Saving ${downloadPct}%` : 'MP4'}</span>
+                  </button>
                 )}
               </div>
 
@@ -1923,14 +1987,23 @@ export const VideoStudioView: React.FC<VideoStudioViewProps> = ({
                 )}
                 {!(renderBusy && visualProvider === 'free_canvas_animator') &&
                   (latestVideo ? (
-                    <video
-                      key={latestVideo.videoUrl}
-                      src={latestVideo.videoUrl}
-                      poster={latestVideo.thumbnailUrl}
-                      controls
-                      playsInline
-                      className="max-h-[420px] w-full object-contain"
-                    />
+                    <div className="relative w-full flex items-center justify-center">
+                      <video
+                        key={fallbackBlobUrl || latestVideo.videoUrl}
+                        src={fallbackBlobUrl || latestVideo.videoUrl}
+                        poster={latestVideo.thumbnailUrl}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        onError={() => void handleVideoPlaybackError()}
+                        className="max-h-[420px] w-full object-contain"
+                      />
+                      {videoFallbackBusy && (
+                        <div className="absolute inset-x-3 bottom-12 bg-[#1A1917]/90 border border-[#B69A65]/50 px-3 py-1.5 rounded-sm text-[11.5px] font-mono text-[#F6F3EC] text-center">
+                          Buffering MP4 stream for playback...
+                        </div>
+                      )}
+                    </div>
                   ) : (
                     <div className="text-center px-6 space-y-2 text-[#77766F]">
                       <Film className="w-8 h-8 mx-auto text-[#B69A65]/60" />

@@ -1,7 +1,13 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Download, Play, Send, Trash2, X, XCircle } from 'lucide-react';
 import type { VideoRenderJob, WorkspaceMode, WorkspaceState } from '../types';
-import { apiRequest, formatCurrency, formatDateShort } from '../lib/api';
+import {
+  apiRequest,
+  downloadMediaFile,
+  fetchAuthenticatedMediaBlob,
+  formatCurrency,
+  formatDateShort,
+} from '../lib/api';
 
 interface VideoLibraryViewProps {
   workspace: WorkspaceState;
@@ -19,6 +25,47 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
   const [filter, setFilter] = useState<'all' | 'approved' | 'pending' | 'rejected'>('all');
   const [screeningVideo, setScreeningVideo] = useState<VideoRenderJob | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [downloadPct, setDownloadPct] = useState<number>(0);
+  const [downloadError, setDownloadError] = useState('');
+  const [modalBlobUrl, setModalBlobUrl] = useState('');
+
+  useEffect(() => {
+    setModalBlobUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return '';
+    });
+  }, [screeningVideo?.videoUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (modalBlobUrl) URL.revokeObjectURL(modalBlobUrl);
+    };
+  }, [modalBlobUrl]);
+
+  const handleDownloadMp4 = async (vid: VideoRenderJob) => {
+    if (downloadingId) return;
+    setDownloadError('');
+    setDownloadingId(vid.id);
+    setDownloadPct(0);
+    try {
+      await downloadMediaFile(vid.videoUrl, `${vid.id}.mp4`, mode, (pct) => setDownloadPct(pct));
+    } catch (err: any) {
+      setDownloadError(err.message || 'Could not download MP4.');
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
+  const handleModalVideoError = async () => {
+    if (!screeningVideo || modalBlobUrl) return;
+    try {
+      const { blob } = await fetchAuthenticatedMediaBlob(screeningVideo.videoUrl, mode);
+      setModalBlobUrl(URL.createObjectURL(blob));
+    } catch {
+      // allow user to download directly via authenticated button
+    }
+  };
 
   const filtered = workspace.videos.filter((v) =>
     filter === 'all' ? true : v.reviewStatus === filter
@@ -72,6 +119,12 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
           ))}
         </div>
       </div>
+
+      {downloadError && (
+        <div className="p-3.5 bg-[#9E3B33]/10 border border-[#9E3B33]/30 text-[#9E3B33] text-[13px] rounded-sm">
+          {downloadError}
+        </div>
+      )}
 
       {filtered.length === 0 ? (
         <div className="bg-[#FFFFFF] border border-[#E4DDD0] rounded-sm p-12 text-center text-[14px] text-[#77766F]">
@@ -162,14 +215,15 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
                   >
                     <XCircle className="w-4 h-4" />
                   </button>
-                  <a
-                    href={vid.videoUrl}
-                    download={`${vid.id}.mp4`}
-                    className="p-1.5 border border-[#E4DDD0] bg-[#FFFFFF] text-[#242421] hover:border-[#B69A65] rounded-sm"
-                    title="Download MP4"
+                  <button
+                    type="button"
+                    disabled={downloadingId === vid.id}
+                    onClick={() => handleDownloadMp4(vid)}
+                    className="p-1.5 border border-[#E4DDD0] bg-[#FFFFFF] text-[#242421] hover:border-[#B69A65] rounded-sm disabled:opacity-50"
+                    title={downloadingId === vid.id ? `Downloading ${downloadPct}%` : 'Download MP4'}
                   >
                     <Download className="w-4 h-4" />
-                  </a>
+                  </button>
                   <button
                     type="button"
                     onClick={() => handleDelete(vid.id)}
@@ -214,13 +268,14 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
             </div>
             <div className="bg-[#0F0E0D] flex items-center justify-center p-4">
               <video
-                key={screeningVideo.videoUrl}
-                src={screeningVideo.videoUrl}
+                key={modalBlobUrl || screeningVideo.videoUrl}
+                src={modalBlobUrl || screeningVideo.videoUrl}
                 poster={screeningVideo.thumbnailUrl}
                 controls
                 autoPlay
                 playsInline
-                preload="auto"
+                preload="metadata"
+                onError={() => void handleModalVideoError()}
                 className="max-h-[60vh] w-full object-contain"
               />
             </div>
@@ -234,14 +289,17 @@ export const VideoLibraryView: React.FC<VideoLibraryViewProps> = ({
                 >
                   Approve
                 </button>
-                <a
-                  href={screeningVideo.videoUrl}
-                  download={`${screeningVideo.id}.mp4`}
-                  className="px-3 py-1.5 bg-[#2A2824] border border-[#3E3B35] text-[#F6F3EC] rounded-sm font-sans font-semibold inline-flex items-center gap-1.5"
+                <button
+                  type="button"
+                  disabled={downloadingId === screeningVideo.id}
+                  onClick={() => handleDownloadMp4(screeningVideo)}
+                  className="px-3 py-1.5 bg-[#2A2824] border border-[#3E3B35] text-[#F6F3EC] rounded-sm font-sans font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
                 >
                   <Download className="w-3.5 h-3.5 text-[#B69A65]" />
-                  <span>Download MP4</span>
-                </a>
+                  <span>
+                    {downloadingId === screeningVideo.id ? `Saving ${downloadPct}%` : 'Download MP4'}
+                  </span>
+                </button>
               </div>
             </div>
           </div>

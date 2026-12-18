@@ -1,9 +1,9 @@
 /**
  * Downscales giant raw camera photos (e.g., 12MP–50MP smartphone JPEGs) cleanly
- * to a studio-ready max dimension (1800px) before upload so browser iframe tabs
+ * to Full HD 1080p max dimension (1920px) before upload so browser iframe tabs
  * never exhaust GPU/renderer memory when viewing or uploading 6+ portraits.
  */
-export async function prepareUploadImage(file: File, maxDim = 1800): Promise<File> {
+export async function prepareUploadImage(file: File, maxDim = 1920): Promise<File> {
   if (!file.type.startsWith('image/') || file.type === 'image/gif' || file.type === 'image/svg+xml') {
     return file;
   }

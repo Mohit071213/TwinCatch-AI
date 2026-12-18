@@ -64,6 +64,38 @@ export type VoiceProsodyPreset =
 
 export type VoicePitchWarmth = 'warm' | 'natural' | 'bright';
 
+export type VoiceWarmthEqProfile = 'deep_warm' | 'balanced_studio' | 'crisp_bright';
+
+export interface CustomVoiceProfile {
+  id: string;
+  name: string;
+  sourceSampleId: string;
+  sourceSampleLabel: string;
+  baseProvider: VoiceProviderId;
+  baseVoiceId: string;
+  language: TwinLanguage;
+  prosodyPreset: VoiceProsodyPreset;
+  pitchWarmth: VoicePitchWarmth;
+  pitchOffsetHz: number;
+  pace: number;
+  naturalPauses: boolean;
+  warmthEqProfile: VoiceWarmthEqProfile;
+  measuredSummary: string;
+  createdAt: string;
+}
+
+export interface UploadOptimizationSummary {
+  optimized: boolean;
+  kind: 'image' | 'video' | 'audio';
+  originalBytes: number;
+  finalBytes: number;
+  savedBytes: number;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  summary: string;
+}
+
 export interface PersonalityProfile {
   creatorName: string;
   handle: string;
@@ -156,6 +188,7 @@ export interface UnifiedAssetRecord {
 export interface TwinProfile {
   faceAssets: FaceAsset[];
   voiceSamples: VoiceSample[];
+  customVoiceProfiles?: CustomVoiceProfile[];
   personality: PersonalityProfile;
   consent: ConsentRecord;
   readiness: TwinReadiness;
@@ -854,6 +887,7 @@ export interface WorkspaceState {
   mode: WorkspaceMode;
   twin: TwinProfile;
   assets?: UnifiedAssetRecord[];
+  lastUploadOptimization?: UploadOptimizationSummary;
   trends: TrendItem[];
   onlineIdeas?: OnlineViralIdea[];
   scripts: ContentScriptPack[];

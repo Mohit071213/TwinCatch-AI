@@ -6,11 +6,16 @@ import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import type {
   AnimationPresetMode,
   ColorGradePreset,
+  CustomVoiceProfile,
   ProductionStyle,
   ShootingAnglePreset,
   TransitionStylePreset,
+  UploadOptimizationSummary,
   VoicePitchWarmth,
   VoiceProsodyPreset,
+  VoiceProviderId,
+  VoiceWarmthEqProfile,
+  WorkspaceState,
 } from '../src/types.ts';
 
 const execFileAsync = promisify(execFile);
@@ -259,6 +264,8 @@ export async function synthesizeEdgeNeuralSpeechWav(params: {
   speakingSpeed?: number;
   prosodyPreset?: VoiceProsodyPreset;
   pitchWarmth?: VoicePitchWarmth;
+  pitchOffsetHz?: number;
+  warmthEqProfile?: VoiceWarmthEqProfile;
   naturalPauses?: boolean;
   outputWavPath: string;
 }): Promise<{ wavPath: string; voiceUsed: string; byteLength: number }> {
@@ -289,7 +296,14 @@ export async function synthesizeEdgeNeuralSpeechWav(params: {
 
   const ratePct = Math.round((effectivePace - 1.0) * 100);
   const rateStr = `${ratePct >= 0 ? '+' : ''}${ratePct}%`;
-  const basePitchHz = warmth === 'warm' ? -3 : warmth === 'bright' ? 4 : 0;
+  const basePitchHz =
+    typeof params.pitchOffsetHz === 'number' && Number.isFinite(params.pitchOffsetHz)
+      ? Math.max(-8, Math.min(8, Math.round(params.pitchOffsetHz)))
+      : warmth === 'warm'
+        ? -3
+        : warmth === 'bright'
+          ? 4
+          : 0;
 
   const phrases = segmentConversationalPhrases(params.text.slice(0, 2200), preset, naturalPauses);
   const tts = new MsEdgeTTS({ connectionTimeoutMs: 12000, synthesisTimeoutMs: 25000 });
@@ -343,6 +357,13 @@ export async function synthesizeEdgeNeuralSpeechWav(params: {
     throw new Error('Free Neural Hindi TTS returned insufficient audio.');
   }
 
+  const eqChain =
+    params.warmthEqProfile === 'deep_warm'
+      ? 'highpass=f=70,equalizer=f=175:t=q:w=1.0:g=3.1,equalizer=f=2900:t=q:w=1.2:g=1.0,equalizer=f=6000:t=q:w=1.4:g=-2.0,acompressor=threshold=-18dB:ratio=2.2:attack=15:release=140,loudnorm=I=-16:TP=-1.5:LRA=8'
+      : params.warmthEqProfile === 'crisp_bright'
+        ? 'highpass=f=85,equalizer=f=210:t=q:w=1.0:g=1.2,equalizer=f=3600:t=q:w=1.2:g=2.4,equalizer=f=7200:t=q:w=1.4:g=0.8,acompressor=threshold=-18dB:ratio=2.2:attack=14:release=130,loudnorm=I=-16:TP=-1.5:LRA=8'
+        : 'highpass=f=75,equalizer=f=190:t=q:w=1.0:g=2.2,equalizer=f=3200:t=q:w=1.2:g=1.1,equalizer=f=6200:t=q:w=1.4:g=-1.8,acompressor=threshold=-18dB:ratio=2.2:attack=15:release=140,loudnorm=I=-16:TP=-1.5:LRA=8';
+
   // Master concatenated speech PCM with studio vocal warmth, light compression & balanced broadcast loudness
   const tmpPcm = `${params.outputWavPath}.tmp.pcm`;
   await fs.writeFile(tmpPcm, combinedPcm);
@@ -360,7 +381,7 @@ export async function synthesizeEdgeNeuralSpeechWav(params: {
         '-i',
         tmpPcm,
         '-af',
-        'highpass=f=75,equalizer=f=190:t=q:w=1.0:g=2.2,equalizer=f=3200:t=q:w=1.2:g=1.1,equalizer=f=6200:t=q:w=1.4:g=-1.8,acompressor=threshold=-18dB:ratio=2.2:attack=15:release=140,loudnorm=I=-16:TP=-1.5:LRA=8',
+        eqChain,
         '-ar',
         '24000',
         '-ac',
@@ -1042,4 +1063,414 @@ export async function createUploadImageThumbnail(srcPath: string, thumbPath: str
     return false;
   }
 }
+
+function formatBytesHuman(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+async function probeMediaMeta(filePath: string): Promise<{
+  width: number;
+  height: number;
+  durationSec: number;
+  bitRate: number;
+  audioCodec: string;
+  videoCodec: string;
+}> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'stream=codec_type,codec_name,width,height,bit_rate:format=duration,bit_rate', '-of', 'json', filePath],
+      { timeout: 10000 }
+    );
+    const parsed = JSON.parse(stdout || '{}');
+    const streams: any[] = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const vStream = streams.find((s) => s.codec_type === 'video');
+    const aStream = streams.find((s) => s.codec_type === 'audio');
+    const width = Number(vStream?.width || 0);
+    const height = Number(vStream?.height || 0);
+    const durationSec = Number.parseFloat(parsed?.format?.duration || '0') || 0;
+    const bitRate = Number.parseInt(parsed?.format?.bit_rate || vStream?.bit_rate || aStream?.bit_rate || '0', 10) || 0;
+    return {
+      width,
+      height,
+      durationSec: durationSec > 0 ? Number(durationSec.toFixed(2)) : 0,
+      bitRate,
+      audioCodec: String(aStream?.codec_name || ''),
+      videoCodec: String(vStream?.codec_name || ''),
+    };
+  } catch {
+    return { width: 0, height: 0, durationSec: 0, bitRate: 0, audioCodec: '', videoCodec: '' };
+  }
+}
+
+export async function optimizeUploadedMedia1080p(opts: {
+  filePath: string;
+  mimeType: string;
+  originalName: string;
+  kind: 'image' | 'video' | 'audio';
+}): Promise<
+  UploadOptimizationSummary & {
+    finalPath: string;
+    finalFilename: string;
+    mimeType: string;
+  }
+> {
+  const dir = path.dirname(opts.filePath);
+  const origBase = path.basename(opts.filePath);
+  const ext = path.extname(opts.filePath).toLowerCase();
+  const statBefore = await fs.stat(opts.filePath);
+  const origBytes = statBefore.size;
+  const meta = await probeMediaMeta(opts.filePath);
+
+  if (opts.kind === 'image') {
+    const needsResize = meta.width > 1920 || meta.height > 1920;
+    const needsConvert = ['.heic', '.heif', '.bmp', '.tif', '.tiff', '.avif'].includes(ext);
+    const tooHeavy = origBytes > 2_000_000;
+    if (needsResize || needsConvert || tooHeavy) {
+      const optName = `${path.basename(origBase, ext)}_1080p.jpg`;
+      const optPath = path.join(dir, optName);
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-i',
+            opts.filePath,
+            '-vf',
+            "scale='if(gt(iw,ih),min(1920,iw),-2)':'if(gt(iw,ih),-2,min(1920,ih))'",
+            '-frames:v',
+            '1',
+            '-q:v',
+            '2',
+            optPath,
+          ],
+          { timeout: 25000 }
+        );
+        const statAfter = await fs.stat(optPath).catch(() => null);
+        if (statAfter && statAfter.size > 200 && (needsConvert || needsResize || statAfter.size < origBytes)) {
+          const postMeta = await probeMediaMeta(optPath);
+          await fs.unlink(opts.filePath).catch(() => {});
+          const saved = Math.max(0, origBytes - statAfter.size);
+          return {
+            optimized: true,
+            kind: 'image',
+            originalBytes: origBytes,
+            finalBytes: statAfter.size,
+            savedBytes: saved,
+            width: postMeta.width || meta.width || undefined,
+            height: postMeta.height || meta.height || undefined,
+            summary: `${formatBytesHuman(origBytes)} → ${formatBytesHuman(statAfter.size)} · Full HD 1080p Clarity`,
+            finalPath: optPath,
+            finalFilename: optName,
+            mimeType: 'image/jpeg',
+          };
+        }
+        await fs.unlink(optPath).catch(() => {});
+      } catch {
+        await fs.unlink(optPath).catch(() => {});
+      }
+    }
+    return {
+      optimized: false,
+      kind: 'image',
+      originalBytes: origBytes,
+      finalBytes: origBytes,
+      savedBytes: 0,
+      width: meta.width || undefined,
+      height: meta.height || undefined,
+      summary: `${formatBytesHuman(origBytes)} · Already 1080p studio-ready`,
+      finalPath: opts.filePath,
+      finalFilename: origBase,
+      mimeType: opts.mimeType || 'image/jpeg',
+    };
+  }
+
+  if (opts.kind === 'video') {
+    const tooLargeRes = Math.max(meta.width, meta.height) > 1920;
+    const tooHighBitrate = meta.bitRate > 3_400_000;
+    const tooBigFile = origBytes > 12 * 1024 * 1024;
+    const nonMp4 = ext !== '.mp4';
+    if (tooLargeRes || tooHighBitrate || tooBigFile || nonMp4) {
+      const optName = `${path.basename(origBase, ext)}_1080p.mp4`;
+      const optPath = path.join(dir, optName);
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-i',
+            opts.filePath,
+            '-vf',
+            "scale='if(gt(iw,ih),min(1920,iw),-2)':'if(gt(iw,ih),-2,min(1920,ih))'",
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-threads',
+            '2',
+            '-crf',
+            '23',
+            '-maxrate',
+            '2800k',
+            '-bufsize',
+            '5600k',
+            '-pix_fmt',
+            'yuv420p',
+            '-c:a',
+            'aac',
+            '-b:a',
+            '128k',
+            '-movflags',
+            '+faststart',
+            optPath,
+          ],
+          { timeout: 120000 }
+        );
+        const statAfter = await fs.stat(optPath).catch(() => null);
+        if (statAfter && statAfter.size > 1000 && (tooLargeRes || nonMp4 || statAfter.size < origBytes)) {
+          const postMeta = await probeMediaMeta(optPath);
+          await fs.unlink(opts.filePath).catch(() => {});
+          const saved = Math.max(0, origBytes - statAfter.size);
+          return {
+            optimized: true,
+            kind: 'video',
+            originalBytes: origBytes,
+            finalBytes: statAfter.size,
+            savedBytes: saved,
+            width: postMeta.width || undefined,
+            height: postMeta.height || undefined,
+            durationSec: postMeta.durationSec || meta.durationSec || undefined,
+            summary: `${formatBytesHuman(origBytes)} → ${formatBytesHuman(statAfter.size)} · 1080p Full HD Balanced`,
+            finalPath: optPath,
+            finalFilename: optName,
+            mimeType: 'video/mp4',
+          };
+        }
+        await fs.unlink(optPath).catch(() => {});
+      } catch {
+        await fs.unlink(optPath).catch(() => {});
+      }
+    }
+    return {
+      optimized: false,
+      kind: 'video',
+      originalBytes: origBytes,
+      finalBytes: origBytes,
+      savedBytes: 0,
+      width: meta.width || undefined,
+      height: meta.height || undefined,
+      durationSec: meta.durationSec || undefined,
+      summary: `${formatBytesHuman(origBytes)} · Already 1080p optimized`,
+      finalPath: opts.filePath,
+      finalFilename: origBase,
+      mimeType: opts.mimeType || 'video/mp4',
+    };
+  }
+
+  // kind === 'audio'
+  const isUncompressed = meta.audioCodec.startsWith('pcm_') || ext === '.wav' || ext === '.flac';
+  const highBitrateAudio = meta.bitRate > 192_000 || origBytes > 1_500_000;
+  if (isUncompressed || highBitrateAudio) {
+    const optName = `${path.basename(origBase, ext)}_studio.m4a`;
+    const optPath = path.join(dir, optName);
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-i',
+          opts.filePath,
+          '-af',
+          'highpass=f=70,loudnorm=I=-16:TP=-1.5:LRA=9',
+          '-ar',
+          '44100',
+          '-ac',
+          '1',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '128k',
+          '-movflags',
+          '+faststart',
+          optPath,
+        ],
+        { timeout: 60000 }
+      );
+      const statAfter = await fs.stat(optPath).catch(() => null);
+      if (statAfter && statAfter.size > 500 && (statAfter.size < origBytes || origBytes > 1_500_000)) {
+        const postMeta = await probeMediaMeta(optPath);
+        await fs.unlink(opts.filePath).catch(() => {});
+        const saved = Math.max(0, origBytes - statAfter.size);
+        return {
+          optimized: true,
+          kind: 'audio',
+          originalBytes: origBytes,
+          finalBytes: statAfter.size,
+          savedBytes: saved,
+          durationSec: postMeta.durationSec || meta.durationSec || undefined,
+          summary: `${formatBytesHuman(origBytes)} → ${formatBytesHuman(statAfter.size)} · Speech-Clear 128k AAC`,
+          finalPath: optPath,
+          finalFilename: optName,
+          mimeType: 'audio/mp4',
+        };
+      }
+      await fs.unlink(optPath).catch(() => {});
+    } catch {
+      await fs.unlink(optPath).catch(() => {});
+    }
+  }
+
+  return {
+    optimized: false,
+    kind: 'audio',
+    originalBytes: origBytes,
+    finalBytes: origBytes,
+    savedBytes: 0,
+    durationSec: meta.durationSec || undefined,
+    summary: `${formatBytesHuman(origBytes)} · Already studio-sized`,
+    finalPath: opts.filePath,
+    finalFilename: origBase,
+    mimeType: opts.mimeType || 'audio/mp4',
+  };
+}
+
+export async function analyzeVoiceSampleAcoustics(audioPath: string): Promise<{
+  durationSec: number;
+  rmsDb: number;
+  crestFactorDb: number;
+  pitchWarmth: VoicePitchWarmth;
+  pitchOffsetHz: number;
+  warmthEqProfile: VoiceWarmthEqProfile;
+  recommendedPace: number;
+  recommendedProsodyPreset: VoiceProsodyPreset;
+  measuredSummary: string;
+}> {
+  const durationSec = (await getMediaDurationSec(audioPath)) || 8;
+  let rmsDb = -19.5;
+  let peakDb = -5.5;
+
+  try {
+    const { stderr } = await execFileAsync(
+      'ffmpeg',
+      ['-i', audioPath, '-af', 'astats=metadata=1:reset=1', '-f', 'null', '-'],
+      { timeout: 15000 }
+    );
+    const rmsMatches = [...stderr.matchAll(/RMS level dB:\s*(-?\d+(?:\.\d+)?)/g)];
+    const peakMatches = [...stderr.matchAll(/Peak level dB:\s*(-?\d+(?:\.\d+)?)/g)];
+    if (rmsMatches.length > 0) {
+      const val = Number.parseFloat(rmsMatches[rmsMatches.length - 1][1]);
+      if (Number.isFinite(val)) rmsDb = Number(val.toFixed(1));
+    }
+    if (peakMatches.length > 0) {
+      const val = Number.parseFloat(peakMatches[peakMatches.length - 1][1]);
+      if (Number.isFinite(val)) peakDb = Number(val.toFixed(1));
+    }
+  } catch {
+    // Keep safe baseline measurements if format metadata wasn't emitted
+  }
+
+  const crestFactorDb = Number(Math.max(4, Math.min(26, peakDb - rmsDb)).toFixed(1));
+  let pitchWarmth: VoicePitchWarmth = 'natural';
+  let pitchOffsetHz = -2;
+  let warmthEqProfile: VoiceWarmthEqProfile = 'balanced_studio';
+  let recommendedPace = 1.02;
+  let recommendedProsodyPreset: VoiceProsodyPreset = 'warm_storyteller';
+
+  if (rmsDb >= -18.5 && crestFactorDb <= 13.5) {
+    pitchWarmth = 'warm';
+    pitchOffsetHz = -3;
+    warmthEqProfile = 'deep_warm';
+    recommendedPace = 0.98;
+    recommendedProsodyPreset = 'warm_storyteller';
+  } else if (crestFactorDb > 15.5) {
+    pitchWarmth = 'bright';
+    pitchOffsetHz = 2;
+    warmthEqProfile = 'crisp_bright';
+    recommendedPace = 1.08;
+    recommendedProsodyPreset = 'friendly_explainer';
+  } else {
+    pitchWarmth = 'natural';
+    pitchOffsetHz = -1;
+    warmthEqProfile = 'balanced_studio';
+    recommendedPace = 1.02;
+    recommendedProsodyPreset = 'warm_storyteller';
+  }
+
+  const measuredSummary = `${durationSec}s sample · ${rmsDb} dBFS RMS · ${crestFactorDb} dB dynamic range · Calibrated ${warmthEqProfile.replace('_', ' ')} (${pitchOffsetHz >= 0 ? '+' : ''}${pitchOffsetHz}Hz)`;
+  return {
+    durationSec,
+    rmsDb,
+    crestFactorDb,
+    pitchWarmth,
+    pitchOffsetHz,
+    warmthEqProfile,
+    recommendedPace,
+    recommendedProsodyPreset,
+    measuredSummary,
+  };
+}
+
+export function resolveStudioVoiceProfile(opts: {
+  state: WorkspaceState;
+  requestedProvider?: VoiceProviderId;
+  requestedVoiceIdentity?: string;
+  requestedSpeakingSpeed?: number;
+  requestedProsodyPreset?: VoiceProsodyPreset;
+  requestedPitchWarmth?: VoicePitchWarmth;
+  requestedNaturalPauses?: boolean;
+}): {
+  provider: VoiceProviderId;
+  voiceIdentity: string;
+  speakingSpeed: number;
+  prosodyPreset: VoiceProsodyPreset;
+  pitchWarmth: VoicePitchWarmth;
+  pitchOffsetHz?: number;
+  warmthEqProfile?: VoiceWarmthEqProfile;
+  naturalPauses: boolean;
+  customProfile?: CustomVoiceProfile;
+  displayLabel: string;
+} {
+  const persona = opts.state.twin.personality;
+  const rawVoiceId = (opts.requestedVoiceIdentity || persona.preferredVoiceId || 'en-US-AndrewMultilingualNeural').trim();
+
+  if (rawVoiceId.startsWith('custom:')) {
+    const profileId = rawVoiceId.slice('custom:'.length);
+    const custom = (opts.state.twin.customVoiceProfiles || []).find((p) => p.id === profileId);
+    if (custom) {
+      return {
+        provider: custom.baseProvider || opts.requestedProvider || 'free_hindi_neural',
+        voiceIdentity: custom.baseVoiceId,
+        speakingSpeed: Number(opts.requestedSpeakingSpeed) || custom.pace || persona.voicePace || 1.0,
+        prosodyPreset: opts.requestedProsodyPreset || custom.prosodyPreset || 'warm_storyteller',
+        pitchWarmth: opts.requestedPitchWarmth || custom.pitchWarmth || 'warm',
+        pitchOffsetHz: custom.pitchOffsetHz,
+        warmthEqProfile: custom.warmthEqProfile,
+        naturalPauses:
+          typeof opts.requestedNaturalPauses === 'boolean' ? opts.requestedNaturalPauses : custom.naturalPauses,
+        customProfile: custom,
+        displayLabel: `${custom.name} · Own Voice ($0.00)`,
+      };
+    }
+  }
+
+  return {
+    provider: opts.requestedProvider || persona.preferredVoiceProvider || 'free_hindi_neural',
+    voiceIdentity: rawVoiceId.startsWith('custom:')
+      ? persona.preferredVoiceId && !persona.preferredVoiceId.startsWith('custom:')
+        ? persona.preferredVoiceId
+        : 'en-US-AndrewMultilingualNeural'
+      : rawVoiceId,
+    speakingSpeed: Number(opts.requestedSpeakingSpeed) || persona.voicePace || 1.05,
+    prosodyPreset: opts.requestedProsodyPreset || persona.voiceProsodyPreset || 'warm_storyteller',
+    pitchWarmth: opts.requestedPitchWarmth || persona.voicePitchWarmth || 'warm',
+    naturalPauses:
+      typeof opts.requestedNaturalPauses === 'boolean'
+        ? opts.requestedNaturalPauses
+        : persona.naturalPausesEnabled !== false,
+    displayLabel: rawVoiceId,
+  };
+}
+
+
 

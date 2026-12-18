@@ -157,6 +157,14 @@ export default function App() {
             mode={mode}
             onUpdateWorkspace={setWorkspace}
             onOpenGuide={() => setActiveSection('guide')}
+            onOpenStudioWithScript={(scriptId) => {
+              setPreselectedScriptId(scriptId);
+              setActiveSection('studio');
+            }}
+            onSendToPublishing={(videoId) => {
+              setPreselectedVideoId(videoId);
+              setActiveSection('publishing');
+            }}
           />
         )}
 

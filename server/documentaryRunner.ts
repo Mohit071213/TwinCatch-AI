@@ -36,6 +36,7 @@ import {
 import { synthesizeGeminiSpeechWav } from './gemini.ts';
 import {
   getMediaDurationSec,
+  resolveStudioVoiceProfile,
   synthesizeAmbientStudioWav,
   synthesizeEdgeNeuralSpeechWav,
 } from './media.ts';
@@ -510,17 +511,24 @@ export async function registerDocumentaryRoutes(app: express.Application) {
             if (!resolvedAudio && spokenText) {
               const wavName = `doc_voice_${Date.now()}_${crypto.randomUUID().slice(0, 4)}.wav`;
               const wavOut = path.join(AUDIO_DIR, wavName);
-              const persona = state.twin.personality;
-              if (voiceProvider === 'free_hindi_neural') {
+              const resolvedDocVoice = resolveStudioVoiceProfile({
+                state,
+                requestedProvider: voiceProvider,
+                requestedVoiceIdentity: body.voiceIdentity,
+                requestedSpeakingSpeed: body.speakingSpeed ? Number(body.speakingSpeed) : undefined,
+              });
+              if (resolvedDocVoice.provider === 'free_hindi_neural') {
                 try {
                   await synthesizeEdgeNeuralSpeechWav({
                     text: spokenText.slice(0, 2200),
-                    voiceIdentity: body.voiceIdentity || persona.preferredVoiceId || 'en-US-AndrewMultilingualNeural',
+                    voiceIdentity: resolvedDocVoice.voiceIdentity,
                     language,
-                    speakingSpeed: Number(body.speakingSpeed) || persona.voicePace || 1.04,
-                    prosodyPreset: persona.voiceProsodyPreset || 'warm_storyteller',
-                    pitchWarmth: persona.voicePitchWarmth || 'warm',
-                    naturalPauses: persona.naturalPausesEnabled !== false,
+                    speakingSpeed: resolvedDocVoice.speakingSpeed,
+                    prosodyPreset: resolvedDocVoice.prosodyPreset,
+                    pitchWarmth: resolvedDocVoice.pitchWarmth,
+                    pitchOffsetHz: resolvedDocVoice.pitchOffsetHz,
+                    warmthEqProfile: resolvedDocVoice.warmthEqProfile,
+                    naturalPauses: resolvedDocVoice.naturalPauses,
                     outputWavPath: wavOut,
                   });
                   resolvedAudio = wavOut;

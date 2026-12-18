@@ -375,3 +375,109 @@ export function formatDateShort(iso: string | null | undefined): string {
   if (Number.isNaN(d.getTime())) return 'Not recorded';
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
+
+function buildMediaAuthHeaders(mode: WorkspaceMode): Headers {
+  const headers = new Headers();
+  headers.set('x-workspace-mode', mode);
+  headers.set('x-workspace-session', getTesterSessionId());
+  if (inMemoryAuthBearerToken) {
+    headers.set('Authorization', `Bearer ${inMemoryAuthBearerToken}`);
+  }
+  const ownerToken = getOwnerUnlockToken();
+  if (ownerToken) {
+    headers.set('x-owner-unlock-token', ownerToken);
+  }
+  return headers;
+}
+
+export async function fetchAuthenticatedMediaBlob(
+  url: string,
+  mode: WorkspaceMode,
+  onProgress?: (pct: number) => void
+): Promise<{ blob: Blob; contentType: string }> {
+  const chunkSize = 6 * 1024 * 1024; // 6 MB chunks safely stay far below Cloud Run 32 MB response cap
+  const firstHeaders = buildMediaAuthHeaders(mode);
+  firstHeaders.set('Range', `bytes=0-${chunkSize - 1}`);
+
+  const firstRes = await fetch(url, {
+    credentials: 'include',
+    headers: firstHeaders,
+  });
+
+  if (!firstRes.ok && firstRes.status !== 206) {
+    const errJson = await firstRes.json().catch(() => null);
+    throw new Error(errJson?.error || `Media download failed (HTTP ${firstRes.status}).`);
+  }
+
+  const contentType = firstRes.headers.get('content-type') || 'video/mp4';
+  if (contentType.includes('text/html') || contentType.includes('application/json')) {
+    throw new Error('Received an invalid non-media response from server. Please refresh and try again.');
+  }
+
+  const firstBuf = await firstRes.arrayBuffer();
+  const chunks: ArrayBuffer[] = [firstBuf];
+
+  const contentRange = firstRes.headers.get('content-range') || '';
+  const rangeMatch = contentRange.match(/bytes\s+(\d+)-(\d+)\/(\d+)/i);
+
+  if (firstRes.status === 206 && rangeMatch) {
+    const totalSize = Number(rangeMatch[3]);
+    let offset = Number(rangeMatch[2]) + 1;
+    onProgress?.(Math.min(99, Math.round((offset / Math.max(1, totalSize)) * 100)));
+
+    while (offset < totalSize) {
+      const end = Math.min(totalSize - 1, offset + chunkSize - 1);
+      const nextHeaders = buildMediaAuthHeaders(mode);
+      nextHeaders.set('Range', `bytes=${offset}-${end}`);
+
+      const res = await fetch(url, {
+        credentials: 'include',
+        headers: nextHeaders,
+      });
+
+      if (!res.ok && res.status !== 206) {
+        throw new Error(`Media download interrupted at byte ${offset} (HTTP ${res.status}).`);
+      }
+
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('text/html') || ct.includes('application/json')) {
+        throw new Error('Media stream returned an error payload while downloading.');
+      }
+
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength === 0) break;
+      chunks.push(buf);
+
+      const cr = res.headers.get('content-range') || '';
+      const rm = cr.match(/bytes\s+(\d+)-(\d+)\/(\d+)/i);
+      offset = rm ? Number(rm[2]) + 1 : offset + buf.byteLength;
+      onProgress?.(Math.min(100, Math.round((offset / Math.max(1, totalSize)) * 100)));
+    }
+  } else {
+    onProgress?.(100);
+  }
+
+  const blob = new Blob(chunks, { type: contentType.startsWith('video/') ? contentType : 'video/mp4' });
+  if (blob.size < 16 * 1024 && url.endsWith('.mp4')) {
+    throw new Error('Downloaded MP4 payload appears incomplete. Please refresh or re-render.');
+  }
+  return { blob, contentType };
+}
+
+export async function downloadMediaFile(
+  url: string,
+  filename: string,
+  mode: WorkspaceMode,
+  onProgress?: (pct: number) => void
+): Promise<void> {
+  const { blob } = await fetchAuthenticatedMediaBlob(url, mode, onProgress);
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+}
+

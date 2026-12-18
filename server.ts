@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import express from 'express';
@@ -14,6 +15,7 @@ import type {
   ConnectorAuthType,
   ConnectorHttpMethod,
   CostEstimate,
+  CustomVoiceProfile,
   FaceCategory,
   IntegrationConnector,
   PresenterVisualMode,
@@ -32,7 +34,10 @@ import type {
   VideoFormatType,
   VideoRenderJob,
   VisualProviderId,
+  VoicePitchWarmth,
+  VoiceProsodyPreset,
   VoiceProviderId,
+  VoiceWarmthEqProfile,
   WorkspaceMode,
   WorkspaceState,
   WritingStyleMode,
@@ -52,10 +57,13 @@ import {
 } from './server/gemini.ts';
 import {
   MIN_VIDEO_DURATION_SEC,
+  analyzeVoiceSampleAcoustics,
   createUploadImageThumbnail,
   getMediaDurationSec,
   muxAudioAndWatermarkOnVideoFFmpeg,
+  optimizeUploadedMedia1080p,
   renderTwinVideoFFmpeg,
+  resolveStudioVoiceProfile,
   synthesizeAmbientStudioWav,
   synthesizeEdgeNeuralSpeechWav,
   transcodeUploadedVideoFFmpeg,
@@ -735,8 +743,69 @@ async function startServer() {
       return next();
     }
   });
+  app.use('/api', (req, res, next) => {
+    const headerSid = resolveSessionId(req);
+    if (headerSid && extractWorkspaceCookie(req) !== headerSid) {
+      ensureWorkspaceSessionCookie(req, res);
+    }
+    next();
+  });
+
   app.use('/api/media/uploads', guardMediaAccess, express.static(UPLOADS_DIR));
   app.use('/api/media/audio', guardMediaAccess, express.static(AUDIO_DIR));
+  app.use('/api/media/videos', guardMediaAccess, async (req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    const cleanFile = path.basename(req.path || '');
+    if (!cleanFile || !cleanFile.endsWith('.mp4')) return next();
+
+    const filePath = path.join(VIDEOS_DIR, cleanFile);
+    try {
+      const stat = await fs.stat(filePath);
+      if (!stat.isFile()) return next();
+      const fileSize = stat.size;
+      const MAX_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks keep every 206 response far below Cloud Run's 32 MB ceiling
+
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      if (req.query.download === '1') {
+        res.setHeader('Content-Disposition', `attachment; filename="${cleanFile}"`);
+      }
+
+      const rangeHeader = String(req.headers.range || '');
+      if (rangeHeader) {
+        const match = rangeHeader.match(/bytes=(\d*)-(\d*)/i);
+        if (!match) {
+          res.setHeader('Content-Range', `bytes */${fileSize}`);
+          return res.status(416).end();
+        }
+        let start = match[1] ? Number.parseInt(match[1], 10) : 0;
+        let end = match[2] ? Number.parseInt(match[2], 10) : fileSize - 1;
+        if (!match[1] && match[2]) {
+          const suffix = Number.parseInt(match[2], 10);
+          start = Math.max(0, fileSize - suffix);
+          end = fileSize - 1;
+        }
+        if (Number.isNaN(start) || Number.isNaN(end) || start >= fileSize || start < 0 || end < start) {
+          res.setHeader('Content-Range', `bytes */${fileSize}`);
+          return res.status(416).end();
+        }
+        end = Math.min(end, fileSize - 1, start + MAX_CHUNK_BYTES - 1);
+        const chunkLen = end - start + 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+        res.setHeader('Content-Length', String(chunkLen));
+        if (req.method === 'HEAD') return res.end();
+        return fsSync.createReadStream(filePath, { start, end }).pipe(res);
+      }
+
+      res.setHeader('Content-Length', String(fileSize));
+      if (req.method === 'HEAD') return res.end();
+      return fsSync.createReadStream(filePath).pipe(res);
+    } catch {
+      return next();
+    }
+  });
   app.use('/api/media/videos', guardMediaAccess, express.static(VIDEOS_DIR));
   app.use('/api/media/covers', guardMediaAccess, express.static(COVERS_DIR));
   app.use('/api/media/scenes', guardMediaAccess, express.static(SCENE_CACHE_DIR));
@@ -1080,7 +1149,22 @@ async function startServer() {
         ? rawCategory
         : 'face_photo';
       const title = String(req.body.title || req.body.label || req.file.originalname).trim().slice(0, 140);
-      const fileBytes = await fs.readFile(req.file.path);
+
+      const uploadKind: 'image' | 'video' | 'audio' =
+        req.file.mimetype.startsWith('video/') || category === 'reference_video' || category === 'stock_video' || category === 'rendered_video'
+          ? 'video'
+          : req.file.mimetype.startsWith('audio/') || category === 'voice_sample' || category === 'music_track' || category === 'sound_effect'
+            ? 'audio'
+            : 'image';
+
+      const opt = await optimizeUploadedMedia1080p({
+        filePath: req.file.path,
+        mimeType: req.file.mimetype,
+        originalName: req.file.originalname,
+        kind: uploadKind,
+      });
+
+      const fileBytes = await fs.readFile(opt.finalPath);
       const sha256 = sha256BufferHex(fileBytes);
 
       const { state, authUser } = await readReqWorkspace(req);
@@ -1088,18 +1172,19 @@ async function startServer() {
         (a) => a.sha256 === sha256 && a.category === category
       );
       if (existingDup) {
-        await fs.unlink(req.file.path).catch(() => {});
+        await fs.unlink(opt.finalPath).catch(() => {});
         return res.json({
           duplicateDetected: true,
           asset: existingDup,
-          workspace: sanitizeWorkspaceForClient(state),
+          optimization: opt,
+          workspace: { ...sanitizeWorkspaceForClient(state), lastUploadOptimization: opt },
         });
       }
 
-      const url = `/api/media/uploads/${req.file.filename}`;
-      const isVideoOrAudio =
-        req.file.mimetype.startsWith('video/') || req.file.mimetype.startsWith('audio/');
-      const durationSec = isVideoOrAudio ? await getMediaDurationSec(req.file.path).catch(() => undefined) : undefined;
+      const url = `/api/media/uploads/${opt.finalFilename}`;
+      const durationSec =
+        opt.durationSec ??
+        (uploadKind !== 'image' ? await getMediaDurationSec(opt.finalPath).catch(() => undefined) : undefined);
       const now = new Date().toISOString();
       const ownerName =
         String(req.body.ownerName || state.twin.personality.creatorName || authUser?.displayName || 'Creator')
@@ -1126,9 +1211,11 @@ async function startServer() {
           category: faceCat,
           label: title,
           url,
-          mimeType: req.file.mimetype,
+          mimeType: opt.mimeType,
           filename: req.file.originalname,
-          sizeBytes: req.file.size,
+          sizeBytes: opt.finalBytes,
+          width: opt.width,
+          height: opt.height,
           uploadedAt: now,
         });
         linkedTwinId = `face:${faceId}`;
@@ -1140,9 +1227,9 @@ async function startServer() {
           language: (req.body.language || state.twin.personality.primaryLanguage || 'English') as TwinLanguage,
           emotion: (req.body.emotion || 'Conversational') as any,
           url,
-          mimeType: req.file.mimetype,
+          mimeType: opt.mimeType,
           filename: req.file.originalname,
-          sizeBytes: req.file.size,
+          sizeBytes: opt.finalBytes,
           durationSec,
           verified: false,
           uploadedAt: now,
@@ -1155,10 +1242,12 @@ async function startServer() {
         category,
         title,
         url,
-        mimeType: req.file.mimetype,
+        mimeType: opt.mimeType,
         filename: req.file.originalname,
-        sizeBytes: req.file.size,
+        sizeBytes: opt.finalBytes,
         sha256,
+        width: opt.width,
+        height: opt.height,
         durationSec,
         ownerName,
         sourceType,
@@ -1178,11 +1267,16 @@ async function startServer() {
         actor: ownerName,
         category: 'identity',
         action: `Asset Uploaded (${category})`,
-        detail: `${title} · SHA-256 ${sha256.slice(0, 12)} · License: ${licenseLabel}`,
+        detail: `${title} · ${opt.summary} · SHA-256 ${sha256.slice(0, 12)}`,
       });
 
       const saved = await writeReqWorkspace(req, state);
-      res.status(201).json({ duplicateDetected: false, asset: record, workspace: saved });
+      res.status(201).json({
+        duplicateDetected: false,
+        asset: record,
+        optimization: opt,
+        workspace: { ...saved, lastUploadOptimization: opt },
+      });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Asset upload failed.' });
     }
@@ -1269,34 +1363,43 @@ async function startServer() {
     }
   });
 
-  // Upload Face / Reference Clip (SHA-256 deduplicated & synced with Asset Vault)
+  // Upload Face / Reference Clip (1080p Full HD auto-optimized, SHA-256 deduplicated & synced with Asset Vault)
   app.post('/api/twin/upload-face', upload.single('file'), async (req, res) => {
     try {
       if (!req.file) return res.status(400).json({ error: 'No image or video file received.' });
       const category = (req.body.category || 'front') as FaceCategory;
       const label = String(req.body.label || req.file.originalname);
-      const fileBytes = await fs.readFile(req.file.path);
+      const uploadKind =
+        category === 'reference_video' || req.file.mimetype.startsWith('video/') ? 'video' : 'image';
+
+      const opt = await optimizeUploadedMedia1080p({
+        filePath: req.file.path,
+        mimeType: req.file.mimetype,
+        originalName: req.file.originalname,
+        kind: uploadKind,
+      });
+
+      const fileBytes = await fs.readFile(opt.finalPath);
       const sha256 = sha256BufferHex(fileBytes);
 
       const { state } = await readReqWorkspace(req);
       const faceId = `face_${crypto.randomUUID().slice(0, 8)}`;
-      const url = `/api/media/uploads/${req.file.filename}`;
+      const url = `/api/media/uploads/${opt.finalFilename}`;
       const now = new Date().toISOString();
       state.twin.faceAssets.unshift({
         id: faceId,
         category,
         label,
         url,
-        mimeType: req.file.mimetype,
+        mimeType: opt.mimeType,
         filename: req.file.originalname,
-        sizeBytes: req.file.size,
+        sizeBytes: opt.finalBytes,
+        width: opt.width,
+        height: opt.height,
         uploadedAt: now,
       });
 
-      const assetCat: AssetCategory =
-        category === 'reference_video' || req.file.mimetype.startsWith('video/')
-          ? 'reference_video'
-          : 'face_photo';
+      const assetCat: AssetCategory = uploadKind === 'video' ? 'reference_video' : 'face_photo';
       state.assets = [
         {
           id: `ast_${faceId}`,
@@ -1304,10 +1407,13 @@ async function startServer() {
           category: assetCat,
           title: label,
           url,
-          mimeType: req.file.mimetype,
+          mimeType: opt.mimeType,
           filename: req.file.originalname,
-          sizeBytes: req.file.size,
+          sizeBytes: opt.finalBytes,
           sha256,
+          width: opt.width,
+          height: opt.height,
+          durationSec: opt.durationSec,
           faceCategory: category,
           ownerName: state.twin.personality.creatorName || 'Creator',
           sourceType: 'user_upload',
@@ -1326,13 +1432,162 @@ async function startServer() {
         actor: state.twin.personality.creatorName || 'Creator',
         category: 'identity',
         action: 'Face Reference Added',
-        detail: `${label} (${category}) uploaded to identity & asset vault (SHA-256 ${sha256.slice(0, 12)}).`,
+        detail: `${label} (${category}) · ${opt.summary} · SHA-256 ${sha256.slice(0, 12)}.`,
       });
 
       const saved = await writeReqWorkspace(req, state);
-      res.json(saved);
+      res.json({ ...saved, lastUploadOptimization: opt });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Face upload failed.' });
+    }
+  });
+
+  // Browse Demo Mode face assets from Live Workspace for selective or 1-click import
+  app.get('/api/twin/demo-assets', async (req, res) => {
+    try {
+      const { ownerKey, state: currentState } = await readReqWorkspace(req);
+      const demoWs = await readWorkspace('demo', ownerKey);
+      const existingShas = new Set((currentState.assets || []).map((a) => a.sha256).filter(Boolean));
+      const existingLabels = new Set(
+        currentState.twin.faceAssets.map((f) => `${f.category}:${f.filename}`.toLowerCase())
+      );
+
+      const assets = await Promise.all(
+        demoWs.twin.faceAssets.map(async (f) => {
+          const diskPath = resolveLocalAssetPath(f.url);
+          let availableOnDisk = false;
+          let sha = '';
+          if (diskPath) {
+            try {
+              const buf = await fs.readFile(diskPath);
+              availableOnDisk = buf.length > 0;
+              sha = sha256BufferHex(buf);
+            } catch {
+              availableOnDisk = false;
+            }
+          }
+          const alreadyImported =
+            (Boolean(sha) && existingShas.has(sha)) ||
+            existingLabels.has(`${f.category}:${f.filename}`.toLowerCase());
+          return {
+            ...f,
+            availableOnDisk,
+            alreadyImported,
+          };
+        })
+      );
+
+      res.json({ assets: assets.filter((a) => a.availableOnDisk) });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to read Demo Mode assets.' });
+    }
+  });
+
+  // Copy selected (or all) Demo Mode images/clips safely into Live Workspace vault
+  app.post('/api/twin/import-demo-assets', async (req, res) => {
+    try {
+      const { ownerKey, state } = await readReqWorkspace(req);
+      const demoWs = await readWorkspace('demo', ownerKey);
+      const assetIds: string[] = Array.isArray(req.body?.assetIds)
+        ? req.body.assetIds.map((x: unknown) => String(x || ''))
+        : [];
+      const importAll = Boolean(req.body?.importAll);
+
+      const candidates = importAll
+        ? demoWs.twin.faceAssets
+        : demoWs.twin.faceAssets.filter((f) => assetIds.includes(f.id));
+
+      if (candidates.length === 0) {
+        return res.status(400).json({ error: 'Select at least one Demo Mode image or click Import All.' });
+      }
+
+      const existingShas = new Set((state.assets || []).map((a) => a.sha256).filter(Boolean));
+      let importedCount = 0;
+      let skippedDuplicates = 0;
+      const now = new Date().toISOString();
+
+      for (const item of candidates) {
+        const srcPath = resolveLocalAssetPath(item.url);
+        if (!srcPath) continue;
+        let bytes: Buffer;
+        try {
+          bytes = await fs.readFile(srcPath);
+        } catch {
+          continue;
+        }
+        if (bytes.length === 0) continue;
+
+        const sha256 = sha256BufferHex(bytes);
+        if (existingShas.has(sha256)) {
+          skippedDuplicates++;
+          continue;
+        }
+        existingShas.add(sha256);
+
+        const ext = path.extname(item.filename || srcPath) || '.jpg';
+        const destName = `imp_${Date.now()}_${crypto.randomUUID().slice(0, 6)}${ext}`;
+        const destPath = path.join(UPLOADS_DIR, destName);
+        await fs.copyFile(srcPath, destPath);
+
+        const faceId = `face_${crypto.randomUUID().slice(0, 8)}`;
+        const url = `/api/media/uploads/${destName}`;
+        const isVid = item.mimeType?.startsWith('video/') || item.category === 'reference_video';
+
+        state.twin.faceAssets.unshift({
+          id: faceId,
+          category: item.category,
+          label: item.label,
+          url,
+          mimeType: item.mimeType || 'image/jpeg',
+          filename: item.filename || destName,
+          sizeBytes: bytes.length,
+          width: item.width,
+          height: item.height,
+          uploadedAt: now,
+        });
+
+        state.assets = [
+          {
+            id: `ast_${faceId}`,
+            linkedTwinId: `face:${faceId}`,
+            category: isVid ? 'reference_video' : 'face_photo',
+            title: item.label,
+            url,
+            mimeType: item.mimeType || 'image/jpeg',
+            filename: item.filename || destName,
+            sizeBytes: bytes.length,
+            sha256,
+            width: item.width,
+            height: item.height,
+            faceCategory: item.category,
+            ownerName: state.twin.personality.creatorName || 'Creator',
+            sourceType: 'user_upload',
+            licenseLabel: 'Imported from Demo Mode Showcase',
+            commercialUsePermitted: true,
+            attributionRequired: false,
+            consentAttested: Boolean(state.twin.consent.attested),
+            usedInVideoIds: [],
+            createdAt: now,
+            updatedAt: now,
+          },
+          ...(state.assets || []),
+        ];
+        importedCount++;
+      }
+
+      if (importedCount > 0) {
+        appendAuditLog(state, {
+          actor: state.twin.personality.creatorName || 'Creator',
+          category: 'identity',
+          action: 'Imported Demo Mode Photos',
+          detail: `Imported ${importedCount} Demo Mode asset(s) into Live Workspace (${skippedDuplicates} duplicate(s) skipped).`,
+        });
+      }
+
+      const saved = await writeReqWorkspace(req, state);
+      res.json({ importedCount, skippedDuplicates, workspace: saved });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Demo asset import failed.' });
     }
   });
 
@@ -1361,7 +1616,7 @@ async function startServer() {
     }
   });
 
-  // Upload Voice Sample (file or mic recording)
+  // Upload Voice Sample (file or mic recording) with automatic speech-clear AAC compression
   app.post('/api/twin/upload-voice', upload.single('file'), async (req, res) => {
     try {
       if (!req.file) return res.status(400).json({ error: 'No audio recording received.' });
@@ -1369,8 +1624,14 @@ async function startServer() {
       const label = String(req.body.label || req.file.originalname || 'Voice Sample');
       const language = (req.body.language || 'English') as TwinLanguage;
       const emotion = req.body.emotion || 'Conversational';
-      const diskPath = path.join(UPLOADS_DIR, req.file.filename);
-      const durationSec = await getMediaDurationSec(diskPath);
+
+      const opt = await optimizeUploadedMedia1080p({
+        filePath: req.file.path,
+        mimeType: req.file.mimetype || 'audio/webm',
+        originalName: req.file.originalname,
+        kind: 'audio',
+      });
+      const durationSec = opt.durationSec || (await getMediaDurationSec(opt.finalPath));
 
       const { state } = await readReqWorkspace(req);
       state.twin.voiceSamples.unshift({
@@ -1378,10 +1639,10 @@ async function startServer() {
         label,
         language,
         emotion,
-        url: `/api/media/uploads/${req.file.filename}`,
-        mimeType: req.file.mimetype || 'audio/webm',
+        url: `/api/media/uploads/${opt.finalFilename}`,
+        mimeType: opt.mimeType,
         filename: req.file.originalname,
-        sizeBytes: req.file.size,
+        sizeBytes: opt.finalBytes,
         durationSec: durationSec || undefined,
         verified: false,
         uploadedAt: new Date().toISOString(),
@@ -1391,12 +1652,232 @@ async function startServer() {
         actor: state.twin.personality.creatorName || 'Creator',
         category: 'identity',
         action: 'Voice Sample Added',
-        detail: `${label} (${language} · ${emotion}) saved.`,
+        detail: `${label} (${language} · ${emotion}) · ${opt.summary}.`,
       });
 
-      res.json(await writeReqWorkspace(req, state));
+      const saved = await writeReqWorkspace(req, state);
+      res.json({ ...saved, lastUploadOptimization: opt });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Voice upload failed.' });
+    }
+  });
+
+  // Build & save custom Own Voice Persona Engine from an uploaded/recorded sample
+  app.post('/api/twin/custom-voice', async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const {
+        sampleId,
+        name,
+        language,
+        baseVoiceId,
+        pitchOffsetHz,
+        warmthEqProfile,
+        prosodyPreset,
+        pace,
+        naturalPauses,
+      } = (req.body || {}) as {
+        sampleId?: string;
+        name?: string;
+        language?: TwinLanguage;
+        baseVoiceId?: string;
+        pitchOffsetHz?: number;
+        warmthEqProfile?: VoiceWarmthEqProfile;
+        prosodyPreset?: VoiceProsodyPreset;
+        pace?: number;
+        naturalPauses?: boolean;
+      };
+
+      const sample =
+        (sampleId ? state.twin.voiceSamples.find((v) => v.id === sampleId) : undefined) ||
+        state.twin.voiceSamples[0];
+      if (!sample) {
+        return res.status(400).json({
+          error: 'Upload or record at least one voice sample first so Own Voice can calibrate to your recording.',
+        });
+      }
+
+      const localPath = resolveLocalAssetPath(sample.url);
+      const acoustics = localPath
+        ? await analyzeVoiceSampleAcoustics(localPath)
+        : {
+            durationSec: sample.durationSec || 10,
+            rmsDb: -19,
+            crestFactorDb: 12,
+            pitchWarmth: 'warm' as VoicePitchWarmth,
+            pitchOffsetHz: -3,
+            warmthEqProfile: 'deep_warm' as VoiceWarmthEqProfile,
+            recommendedPace: 0.98,
+            recommendedProsodyPreset: 'warm_storyteller' as VoiceProsodyPreset,
+            measuredSummary: `${sample.durationSec || 10}s sample · Studio warm baseline (-3Hz)`,
+          };
+
+      const effLanguage: TwinLanguage = language || sample.language || state.twin.personality.primaryLanguage || 'Hindi';
+      const defaultBaseVoice =
+        effLanguage === 'English'
+          ? 'en-US-AvaMultilingualNeural'
+          : effLanguage === 'Hindi'
+            ? 'en-US-AndrewMultilingualNeural'
+            : 'en-US-AndrewMultilingualNeural';
+
+      const id = `ownvoice_${crypto.randomUUID().slice(0, 8)}`;
+      const cleanName = String(name || `${sample.label} · Own Voice`).trim().slice(0, 80);
+      const effEq: VoiceWarmthEqProfile =
+        warmthEqProfile && ['deep_warm', 'balanced_studio', 'crisp_bright'].includes(warmthEqProfile)
+          ? warmthEqProfile
+          : acoustics.warmthEqProfile;
+      const effPitchOffset =
+        typeof pitchOffsetHz === 'number' && Number.isFinite(pitchOffsetHz)
+          ? Math.max(-8, Math.min(8, Math.round(pitchOffsetHz)))
+          : acoustics.pitchOffsetHz;
+      const effWarmth: VoicePitchWarmth =
+        effEq === 'deep_warm' || effPitchOffset <= -2
+          ? 'warm'
+          : effEq === 'crisp_bright' || effPitchOffset >= 2
+            ? 'bright'
+            : 'natural';
+      const effPace =
+        typeof pace === 'number' && Number.isFinite(pace)
+          ? Math.max(0.85, Math.min(1.3, pace))
+          : acoustics.recommendedPace;
+      const effPreset: VoiceProsodyPreset = prosodyPreset || acoustics.recommendedProsodyPreset;
+      const effPauses = typeof naturalPauses === 'boolean' ? naturalPauses : true;
+
+      const profile: CustomVoiceProfile = {
+        id,
+        name: cleanName,
+        sourceSampleId: sample.id,
+        sourceSampleLabel: sample.label,
+        baseProvider: 'free_hindi_neural',
+        baseVoiceId: String(baseVoiceId || defaultBaseVoice),
+        language: effLanguage,
+        prosodyPreset: effPreset,
+        pitchWarmth: effWarmth,
+        pitchOffsetHz: effPitchOffset,
+        pace: effPace,
+        naturalPauses: effPauses,
+        warmthEqProfile: effEq,
+        measuredSummary: acoustics.measuredSummary,
+        createdAt: new Date().toISOString(),
+      };
+
+      state.twin.customVoiceProfiles = [profile, ...(state.twin.customVoiceProfiles || [])];
+      state.twin.personality.preferredVoiceProvider = 'free_hindi_neural';
+      state.twin.personality.preferredVoiceId = `custom:${id}`;
+      state.twin.personality.voiceProsodyPreset = profile.prosodyPreset;
+      state.twin.personality.voicePitchWarmth = profile.pitchWarmth;
+      state.twin.personality.voicePace = profile.pace;
+      state.twin.personality.naturalPausesEnabled = profile.naturalPauses;
+
+      const profileSha = sha256BufferHex(Buffer.from(JSON.stringify(profile)));
+      const now = profile.createdAt;
+      state.assets = [
+        {
+          id: `ast_${id}`,
+          linkedTwinId: `ownvoice:${id}`,
+          category: 'cloned_voice_profile',
+          title: cleanName,
+          url: sample.url || `/api/voice/profile/${id}`,
+          mimeType: sample.mimeType || 'audio/mp4',
+          filename: sample.filename,
+          sizeBytes: sample.sizeBytes || 0,
+          sha256: profileSha,
+          durationSec: acoustics.durationSec,
+          language: effLanguage,
+          ownerName: state.twin.personality.creatorName || 'Creator',
+          sourceType: 'user_upload',
+          licenseLabel: 'Calibrated Own Voice Persona ($0.00)',
+          commercialUsePermitted: true,
+          attributionRequired: false,
+          consentAttested: Boolean(state.twin.consent.attested),
+          usedInVideoIds: [],
+          createdAt: now,
+          updatedAt: now,
+        },
+        ...(state.assets || []),
+      ];
+
+      appendAuditLog(state, {
+        actor: state.twin.personality.creatorName || 'Creator',
+        category: 'identity',
+        action: 'Custom Own Voice Profile Built',
+        detail: `${cleanName} calibrated from "${sample.label}" (${acoustics.measuredSummary}).`,
+      });
+
+      const saved = await writeReqWorkspace(req, state);
+      res.status(201).json({ workspace: saved, profile });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Own Voice profile build failed.' });
+    }
+  });
+
+  app.patch('/api/twin/custom-voice/:id', async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const profiles = state.twin.customVoiceProfiles || [];
+      const idx = profiles.findIndex((p) => p.id === req.params.id);
+      if (idx === -1) return res.status(404).json({ error: 'Custom voice profile not found.' });
+
+      const cur = profiles[idx];
+      const b = (req.body || {}) as Record<string, any>;
+      const next: CustomVoiceProfile = {
+        ...cur,
+        name: typeof b.name === 'string' && b.name.trim() ? b.name.trim().slice(0, 80) : cur.name,
+        baseVoiceId: typeof b.baseVoiceId === 'string' && b.baseVoiceId.trim() ? b.baseVoiceId.trim() : cur.baseVoiceId,
+        language: ['English', 'Hindi', 'Hinglish'].includes(b.language) ? b.language : cur.language,
+        prosodyPreset: typeof b.prosodyPreset === 'string' ? (b.prosodyPreset as any) : cur.prosodyPreset,
+        pitchWarmth: ['warm', 'natural', 'bright'].includes(b.pitchWarmth) ? b.pitchWarmth : cur.pitchWarmth,
+        pitchOffsetHz:
+          typeof b.pitchOffsetHz === 'number' && Number.isFinite(b.pitchOffsetHz)
+            ? Math.max(-8, Math.min(8, Math.round(b.pitchOffsetHz)))
+            : cur.pitchOffsetHz,
+        pace:
+          typeof b.pace === 'number' && Number.isFinite(b.pace)
+            ? Math.max(0.85, Math.min(1.3, b.pace))
+            : cur.pace,
+        naturalPauses: typeof b.naturalPauses === 'boolean' ? b.naturalPauses : cur.naturalPauses,
+        warmthEqProfile: ['deep_warm', 'balanced_studio', 'crisp_bright'].includes(b.warmthEqProfile)
+          ? b.warmthEqProfile
+          : cur.warmthEqProfile,
+      };
+      profiles[idx] = next;
+      state.twin.customVoiceProfiles = profiles;
+
+      if (state.twin.personality.preferredVoiceId === `custom:${next.id}`) {
+        state.twin.personality.voiceProsodyPreset = next.prosodyPreset;
+        state.twin.personality.voicePitchWarmth = next.pitchWarmth;
+        state.twin.personality.voicePace = next.pace;
+        state.twin.personality.naturalPausesEnabled = next.naturalPauses;
+      }
+
+      const saved = await writeReqWorkspace(req, state);
+      res.json({ workspace: saved, profile: next });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not update Own Voice profile.' });
+    }
+  });
+
+  app.delete('/api/twin/custom-voice/:id', async (req, res) => {
+    try {
+      const { state } = await readReqWorkspace(req);
+      const id = req.params.id;
+      const target = (state.twin.customVoiceProfiles || []).find((p) => p.id === id);
+      state.twin.customVoiceProfiles = (state.twin.customVoiceProfiles || []).filter((p) => p.id !== id);
+      state.assets = (state.assets || []).filter((a) => a.linkedTwinId !== `ownvoice:${id}`);
+      if (state.twin.personality.preferredVoiceId === `custom:${id}`) {
+        state.twin.personality.preferredVoiceId = 'en-US-AndrewMultilingualNeural';
+      }
+      if (target) {
+        appendAuditLog(state, {
+          actor: state.twin.personality.creatorName || 'Creator',
+          category: 'identity',
+          action: 'Custom Own Voice Profile Removed',
+          detail: `Removed "${target.name}".`,
+        });
+      }
+      res.json(await writeReqWorkspace(req, state));
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
     }
   });
 
@@ -2065,33 +2546,45 @@ async function startServer() {
       const filename = `audition_${Date.now()}_${crypto.randomUUID().slice(0, 5)}.wav`;
       const outPath = path.join(AUDIO_DIR, filename);
 
+      const resolvedVoice = resolveStudioVoiceProfile({
+        state,
+        requestedProvider: provider,
+        requestedVoiceIdentity: voiceIdentity,
+        requestedSpeakingSpeed: speakingSpeed,
+        requestedProsodyPreset: prosodyPreset,
+        requestedPitchWarmth: pitchWarmth,
+        requestedNaturalPauses: naturalPauses,
+      });
+
       let actualTtsModel = '';
-      let resolvedProvider: VoiceProviderId = provider;
-      let resolvedVoiceLabel = voiceIdentity || 'en-US-AndrewMultilingualNeural';
+      let resolvedProvider: VoiceProviderId = resolvedVoice.provider;
+      let resolvedVoiceLabel = resolvedVoice.displayLabel || 'en-US-AndrewMultilingualNeural';
       let fallbackNotice: string | undefined;
 
-      if (provider === 'free_hindi_neural') {
+      if (resolvedProvider === 'free_hindi_neural') {
         try {
-          const persona = state.twin.personality;
           const isComedy = productionStyle === 'comedy_skit';
           const effectiveSpeed = isComedy
-            ? Math.max(1.12, Number(speakingSpeed) || persona.voicePace || 1.14)
-            : Number(speakingSpeed) || persona.voicePace || 1.08;
+            ? Math.max(1.12, resolvedVoice.speakingSpeed || 1.14)
+            : resolvedVoice.speakingSpeed || 1.05;
           const effectivePreset =
-            prosodyPreset ||
-            (isComedy ? 'lively_creator' : persona.voiceProsodyPreset || 'friendly_explainer');
+            prosodyPreset || (isComedy ? 'lively_creator' : resolvedVoice.prosodyPreset || 'friendly_explainer');
           const edgeRes = await synthesizeEdgeNeuralSpeechWav({
             text: text.slice(0, 2200),
-            voiceIdentity: voiceIdentity || persona.preferredVoiceId || 'en-US-AndrewMultilingualNeural',
-            language: language || 'Hindi',
+            voiceIdentity: resolvedVoice.voiceIdentity,
+            language: language || resolvedVoice.customProfile?.language || 'Hindi',
             speakingSpeed: effectiveSpeed,
             prosodyPreset: effectivePreset,
-            pitchWarmth: pitchWarmth || (isComedy ? 'bright' : persona.voicePitchWarmth || 'warm'),
-            naturalPauses: typeof naturalPauses === 'boolean' ? naturalPauses : persona.naturalPausesEnabled !== false,
+            pitchWarmth: pitchWarmth || (isComedy ? 'bright' : resolvedVoice.pitchWarmth || 'warm'),
+            pitchOffsetHz: resolvedVoice.pitchOffsetHz,
+            warmthEqProfile: resolvedVoice.warmthEqProfile,
+            naturalPauses: resolvedVoice.naturalPauses,
             outputWavPath: outPath,
           });
           actualTtsModel = edgeRes.voiceUsed;
-          resolvedVoiceLabel = `${edgeRes.voiceUsed} (Free Conversational Hindi Neural)`;
+          resolvedVoiceLabel = resolvedVoice.customProfile
+            ? `${resolvedVoice.customProfile.name} (Calibrated Own Voice · $0.00)`
+            : `${edgeRes.voiceUsed} (Free Conversational Hindi Neural)`;
         } catch (edgeErr: any) {
           // Explicit documented fallback to Gemini Lite TTS if Edge TTS endpoint is temporarily unreachable
           const q = await consumeFreeGeminiQuota(req, ownerKey, 1, personalGemini.isPersonalByo);
@@ -2562,31 +3055,39 @@ async function startServer() {
       let actualVoiceCost = 0;
 
       // Synthesize speech if not supplied from audition
+      const resolvedStudioVoice = resolveStudioVoiceProfile({
+        state,
+        requestedProvider: voiceProvider,
+        requestedVoiceIdentity: voiceIdentity,
+        requestedSpeakingSpeed: speakingSpeed,
+        requestedProsodyPreset: (req.body as any).prosodyPreset,
+        requestedPitchWarmth: (req.body as any).pitchWarmth,
+        requestedNaturalPauses: (req.body as any).naturalPauses,
+      });
+
       if (!audioPath && (scriptText?.trim() || title?.trim())) {
         const spokenText = (scriptText || title).trim();
-        if (voiceProvider === 'free_hindi_neural') {
+        if (resolvedStudioVoice.provider === 'free_hindi_neural') {
           const wavName = `render_hindi_${Date.now()}_${crypto.randomUUID().slice(0, 4)}.wav`;
           const wavOut = path.join(AUDIO_DIR, wavName);
-          const persona = state.twin.personality;
           const isComedy = plannedVisuals.productionStyleResolved === 'comedy_skit';
           const effectiveSpeed = isComedy
-            ? Math.max(1.12, Number(speakingSpeed) || persona.voicePace || 1.14)
-            : Number(speakingSpeed) || persona.voicePace || 1.08;
+            ? Math.max(1.12, resolvedStudioVoice.speakingSpeed || 1.14)
+            : resolvedStudioVoice.speakingSpeed || 1.05;
           const effectivePreset =
             (req.body as any).prosodyPreset ||
-            (isComedy ? 'lively_creator' : persona.voiceProsodyPreset || 'friendly_explainer');
+            (isComedy ? 'lively_creator' : resolvedStudioVoice.prosodyPreset || 'friendly_explainer');
           try {
             await synthesizeEdgeNeuralSpeechWav({
               text: spokenText.slice(0, 2200),
-              voiceIdentity: voiceIdentity || persona.preferredVoiceId || 'en-US-AndrewMultilingualNeural',
-              language: language || 'Hindi',
+              voiceIdentity: resolvedStudioVoice.voiceIdentity,
+              language: language || resolvedStudioVoice.customProfile?.language || 'Hindi',
               speakingSpeed: effectiveSpeed,
               prosodyPreset: effectivePreset,
-              pitchWarmth: (req.body as any).pitchWarmth || (isComedy ? 'bright' : persona.voicePitchWarmth || 'warm'),
-              naturalPauses:
-                typeof (req.body as any).naturalPauses === 'boolean'
-                  ? (req.body as any).naturalPauses
-                  : persona.naturalPausesEnabled !== false,
+              pitchWarmth: (req.body as any).pitchWarmth || (isComedy ? 'bright' : resolvedStudioVoice.pitchWarmth || 'warm'),
+              pitchOffsetHz: resolvedStudioVoice.pitchOffsetHz,
+              warmthEqProfile: resolvedStudioVoice.warmthEqProfile,
+              naturalPauses: resolvedStudioVoice.naturalPauses,
               outputWavPath: wavOut,
             });
             audioPath = wavOut;

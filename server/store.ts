@@ -615,6 +615,7 @@ function createInitialLiveState(geminiOk: boolean, ffmpegOk: boolean): Workspace
   const twin: TwinProfile = {
     faceAssets: [],
     voiceSamples: [],
+    customVoiceProfiles: [],
     personality: {
       creatorName: '',
       handle: '',
@@ -817,6 +818,7 @@ function createInitialDemoState(geminiOk: boolean, ffmpegOk: boolean): Workspace
   const twin: TwinProfile = {
     faceAssets: demoCompleteFaceAssets(now),
     voiceSamples: demoCompleteVoiceSamples(now),
+    customVoiceProfiles: [],
     personality: {
       creatorName: 'Aarav Mehta',
       handle: '@aarav.studio',
@@ -1594,6 +1596,9 @@ export async function readWorkspace(mode: WorkspaceMode, sessionId?: string | nu
   }
   if (!Array.isArray(parsed.youtubePublishSessions)) {
     parsed.youtubePublishSessions = [];
+  }
+  if (!Array.isArray(parsed.twin.customVoiceProfiles)) {
+    parsed.twin.customVoiceProfiles = [];
   }
   if (!parsed.twin.personality.preferredVoiceProvider) {
     parsed.twin.personality.preferredVoiceProvider = 'free_hindi_neural';
